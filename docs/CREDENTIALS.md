@@ -6,7 +6,9 @@ measured from a laptop and from the Worker's own egress: Twitter on 2026-07-19, 
 2026-07-30. That video returns a title, thumbnail, `duration=177` and `timestamp=1605871096` with
 `formats: 0`. With no pool filled, those posts render `🔞 This post is age-restricted` over "Can't
 preview age-restricted posts." in `#657786` (`src/render/index.ts:99`), which is the correct answer
-when there are no accounts. A filled secret turns them into ordinary cards and changes nothing else.
+when there are no accounts. A filled secret turns them into ordinary cards wherever the account can
+open them, and changes nothing else. On YouTube that is decided per video, as "How YouTube decides"
+below explains.
 
 **A pool is for the age gate and for nothing else, and a PO token is not one of these.** An operator
 arriving from yt-dlp's PO Token Guide will reasonably assume that a token provider belongs beside
@@ -58,6 +60,26 @@ jarless page fetch found age-gated (`MA`) while `IG_ACCOUNTS` holds an account. 
 not reaching the request that reads the `MA` verdict, and the count says nothing about whether the
 accounts are still logged in.
 
+### How YouTube decides
+
+`age_limit` can't say whether the jar worked. yt-dlp sets it from the video's own labels
+(`isFamilySafe` and the page's age metas), signed in or not, so a jar that opens the video still
+gets `age_limit: 18`. Until 2026-11-29 that number alone kept the 🔞 note on the card. That day,
+with the pool filled, mbedfx.app showed the note for `yt:G0sORVBL4kM` while
+`/_media/yt%3AG0sORVBL4kM/0` served a complete 176.54-second mp4 that the signed-in mux had stored.
+
+The container's meta call now also reports `format_selected`: whether its format selection picked
+something to download (`_format_selected`, `container/server.py`). The record keeps it as
+`formatSelected`, `false` included. An age-restricted video plays when its record is `jarred`, says
+`formatSelected: true`, and a jar is still configured (`ytJarPlays`, `src/worker.ts`). Anything else
+keeps the note and the still picture: an answer fetched without cookies, a record from before the
+field, a pool that has since been emptied, or a jar that went out and found nothing. The post stays
+`sensitive` either way.
+
+The first card for such a video is built before the signed-in lookup answers, so it shows the note.
+The lookup's record lands in R2 a few seconds later, and the card plays once the post and response
+caches expire, within about half an hour.
+
 ## Getting a cookies.txt
 
 Use a browser extension that exports Netscape format; "Get cookies.txt LOCALLY" is the usual one. A
@@ -104,12 +126,15 @@ refuted it.
 **An expired jar is worse than no jar.** yt-dlp decides whether it is logged in from the presence of
 cookies, never from whether they work, and this service records the same thing. `jarred` is set from
 `'cookies' in body` (`youtubeMeta`, `src/worker.ts`), so it says a credential was sent, not that it
-was accepted. A dead jar therefore writes a gated record that looks like a measured "logged in, still
-walled" answer, and `ytMetaUsable` trusts it for the full 30 days. Putting working accounts in the
-pool afterwards heals nothing. Only a `META_GENERATION` bump does, per "Rotating" below. This warning
-used to make a client-coverage argument as well; the pinned `YT_PLAYER_CLIENTS` list above
-superseded it, because that list chooses the clients whatever the jar says. Watch `pool_unused`
-after filling a pool, and rotate a stale jar out.
+was accepted. A dead jar's extract selects no format, so it writes `formatSelected: false`, the same
+record a live account that can't open the video writes, and `ytMetaUsable` trusts it for the full 30
+days. Putting working accounts in the pool afterwards heals nothing. Only a `META_GENERATION` bump
+does, per "Rotating" below. This warning used to make a client-coverage argument as well; the pinned
+`YT_PLAYER_CLIENTS` list above superseded it, because that list chooses the clients whatever the jar
+says. Watch `pool_unused` after filling a pool. Since 2026-11-29 it counts only that
+`formatSelected: false` record, so a rise means the jar went out and found nothing to download. A
+dead jar is one cause. An account YouTube won't show the video to is another; whether a throwaway
+needs its age confirmed for that hasn't been measured here. Rotate the jar out either way.
 
 ## Building the JSON
 
@@ -167,6 +192,13 @@ conditional shipped in 1.9.0 on 2026-08-04 (its entry in `CHANGELOG.md`) and add
 Without it, filling a secret heals none of the gated records written while the pool was empty, and
 `pool_unused` reports the fresh accounts as dead.
 
+A gated record that is `jarred` but has no `formatSelected` is refused the same way while a jar is
+available. Every record written before 2026-11-29 is like that, and until then one was read as
+"signed in, still walled", which yt-dlp's label never said. Refusing it costs one signed-in lookup
+per video, and the lookup writes the field. With no pool nothing is refused, so this isn't a
+`META_GENERATION` bump either. It does need every container answer to carry the field, which is why
+`RESOLVER_GENERATION` moved to `g18` with it: an instance on the old image answers without one.
+
 `YT_META_TTL_MS` is 30 days (`src/worker.ts`; a record that says `isLive` expires in an hour
 instead, which is the only exception and does not apply to a gate verdict). So every age-gated video
 viewed before fill-day left a record saying `ageLimit: 18`, written by a jar-capable build with no
@@ -181,8 +213,8 @@ to invalidate a wrong record. It forced brand-new container instances out of a 5
 that outage in mind before reading a bump as evidence that the records were suspect. The 2026-08-29
 split moved exactly that case to `RESOLVER_GENERATION`, where it costs no meta record.
 
-Rotating a dead pool leaves the cached verdicts in place. A record measured with a jar that still
-says gated is treated as correct, because the extract was logged in and walled anyway. Only a
+Rotating a dead pool leaves the cached verdicts in place. A record whose signed-in extract selected
+no format is treated as correct, because the extract was logged in and found nothing anyway. Only a
 `META_GENERATION` bump (`metaCacheKey`, `src/worker.ts`) clears it, **not** `RESOLVER_GENERATION`.
 Since the two split on 2026-08-29, `RESOLVER_GENERATION` renames the pooled container instances and
 invalidates no meta record. They held the same value on the day they were split, so a reader coming

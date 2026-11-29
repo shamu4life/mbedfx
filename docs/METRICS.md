@@ -572,7 +572,7 @@ Most of these mean nothing as absolute numbers, and several mislead when read al
 | `blob1` | What it means |
 |---|---|
 | `x` | Expected. The secret can be filled today; the Worker-side call that would spend it is a later phase. This counts the staging gap. |
-| `yt` | A real fault (the YouTube arm of `liveFetchPost`, `src/worker.ts`). The jar went with the container extract and the age wall held anyway: the accounts are signed out, rate-limited or flagged, and need rotating. |
+| `yt` | A real fault (the YouTube arm of `liveFetchPost`, `src/worker.ts`). The jar went with the container extract and the extract still selected no format (`formatSelected: false` on the record, since 2026-11-29): the accounts are signed out, rate-limited, flagged or not allowed to see the video, and need rotating. A jar that plays the video isn't counted. |
 | `ig` | Neither (the Instagram arm of `liveFetchPost`, `src/worker.ts`). `IG_ACCOUNTS` is spent in the container, not on the page fetch that reads the gate. A rise means the credential is not reaching the request that needs it, and says nothing about whether the accounts are alive. |
 
 ### Zeros that do not mean health

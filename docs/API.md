@@ -201,7 +201,8 @@ What the card shows, with the card's overlays composed in. v1 gives none of the 
 its own:
 
 - a translation, followed by a `🌐 Translated from …` marker and then the original text;
-- `🔞 Age-restricted on …` on a gated YouTube video (`sensitive` is also `true`);
+- `🔞 Age-restricted on …` on an age-restricted YouTube video mbedfx can't play (`sensitive` is also
+  `true`, and it stays `true` on one that plays through the deployment's YouTube account);
 - `🎬 Too long to play here. Open it on …` on a video past the length ceiling for a remux;
 - `🔴 Live stream, so no preview here. Open it on …` on a broadcast with no finished file behind
   it, streaming now or scheduled. It suppresses the length note: a card carries at most one of the
