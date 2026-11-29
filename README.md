@@ -67,7 +67,7 @@ A bare `dai.ly`, `redd.it` or `pin.it` code doesn't say which site it came from 
 
 - The first paste of a video nobody has shared yet can show the cover image while the video is still being prepared. Discord keeps that first card in the message and caches the link for about half an hour, so a repost after that plays the video.
 - Videos over 25 minutes come through as a thumbnail.
-- Age-gated Instagram posts need a logged-in account to read, so they get the 🔞 card.
+- Age-gated Instagram posts need a logged-in account to read. On an instance with a throwaway Instagram account in `IG_ACCOUNTS` they get a normal card that plays; without one they get the 🔞 card.
 - Every site here is read through endpoints nobody documents, and they change without warning. When one breaks, the card tells you the post couldn't be loaded.
 - Translations come from a machine. Check the original underneath.
 - There's no uptime guarantee. It's a hobby project on Cloudflare Workers. It will probably be fine.
@@ -176,6 +176,7 @@ None are required on Cloudflare. Docker Compose needs `PUBLIC_ORIGIN` and `RESOL
 | `SITE_NAME` | The name your cards show, `mbedfx` by default |
 | `REDDIT_USER_AGENT` | How your copy introduces itself to Reddit, if you add Reddit credentials |
 | `YT_ACCOUNTS` | Logged-in YouTube accounts, so an age-gated video gets a normal card ([docs/CREDENTIALS.md](docs/CREDENTIALS.md) covers this and the other account pools) |
+| `IG_ACCOUNTS` | Throwaway Instagram accounts, so an age-gated post gets a normal card that plays. Expect to replace them now and then |
 
 On Cloudflare, set plain settings as variables in the dashboard and credentials with `npx wrangler secret put <NAME>`. Under Docker Compose they all go in `adapters/node/.env`. [The full list](docs/SELF-HOSTING.md#settings) has the rest, including what each one does on each setup.
 

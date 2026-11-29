@@ -22,10 +22,25 @@ If your fork's converter page should keep its media-only box, list your `d.` ori
 `PUBLIC_ORIGIN`: the box now shows only for a domain whose `d.` name is listed there or in
 `OWN_HOSTS`. If your fork sets `REDDIT_CLIENT_ID` and `REDDIT_CLIENT_SECRET`, set `REDDIT_USER_AGENT`
 too, in Reddit's `web:<host>:<version> (by /u/<you>)` form: the default user agent no longer names
-mbedfx.app's Reddit app and account, and it names no account at all. Nobody else has anything to do.
+mbedfx.app's Reddit app and account, and it names no account at all. If your fork sets
+`IG_ACCOUNTS`, the Worker now spends those accounts on age-gated Instagram posts too (see Added).
+Nobody else has anything to do.
 
 ### Added
 
+- **Age-gated Instagram posts can play, with a throwaway account.** Once Instagram itself says a
+  post is age-restricted (the full page's `failure_reason` MA, or oEmbed's answer for a reel with no
+  video) and `IG_ACCOUNTS` holds an account, the Worker reads the post once with that account's
+  cookies, the way yt-dlp 2026.11.23 does when logged in. The card that comes back is an ordinary
+  one, with the video and no blur. Ordinary posts never spend an account. A gated post is read at
+  most once per colo every 15 minutes, and the accounts take turns. If Instagram's answer shows an
+  account logged out or locked, that post keeps the 🔞 card, the account is skipped for a while,
+  and `login_dead` goes up: that's your cue to replace it. `login_recovered` and `login_miss` count
+  the other two results. `pool_unused` on `ig` now counts only the 🔞 cards served while the pool
+  holds an account. Nobody
+  has tried it against Instagram yet: the secret wasn't set on mbedfx.app when this shipped, so the
+  request and the answer it expects come from yt-dlp's source. `docs/CREDENTIALS.md` has the setup
+  and the check to run afterwards.
 - **A self-hosting guide and a Deploy to Cloudflare button.** `docs/SELF-HOSTING.md` now opens with
   a table of the four ways to run mbedfx (the button, Cloudflare from a checkout, Docker Compose, and
   Node without Docker) and gives each one copy-paste steps, followed by every setting in one place.
