@@ -23,6 +23,11 @@
  * message, or a cache key. `count()` in analytics.ts takes only fixed enum strings, and the container
  * writes its cookie jar to a private temp file it deletes. Nothing here returns a value that is safe
  * to print, so nothing here should ever be handed to something that prints.
+ *
+ * ONE JAR IS SPENT BY THE WORKER ITSELF since 2026-11-29: Instagram's, on a post Instagram has already
+ * called age-restricted (igLoggedIn in worker.ts). cookieHeaderFor below turns the jar into the one
+ * Cookie header that request sends. The header lives only in that fetch's arguments: the fetcher
+ * returns the answer without it, and nothing stores, counts or renders it.
  */
 
 /**
@@ -46,7 +51,11 @@ export type Account = {
 export type CredentialEnv = {
   /** JSON array of Account. Twitter's gate is beaten in the WORKER (GraphQL), not the container. */
   X_ACCOUNTS?: string
-  /** JSON array of Account. Instagram's gate is beaten inside yt-dlp, so these want `cookies`. */
+  /**
+   * JSON array of Account, each wanting `cookies`. Since 2026-11-29 the WORKER spends these on an
+   * Instagram age gate (igLoggedIn in worker.ts, one logged-in media read). The container still gets
+   * one for its Instagram mux (withCookieJar).
+   */
   IG_ACCOUNTS?: string
   /** JSON array of Account. YouTube likewise — see container/server.py's cookie jar. */
   YT_ACCOUNTS?: string
@@ -156,6 +165,70 @@ export function cookiesFor(
   if (platform === 'x') return null
   const account = pickAccount(accountPool(env, platform), pick)
   return account?.cookies ?? null
+}
+
+/**
+ * THE Cookie HEADER A NETSCAPE cookies.txt WOULD SEND TO ONE URL, or '' when nothing in it applies.
+ * Pure and total. Written for the one jar the Worker spends itself (Instagram's logged-in read,
+ * igLoggedIn in worker.ts); every other jar goes to the container whole and yt-dlp reads it there.
+ *
+ * THE RULES ARE yt-dlp's, so a jar the container accepts means the same thing here. yt-dlp 2026.11.23,
+ * `YoutubeDLCookieJar.load` (yt_dlp/cookies.py) and the stdlib cookie policy it sends through:
+ *   - A line starting `#HttpOnly_` IS A COOKIE. The prefix is stripped and the rest read as an entry.
+ *     This is the rule that matters most: Instagram's `sessionid` is HttpOnly, so every browser export
+ *     writes it on such a line, and a reader that skipped every `#` line would drop exactly the cookie
+ *     that logs the account in and keep the ones that do not.
+ *   - Any other `#` line, and a blank one, is a comment.
+ *   - An entry is seven tab-separated fields: domain, subdomains flag, path, secure, expiry, name,
+ *     value. Anything else is skipped. yt-dlp prints a skipped line in its warning; this never says
+ *     anything about a line, because the line is the credential.
+ *   - Expiry 0 or empty is a session cookie and is sent. A past expiry is not (http.cookiejar's
+ *     `return_ok_expires`), so a jar that has aged out sends nothing rather than dead cookies.
+ *   - The domain matches the host itself, and a parent of it only when the entry says so (a leading
+ *     dot, or TRUE in the second field). The path is a prefix of the url's. A secure cookie goes only
+ *     to https.
+ *
+ * NAMES AND VALUES ARE CHARSET-CHECKED, AND A COOKIE THAT FAILS IS DROPPED, NEVER REPAIRED. A control
+ * character in a header value makes Headers throw, and undici's TypeError quotes the value it refused,
+ * so a malformed jar would otherwise put a cookie into an error message. Printable ASCII only, no space
+ * and no `;` (which would end the cookie early). Quotes and backslashes stay: Instagram's own `rur`
+ * value carries both.
+ *
+ * ONE COOKIE PER NAME, from the most specific domain. A jar exported from two subdomains can carry
+ * `csrftoken` twice, and a browser would send the more specific one first. Sending both would leave
+ * Instagram to pick, which is a choice this function can make instead.
+ *
+ * `nowSec` is a parameter so tests need no clock.
+ */
+export function cookieHeaderFor(jar: unknown, url: string, nowSec: number): string {
+  if (typeof jar !== 'string' || !jar) return ''
+  let u: URL
+  try {
+    u = new URL(url)
+  } catch {
+    return ''
+  }
+  const host = u.hostname.toLowerCase()
+  const picked = new Map<string, { domain: string; value: string }>()
+  for (const raw of jar.split(/\r?\n/)) {
+    const line = raw.startsWith('#HttpOnly_') ? raw.slice('#HttpOnly_'.length) : raw
+    if (!line.trim() || line.startsWith('#')) continue
+    const f = line.split('\t')
+    if (f.length !== 7) continue
+    const [domainField, subdomains, path, secure, expiry, name, value] = f
+    const domain = domainField.toLowerCase().replace(/^\./, '')
+    const wide = domainField.startsWith('.') || subdomains.toUpperCase() === 'TRUE'
+    if (!domain || !(host === domain || (wide && host.endsWith(`.${domain}`)))) continue
+    if (!u.pathname.startsWith(path || '/')) continue
+    if (secure.toUpperCase() === 'TRUE' && u.protocol !== 'https:') continue
+    if (expiry && !/^\d+(?:\.\d+)?$/.test(expiry)) continue
+    const exp = expiry ? Number(expiry) : 0
+    if (exp > 0 && exp <= nowSec) continue
+    if (!/^[A-Za-z0-9!#$%&'*+.^_`|~-]+$/.test(name) || !/^[\x21-\x3a\x3c-\x7e]*$/.test(value)) continue
+    const had = picked.get(name)
+    if (!had || domain.length > had.domain.length) picked.set(name, { domain, value })
+  }
+  return [...picked].map(([name, c]) => `${name}=${c.value}`).join('; ')
 }
 
 /** Accounts usable for Twitter's Worker-side path: a session pair, not a cookie jar. */

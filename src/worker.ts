@@ -17,7 +17,9 @@ import { MUX_GAVE_UP_NOTE, gaveUpIsFresh, muxFailKey, promisable, ytPromiseOn } 
 import { runSmoke, smokeOutcome, SMOKE_CHECKS, SMOKE_CLIENT, type SmokeResult } from './smoke.ts'
 import { cronColo, healthSummary, readHealth, recordSmoke } from './health.ts'
 import { primaryOrigin, siteName } from './instance.ts'
-import { cookiesFor, jarAvailable, poolSetButUnused, twitterAccounts, type CredentialPlatform } from './credentials.ts'
+import {
+  accountPool, cookieHeaderFor, cookiesFor, jarAvailable, poolSetButUnused, twitterAccounts, type CredentialPlatform,
+} from './credentials.ts'
 import {
   cacheUrl, deserializePost, postCacheKey, respCacheKey, shortPostCacheKey, shortRespCacheKey, siteKeyPart,
   serializePost, POST_TTL, PROFILE_TTL, RESP_TTL, MEDIA_MAX_AGE,
@@ -29,13 +31,13 @@ import { DEFAULT_GALLERY_MODE, encodeStatusId } from './statusid.ts'
 import { fetchTikTok, isTikTokCdnHost, resolveTikTokShortlink, TIKTOK_UA, withResolvedVideo } from './platforms/tiktok/fetch.ts'
 import { AWEME_PLAY, normalizeTikTok, tiktokGate, tiktokRefFrom, videoDetailScope } from './platforms/tiktok/normalize.ts'
 import {
-  fetchInstagram, fetchInstagramAudienceGate, fetchInstagramFullPage, fetchInstagramGraphQLMedia, fetchInstagramUserFeed,
-  type GraphQLVia,
+  fetchInstagram, fetchInstagramAudienceGate, fetchInstagramFullPage, fetchInstagramGraphQLMedia, fetchInstagramLoggedIn,
+  fetchInstagramUserFeed, type GraphQLVia,
 } from './platforms/instagram/fetch.ts'
 import { probeInstagramGraphQL } from './platforms/instagram/probe.ts'
 import {
   instagramAgeGate, instagramAudienceGate, instagramCopyrightBlocked, instagramFullPageCard, instagramGraphQLCard,
-  instagramPrivateGate, normalizeInstagram, reelLacksVideo,
+  instagramLoggedInCard, instagramPrivateGate, instagramSessionDead, normalizeInstagram, reelLacksVideo,
   recoveredMediaFrom, withCopyrightRemux, withNoVideoNote, withRecoveredVideo,
 } from './platforms/instagram/normalize.ts'
 import { fetchTwitter } from './platforms/twitter/fetch.ts'
@@ -177,10 +179,15 @@ export interface Deps {
    * InstanceGuard.self), so a deployment cannot be made to fetch the domain it is being asked on even
    * when its operator never set OWN_HOSTS. Optional and last for `report`'s reason, and absent means
    * the guard has exactly what it had before this parameter existed, never less.
+   *
+   * `cache` is the post cache getPost already holds (`d.cache`), for ONE reader: Instagram's logged-in
+   * read leaves a short marker in it after a read that drew no card, so the next view of that post in
+   * the same colo does not spend the account again (igLoggedIn). Optional and last for `report`'s
+   * reason, and absent means only the isolate's own in-flight map stands between two reads.
    */
   fetchPost(
     ref: PostRef, env: Env, client: ClientClass, report?: FetchReport, ctx?: ExecutionContext,
-    metaBudgetMs?: number, self?: string,
+    metaBudgetMs?: number, self?: string, cache?: CacheLike,
   ): Promise<Post | null>
   /**
    * Resolve a /t/{code} short link. Separate from fetchPost because the INPUT is not a PostRef —
@@ -341,6 +348,122 @@ function prewarmLinked(link: string, env: Env, ctx: ExecutionContext | undefined
   ctx.waitUntil(muxOnce(env, key, pre.source, refKey(ref), jarPlatform(ref)).catch(() => null))
 }
 
+/**
+ * INSTAGRAM'S LOGGED-IN READ: AN AGE-GATED POST, READ ONCE WITH A THROWAWAY ACCOUNT FROM IG_ACCOUNTS.
+ * Returns an ordinary card, or null for today's 🔞 card. The owner chose this on 2026-11-29, knowing a
+ * throwaway will eventually be flagged or locked and replaced.
+ *
+ * ONLY ON THE GATE. The two callers are the ig arm's two age walls, and both are reached only after
+ * the cookie-free reads produced Instagram's OWN age verdict: `failure_reason:"MA"` on the full page
+ * (instagramAgeGate), or, on a reel every recovery left without its video, oEmbed's age answer
+ * (instagramAudienceGate). An ordinary post, a copyright-struck reel, a deleted or private post and a
+ * reel Instagram gives no reason for never reach here, so the account is never spent on them.
+ *
+ * AT MOST ONCE PER POST PER COLO PER POST_TTL (900 s), three ways:
+ *   - A card the read draws is returned to loadPost, which caches it like any other post for
+ *     POST_TTL. Its CDN urls carry an expiry of their own (`oe`), and 15 minutes sits well inside it:
+ *     the reel captured logged out on 2026-10-14 (instagram-graphql-reel.json) carries a video `oe` of
+ *     2026-10-15 22:10 UTC. A logged-in answer's expiry is not measured. The post cache is per colo, so
+ *     a gated post viewed from two colos is read once in each.
+ *   - A read that draws no card leaves a marker in the same cache (`d.cache`, threaded in as `cache`)
+ *     for POST_TTL, keyed on the shortcode alone. A null is never cached by loadPost and the 🔞 card is
+ *     never response-cached, so without it every fetch of a gated post would spend the account again,
+ *     and a dead or flagged account is where that costs most.
+ *   - Two requests for one post in one isolate share one read (igLoginInflight). Discord's head and
+ *     activity fetches arrive together on a first paste.
+ * The marker holds no cookie, no account and no verdict, only the fact of a read. Its key is
+ * `mbedfx.internal`, the namespace /_igprobe uses, not cacheUrl's, so no post key can collide with it.
+ *
+ * WHICH ACCOUNT: round-robin within the isolate from a random start, over the accounts whose jar
+ * carries an Instagram `sessionid` (yt-dlp's `_is_logged_in`) and that this isolate has not benched.
+ * credentials.ts's pickAccount picks at random for the same reason the random start exists here: no
+ * state is shared between isolates, and starting every isolate on the first account would put the
+ * whole load on it. Round-robin on top means two gated posts in a row in one isolate never land on the
+ * same account while there are two, and it is what lets a benched account's share move to the rest.
+ *
+ * A DEAD SESSION IS BENCHED FOR POST_TTL in this isolate, keyed on a 32-bit FNV hash of its Cookie
+ * header, held only in memory and never in a cache key, a log or a counter. The hash is of the
+ * header, not of the jar text, so two accounts that differ only in comments are one account. Benching
+ * gives the next gated post the live accounts, and it bounds how often a locked session is shown to
+ * Instagram again. A miss is not benched: nothing in it blames the account.
+ *
+ * COUNTED HERE, once per read made: login_recovered, login_dead or login_miss (analytics.ts). The
+ * callers count the 🔞 card's own counters only when this returns null.
+ */
+const IG_LOGIN_BENCH_MS = POST_TTL * 1000
+/** The path the jar's cookies are matched against: the media-info api fetchInstagramLoggedIn asks. */
+const IG_LOGIN_URL = 'https://www.instagram.com/api/v1/media/'
+const igLoginBench = new Map<number, number>()
+const igLoginInflight = new Map<string, Promise<Post | null>>()
+let igLoginTurn = Math.floor(Math.random() * 0x10000)
+
+const igLoginMarker = (code: string): string => `https://mbedfx.internal/iglogin/${encodeURIComponent(code)}`
+
+function jarTag(header: string): number {
+  let h = 2166136261
+  for (let i = 0; i < header.length; i++) {
+    h ^= header.charCodeAt(i)
+    h = Math.imul(h, 16777619)
+  }
+  return h >>> 0
+}
+
+/** Test seam: forget benched accounts and the in-flight reads. */
+export function resetIgLoginForTests(): void {
+  igLoginBench.clear()
+  igLoginInflight.clear()
+}
+
+async function igLoggedIn(ref: PostRef, env: Env, client: ClientClass, cache?: CacheLike): Promise<Post | null> {
+  if (ref.p !== 'ig' || ref.kind === 'story') return null
+  const pool = accountPool(env, 'ig')
+  if (!pool.length) return null
+  const running = igLoginInflight.get(ref.code)
+  if (running) return running
+  const read = igLoginOnce(ref, env, client, cache)
+  igLoginInflight.set(ref.code, read)
+  try {
+    return await read
+  } finally {
+    igLoginInflight.delete(ref.code)
+  }
+}
+
+async function igLoginOnce(
+  ref: Extract<PostRef, { p: 'ig'; kind: 'p' | 'reel' | 'tv' }>, env: Env, client: ClientClass, cache?: CacheLike,
+): Promise<Post | null> {
+  const marker = igLoginMarker(ref.code)
+  if (cache && await cache.match(marker).catch(() => undefined)) return null
+  const now = Date.now()
+  const jars = accountPool(env, 'ig')
+    .map(a => cookieHeaderFor(a.cookies, IG_LOGIN_URL, Math.floor(now / 1000)))
+    .filter(h => /(?:^|; )sessionid=[^;]/.test(h))
+  if (!jars.length) {
+    count(env, 'ig', 'login_dead', client)
+    return null
+  }
+  const live = jars.filter(h => (igLoginBench.get(jarTag(h)) ?? 0) <= now)
+  if (!live.length) return null
+  const jar = live[igLoginTurn++ % live.length]
+  const answer = await fetchInstagramLoggedIn(ref.code, jar)
+  const post = instagramLoggedInCard(answer, ref)
+  if (post) {
+    count(env, 'ig', 'login_recovered', client)
+    return post
+  }
+  if (instagramSessionDead(answer)) {
+    igLoginBench.set(jarTag(jar), Date.now() + IG_LOGIN_BENCH_MS)
+    count(env, 'ig', 'login_dead', client)
+  } else {
+    count(env, 'ig', 'login_miss', client)
+  }
+  if (cache) {
+    await cache.put(marker, new Response('', { headers: { 'cache-control': `max-age=${POST_TTL}` } }))
+      .catch(() => undefined)
+  }
+  return null
+}
+
 /** caption.ts's source names, as the analytics outcomes that count them (analytics.ts body_*). */
 const BODY_OUTCOME = {
   feed: 'body_feed', crawler: 'body_crawler', archive: 'body_archive', cut: 'body_cut', none: 'body_none', unknown: 'body_unknown',
@@ -348,7 +471,7 @@ const BODY_OUTCOME = {
 
 export async function liveFetchPost(
   ref: PostRef, env: Env, client: ClientClass, report?: FetchReport, ctx?: ExecutionContext,
-  metaBudgetMs?: number, self?: string,
+  metaBudgetMs?: number, self?: string, cache?: CacheLike,
 ): Promise<Post | null> {
   switch (ref.p) {
     case 'bs': {
@@ -553,8 +676,21 @@ export async function liveFetchPost(
           const recovered = withRecoveredVideo(card, rec)
           // Read only when no recovery found the video, so a reel that plays never counts as walled.
           const gate = reelLacksVideo(recovered) ? instagramAudienceGate(gateAnswer) : undefined
-          // Its own counter, not the `age_restricted` gate counter, because this card renders. See Outcome2.
-          if (gate) count(env, 'ig', 'reel_age_gated', client)
+          if (gate) {
+            /**
+             * INSTAGRAM CALLED THIS REEL AGE-RESTRICTED, so this is the one place on the reel path an account is
+             * spent: one logged-in read (igLoggedIn), and only now, after the shortcode query, the feed and the
+             * oEmbed gate have all run cookie-free and none found the video. A reel the read draws is an ordinary
+             * card with its video, unblurred (the owner's choice for 18+), and counts `login_recovered` beside
+             * the `fullpage_recovered` already counted above.
+             */
+            const signedIn = await igLoggedIn(ref, env, client, cache)
+            if (signedIn) return signedIn
+            // Its own counter, not the `age_restricted` gate counter, because this card renders. See Outcome2.
+            count(env, 'ig', 'reel_age_gated', client)
+            // The pool was there and this is still the 🔞 cover, which is what pool_unused counts on `ig`.
+            if (poolSetButUnused(env, 'ig')) count(env, 'ig', 'pool_unused', client)
+          }
           // Every recovery spent: a reel that is still only its cover says so (withNoVideoNote), because the cover
           // this page names has Instagram's play button printed on it (reported 2026-10-30, /reel/DfCz_wfx2zp/),
           // and says it is age-restricted when Instagram's own gate answer says so (instagramAudienceGate).
@@ -574,18 +710,22 @@ export async function liveFetchPost(
          */
         const age = instagramAgeGate(full)
         if (age) {
+          /**
+           * THE ACCOUNT IS SPENT HERE, and only because Instagram's own page said `failure_reason:"MA"`.
+           * One logged-in read (igLoggedIn) with an IG_ACCOUNTS jar. A card it draws is returned as an
+           * ordinary post, so this arm counts no gate, no pool_unused and no report.reason for it: the
+           * post rendered, and `age_restricted` stacks on fetch_fail, which this card never reaches.
+           * Until 2026-11-29 the jar reached only the container, which this arm never calls, so a filled
+           * pool changed nothing here and pool_unused said only that the credential was in the wrong place.
+           */
+          const signedIn = await igLoggedIn(ref, env, client, cache)
+          if (signedIn) return signedIn
           count(env, 'ig', age, client)
           /**
-           * THE POOL IS SET AND THE WALL HELD — and on Instagram that is worth a second point because
-           * it is the ONLY evidence available about whether the accounts are alive.
-           *
-           * WHAT IS AND IS NOT TRUE HERE, stated plainly so nobody reads more into the number than it
-           * carries. IG_ACCOUNTS is spent in the CONTAINER (the copyright-remux mux), which is a page
-           * this arm never reaches: `failure_reason":"MA"` is read off Instagram's own answer to the
-           * WORKER's page fetch, and that fetch carries no jar. So a filled pool does not beat this
-           * gate today, and a rising count is not proof the accounts are logged out — it is proof that
-           * somebody with accounts configured is still being walled, which is the signal that says
-           * "the credential is not reaching the request that needs it".
+           * THE POOL IS SET AND THE WALL HELD. Since the logged-in read exists this is the 🔞 card served
+           * with an account in the pool, so it falls as the pool works, and `login_dead` / `login_miss`
+           * (counted inside igLoggedIn) say why it did not. With no read made (the marker says this post
+           * was read in the last POST_TTL, or every account is benched) it is the only point.
            *
            * Kept a counter rather than a comment for the reason the predicate it replaces failed: an
            * inert credential that is documented is still rediscovered from a card, while one that is
@@ -1517,7 +1657,7 @@ function getPost(
   // future fourth one silently drop it. It stays optional at the Deps/liveFetchPost boundary, which is
   // the injected, .mjs-stubbed one.
   // An incomplete Post (FetchReport.incomplete) is served to this request and never written to the cache.
-  return loadPost(postCacheKey(ref), () => d.fetchPost(ref, env, client, report, ctx, metaBudgetMs, origin), d,
+  return loadPost(postCacheKey(ref), () => d.fetchPost(ref, env, client, report, ctx, metaBudgetMs, origin, d.cache), d,
     () => report.incomplete !== true)
     .then(r => ({
       post: r.post ? withResolver(r.post, env) : null, cached: r.cached, failReason: report.reason,

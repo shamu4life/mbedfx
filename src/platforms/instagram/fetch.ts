@@ -803,3 +803,81 @@ async function fetchLoggedOutPostQuery(code: string): Promise<string | null> {
 export function resetInstagramSessionForTests(): void {
   igSession = null
 }
+
+/**
+ * THE LOGGED-IN READ: ONE GET OF A POST'S MEDIA INFO WITH A THROWAWAY ACCOUNT'S COOKIES. Returns what
+ * Instagram answered (status, the redirect's path, the body) or null when nothing came back. Reading it
+ * is normalize.ts's job (instagramLoggedInCard, instagramSessionDead).
+ *
+ * CALLED ONLY ON AN AGE GATE, by igLoggedIn in worker.ts, after the cookie-free reads have already
+ * produced Instagram's own age verdict. The owner decided on 2026-11-29 to spend a throwaway account
+ * there, knowing it will be flagged or locked and replaced in time. No other path calls this.
+ *
+ * THE REQUEST IS yt-dlp 2026.11.23's LOGGED-IN BRANCH. `InstagramIE._real_extract` (yt_dlp/extractor/
+ * instagram.py) checks `_is_logged_in` (a `sessionid` cookie for instagram.com) and then asks
+ * `{_API_BASE_URL}/media/{_id_to_pk(shortcode)}/info/` with `_api_headers` and the jar. For the web app
+ * id, `_API_BASE_URL` is https://www.instagram.com/api/v1. The headers are verbatim: X-IG-App-ID
+ * 936619743392459, X-ASBD-ID 359341, X-IG-WWW-Claim 0, Origin https://www.instagram.com, and Accept
+ * set to the any-type wildcard.
+ * It reads `items[0]` of the answer with `_extract_product`, the same function its logged-out branch
+ * reads `if_not_gated_logged_out` with, which is why the card here can reuse instagramGraphQLCard.
+ *
+ * WHAT DIFFERS FROM yt-dlp, and each difference is this repo's measurement, not a guess:
+ *   - yt-dlp sends this request through curl-cffi impersonating Chrome, so the user agent is Chrome's.
+ *     BROWSER_UA is the same Chrome string the logged-out query sends. The TLS fingerprint is the
+ *     Worker's own and cannot be changed. The logged-out query is impersonated in yt-dlp too, and it
+ *     answers this Worker without impersonation (production, 2026-11-24), which is the only evidence
+ *     that Instagram's API does not require the fingerprint. NOT MEASURED for this endpoint.
+ *   - The sec-fetch trio is set by hand, because fetch() stamps `sec-fetch-site: cross-site` and
+ *     Instagram answers that with "SecFetch Policy violation." at HTTP 200 (fetchInstagramUserFeed).
+ *   - `redirect: 'manual'`. yt-dlp's dead-session test is a redirect to /accounts/login or to `/`
+ *     (`_is_login_redirect`), so the redirect is part of the answer and is returned rather than
+ *     followed. It also keeps the Cookie header from being re-sent to wherever a redirect points.
+ *
+ * NO-RETRY: deliberate. A second ask spends the account a second time on the same post, and a refusal
+ * from a flagged session is not something a retry heals. The owner's rule is one read per gated post.
+ *
+ * THE COOKIE GOES OUT ONLY AS THIS REQUEST'S HEADER, to www.instagram.com, and is never returned. The
+ * answer carries the redirect's PATH alone, not the whole Location: a challenge url carries a token of
+ * its own and nothing downstream needs it. A throw (timeout, reset, a header Headers refused) is caught
+ * and returns null without its message, because undici's TypeError quotes a header value it refuses.
+ *
+ * IG_LOGIN_MS bounds it because this runs at the end of the slowest Instagram path there is (embed,
+ * GraphQL, full page, then on a reel the feed and oEmbed too), and a deadline is a budget on the whole
+ * response. 2.5 s is not measured against this endpoint; the logged-out ruling call it resembles
+ * answered in about 100 ms from production (2026-11-24).
+ */
+export const IG_LOGIN_MS = 2500
+export type LoggedInAnswer = { status: number; redirect: string; body: string }
+
+export async function fetchInstagramLoggedIn(code: unknown, cookie: unknown): Promise<LoggedInAnswer | null> {
+  if (typeof code !== 'string' || !SHORTCODE.test(code)) return null
+  if (typeof cookie !== 'string' || !cookie) return null
+  // yt-dlp's _id_to_pk drops the 28 characters a private post's long shortcode carries after its id.
+  const pk = shortcodeToPk(code.length > 28 ? code.slice(0, -28) : code)
+  if (!pk) return null
+  try {
+    // NO-RETRY: deliberate. One read per gated post is the owner's rule, and a retry would spend the
+    // throwaway account twice on the same post for an answer a flagged session will not change.
+    const res = await fetch(`https://www.instagram.com/api/v1/media/${pk}/info/`, {
+      method: 'GET',
+      redirect: 'manual',
+      signal: AbortSignal.timeout(IG_LOGIN_MS),
+      headers: {
+        'x-ig-app-id': IG_WEB_APP_ID, 'x-asbd-id': '359341', 'x-ig-www-claim': '0',
+        origin: 'https://www.instagram.com', accept: '*/*', 'user-agent': BROWSER_UA,
+        'accept-language': 'en-US,en;q=0.9',
+        'sec-fetch-site': 'same-origin', 'sec-fetch-mode': 'cors', 'sec-fetch-dest': 'empty',
+        cookie,
+      },
+    })
+    let redirect = ''
+    const location = res.headers.get('location')
+    if (location) {
+      try { redirect = new URL(location, 'https://www.instagram.com/').pathname } catch { redirect = '' }
+    }
+    return { status: res.status, redirect, body: await res.text() }
+  } catch {
+    return null
+  }
+}

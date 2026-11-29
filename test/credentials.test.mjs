@@ -549,14 +549,21 @@ test('YOUTUBE COUNTS pool_unused WHEN THE JAR WAS SENT AND age_limit CAME BACK A
     + 'question with a credential yet, so reporting the accounts as dead would be a guess')
 })
 
-test('INSTAGRAM COUNTS pool_unused ON THE AGE WALL, and the counter says LESS than it looks like it says', async () => {
+test('INSTAGRAM COUNTS pool_unused ON THE AGE WALL ONLY WHEN THE POOL DID NOT BEAT IT, and a jar with no session says so', async () => {
   /**
-   * WHAT IT MEANS HERE, written down because the honest reading is narrower than the other two arms'
-   * and reading it wrong would send somebody rotating healthy accounts. IG_ACCOUNTS is spent in the
-   * CONTAINER (the copyright-remux mux); this gate is `failure_reason":"MA"` read off Instagram's
-   * answer to the WORKER's own page fetch, which carries no jar. So the count is not evidence the
-   * accounts are dead — it is evidence that somebody with accounts configured is still being walled,
-   * i.e. that the credential is not reaching the request that needs it.
+   * REWRITTEN 2026-11-29, when the Worker started spending IG_ACCOUNTS itself (igLoggedIn, one logged-in
+   * read on an age gate). This test used to pin the opposite reading: that the jar reached only the
+   * container, which this arm never calls, so `pool_unused` here meant "the credential is not reaching the
+   * request that needs it" and said nothing about the accounts. That stopped being true, and leaving the
+   * old reading pinned would have kept an operator from acting on a counter that now does mean something.
+   *
+   * WHAT IT MEANS NOW: the 🔞 card was served although the pool holds an account. A gated post the read
+   * turns into a card counts no pool_unused (test/instagram-loggedin.test.mjs pins that), so this counter
+   * falls as the pool works, and the `login_*` outcomes say why it did not.
+   *
+   * THIS POOL'S JAR IS FOR `.example`, so it carries no Instagram `sessionid`. That is not logged in, as
+   * yt-dlp's `_is_logged_in` reads it: no request is made, and `login_dead` says the account needs
+   * replacing. The gate and pool_unused are counted as before.
    *
    * Driven through the real dispatcher against the REAL captured page (the 25+ account reported
    * 2026-07-28), because the arm is reached only after the embed surface fails AND the full page
@@ -566,15 +573,23 @@ test('INSTAGRAM COUNTS pool_unused ON THE AGE WALL, and the counter says LESS th
   const AGE_GATED = readFileSync(new URL('./fixtures/instagram-fullpage-agegated.html', import.meta.url), 'utf8')
 
   const withPool = countingEnv({ IG_ACCOUNTS: pool({ label: 'ig1', cookies: COOKIE }) })
-  await offline(AGE_GATED, () => liveFetchPost({ p: 'ig', kind: 'post', code: 'DZFDtEhoNPy' }, withPool, 'discord'))
+  const asked = []
+  const real = globalThis.fetch
+  globalThis.fetch = async (u) => { asked.push(String(u)); return new Response(AGE_GATED, { status: 200 }) }
+  try {
+    await liveFetchPost({ p: 'ig', kind: 'post', code: 'DZFDtEhoNPy' }, withPool, 'discord')
+  } finally { globalThis.fetch = real }
   const got = outcomes(withPool, 'ig')
   assert.ok(got.includes('age_restricted'), 'the gate is still counted exactly once, unchanged')
   assert.ok(got.includes('pool_unused'), 'and the configured-but-still-walled pool alongside it')
+  assert.ok(got.includes('login_dead'), 'and the reason: no account in the pool is logged in to Instagram')
+  assert.ok(!asked.some(u => u.includes('/api/v1/media/')), 'a jar with no session is never shown to Instagram')
 
   const noPool = countingEnv()
   await offline(AGE_GATED, () => liveFetchPost({ p: 'ig', kind: 'post', code: 'DZPWDqmIIld' }, noPool, 'discord'))
   assert.ok(!outcomes(noPool, 'ig').includes('pool_unused'),
     'an age wall with no accounts configured is the expected answer, not a fault to alert on')
+  assert.ok(!outcomes(noPool, 'ig').some(o => o.startsWith('login_')), 'and no pool means no read to count')
 })
 
 test('NO COUNTER, ANYWHERE, EVER CARRIES THE CREDENTIAL ITSELF', async () => {

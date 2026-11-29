@@ -1219,3 +1219,85 @@ export function instagramGraphQLCard(body: unknown, ref: PostRef): Post | null {
     sensitive: false,
   }
 }
+
+/* ------------------------------------------------------------------------------------------- *
+ * THE LOGGED-IN READ — an age-gated post read with a throwaway account (owner's decision, 2026-11-29).
+ * ------------------------------------------------------------------------------------------- */
+
+/**
+ * THE CARD FROM A LOGGED-IN MEDIA-INFO ANSWER (fetchInstagramLoggedIn), or null. Pure.
+ *
+ * NO NEW PARSER. The answer is `{items:[item], num_results, status}`, a top-level `items` envelope,
+ * which v1Item already reads for the account feed. The item is the v1 media object: yt-dlp 2026.11.23
+ * hands this endpoint's `items[0]` and the logged-out query's `if_not_gated_logged_out` to one function,
+ * `_extract_product`, and instagramGraphQLCard already reads the second. So the card, the candidate
+ * rule, the host check on every url and `sensitive: false` all come from there. NOT CAPTURED: no
+ * logged-in answer has been seen from this Worker, because IG_ACCOUNTS was not set on production when
+ * this was written. The shape is yt-dlp's reading of it.
+ *
+ * THE POSITIVE CHECK IS THE ITEM'S OWN `code`. v1Item takes only an item whose code is this post's, so a
+ * decoy, a different post or an error object is never a card, whatever its status.
+ *
+ * A REEL WITH NO VIDEO IS NOT A SUCCESS. The gate this read exists to beat is the one that withheld the
+ * video. A reel item with no `video_versions` would mean the logged-in account was walled too (an
+ * account under 25 is the likely reason, since the walls measured so far are 25+), and taking it would
+ * swap the 🔞 card for a cover that says less. A /p/ post with pictures and no video is an ordinary card.
+ *
+ * NOT MARKED SENSITIVE for the age gate, by the owner's choice: an 18+ rating gets no blur. That keeps
+ * instagramGraphQLCard's `sensitive: false`, and withNoVideoNote's own semantics are left alone.
+ */
+export function instagramLoggedInCard(answer: unknown, ref: PostRef): Post | null {
+  if (!answer || typeof answer !== 'object') return null
+  const card = instagramGraphQLCard((answer as { body?: unknown }).body, ref)
+  return card && !reelLacksVideo(card) ? card : null
+}
+
+/**
+ * DID INSTAGRAM SAY THIS SESSION IS GONE? Read off the logged-in read's answer, BY CONTENT. Pure.
+ *
+ * True means the account needs replacing, and that is what the operator acts on (`login_dead`,
+ * analytics.ts): a throwaway gets thrown away. So it takes a positive sign from Instagram, and anything
+ * this cannot name is false (`login_miss`), which costs the operator nothing.
+ *
+ * THE SIGNS, each with where it comes from. None has been seen from this Worker with a real account,
+ * because the secret was not set when this was written:
+ *   - A redirect to /accounts/login or to `/`: yt-dlp 2026.11.23's `_is_login_redirect`, which is how it
+ *     decides "The provided Instagram account cookies are no longer valid".
+ *   - A redirect to /challenge (a checkpoint) or /accounts/suspended: instagrapi's web client
+ *     (mixins/public.py, read 2026-11-29) treats a request that lands on /login/ or /challenge/ as
+ *     ClientLoginRequired, and its private client calls a challenge pointing at /suspended/ an
+ *     AccountSuspended.
+ *   - `message: "login_required"`: this endpoint's anonymous answer from this egress
+ *     (fetchInstagramUserFeed's note on `i.instagram.com/api/v1/media/{id}/info/`), and instagrapi's
+ *     LoginRequired (mixins/private.py, on a 403).
+ *   - `message: "challenge_required"`: instagrapi's ChallengeRequired (mixins/private.py, on a 400).
+ *     `checkpoint_required` with a `checkpoint_url` is the older spelling of the same lock. It is not in
+ *     instagrapi's current source and is kept because it can mean nothing else.
+ *   - `require_login: true`: what /api/v1/users/web_profile_info answered this egress logged out
+ *     (router.ts). It also rides on Instagram's "Please wait a few minutes" rate limit, so a dead verdict
+ *     can be a session that is only resting. Benched for one cache lifetime, it comes back by itself.
+ *   - An HTML page in place of JSON: the 200 decoy. This API answers JSON when it honours a request, its
+ *     refusals included, and the logged-out query's decoy was a 540 KB page at 200 (fetch.ts). A 429 or
+ *     a 5xx page is excluded, because that is Instagram limiting or failing, not the session ending.
+ *
+ * NOT DEAD, deliberately: a timeout or reset (null), "SecFetch Policy violation." (our request shape,
+ * not the account), a JSON refusal naming none of the signs (a rate limit, "Media not found"), and an
+ * answer that is not about this post. Total over junk.
+ */
+const DEAD_REDIRECT = /^\/(?:accounts\/login|challenge|accounts\/suspended)(?:\/|$)/
+const DEAD_MESSAGE = new Set(['login_required', 'checkpoint_required', 'challenge_required'])
+export function instagramSessionDead(answer: unknown): boolean {
+  if (!answer || typeof answer !== 'object') return false
+  const { status, redirect, body } = answer as { status?: unknown, redirect?: unknown, body?: unknown }
+  if (typeof redirect === 'string' && (redirect === '/' || DEAD_REDIRECT.test(redirect))) return true
+  if (typeof body !== 'string') return false
+  if (/^(?:<!doctype html|<html[\s>])/i.test(body.slice(0, 512).trimStart())) {
+    return !(status === 429 || (typeof status === 'number' && status >= 500))
+  }
+  let j: Any
+  try { j = JSON.parse(body) } catch { return false }
+  if (!j || typeof j !== 'object' || Array.isArray(j)) return false
+  if (typeof j.message === 'string' && DEAD_MESSAGE.has(j.message)) return true
+  if (j.require_login === true) return true
+  return typeof j.checkpoint_url === 'string' && j.checkpoint_url.length > 0
+}
