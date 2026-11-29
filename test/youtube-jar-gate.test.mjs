@@ -215,6 +215,32 @@ test('THE ACTIVITY DOCUMENT DRAWS THE PLAYER for a jar-playable video, and the c
     'a MEASURED walled record is believed: the widened youtubeMeta gate costs it an R2 read and no container call')
 })
 
+test('THE DISCORDBOT HEAD CARRIES og:video for a jar-playable video, the check named for after deploy', async () => {
+  /**
+   * The post-deploy check reads this head on mbedfx.app/watch?v=G0sORVBL4kM. Before the change it had
+   * no og:video and an og:description ending in the note (measured 2026-11-29 with a Discordbot UA).
+   */
+  const run = async (id, record) => {
+    const ref = { p: 'yt', id }
+    const r2 = fakeR2({ [metaCacheKey(ref)]: JSON.stringify(record), [`mux/${refKey(ref)}/0`]: 'MP4' })
+    const ctx = collectingCtx()
+    const req = new Request(`https://mbedfx.app/watch?v=${id}`, { headers: { 'user-agent': DISCORD } })
+    const html = await (await handle(req, envWith(fakeResolver({}).binding, r2, POOL), ctx,
+      { cache: fakeCache(), fetchPost: liveFetchPost, resolveShortlink: async () => ({ kind: 'unresolved' }), resolveRedditShare: async () => null })).text()
+    await ctx.settle()
+    const desc = (html.match(/<meta property="og:description" content="([^"]*)"/) ?? [])[1] ?? ''
+    return { html, desc }
+  }
+  const plays = await run('JARgate0021', { ...REC, jarred: true, formatSelected: true })
+  assert.match(plays.html, /<meta property="og:video" content="[^"]*\/_media\/yt%3AJARgate0021\/0/, 'og:video at the mux slot')
+  assert.match(plays.desc, /\[sensitive\]/, 'the marker is untouched')
+  assert.doesNotMatch(plays.desc, /Sign-in required/)
+
+  const walled = await run('JARgate0022', { ...REC, jarred: true, formatSelected: false })
+  assert.doesNotMatch(walled.html, /og:video/, 'the control: a measured wall keeps today\'s head')
+  assert.match(walled.desc, /Sign-in required/)
+})
+
 test('/_api/v1 AND THE PREVIEW AGREE with the activity document: no note, a video, and still sensitive', async () => {
   /**
    * describeTarget is the converter preview's pipeline and the API's, and it applies withAgeNote from
