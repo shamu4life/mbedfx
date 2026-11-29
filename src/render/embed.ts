@@ -302,13 +302,21 @@ export const mediaOf = (post: Post | undefined): Media[] => {
  * a picture to the gallery — because §7's hoist made the second case reachable and nothing else
  * followed it.
  *
- * normalize.ts computes `sensitive` PER post from that post's own `labels`, and Bluesky attaches
- * moderation labels to the record that HOLDS the media, so `parent.sensitive === false` with
- * `quote.sensitive === true` is the ordinary real-world shape — unlabelled commentary quoting a
- * self-labelled post — not a corrupted-cache hypothetical. Proven through normalizeBluesky, not
- * a hand-built Post (see test/quote-media.test.mjs). Before this, the hoist shipped that quoted
- * NSFW image to a Discord viewer with the warning on no surface at all, and §7 is what created
- * the exposure: pre-hoist the picture reached nobody, because the plain head drew the avatar and
+ * THE AUTHOR'S WARNING ONLY, SINCE 2026-11-29, AND THE ADULT LABEL IS GONE ON PURPOSE. Post.sensitive
+ * is now a content warning or media the author marked (Mastodon, Misskey). A platform's 18+ rating
+ * moved to Post.adult, and this predicate does not read it: the owner decided that an adult-rated post
+ * unfurls with no `[sensitive]` label and no blur. Adding `isAdult(post)` here would undo that
+ * decision on every head at once, so test/adult-rating.test.mjs pins the absence on each surface. The
+ * faab291 regression mentioned below was a CW-shaped post losing its label, and that still cannot
+ * happen.
+ *
+ * WHY A QUOTE COUNTS. This was written for Bluesky, whose normalizer computes the flag PER post from
+ * that post's own labels and attaches them to the record that HOLDS the media, so `parent` unflagged
+ * with `quote` flagged is the ordinary shape: unlabelled commentary quoting a self-labelled post. Those
+ * labels are adult ratings now, so a Bluesky quote no longer reaches this branch, and the rule stays
+ * for a quoted post that carries an author's warning. Before it, the hoist shipped a flagged quote's
+ * image to a Discord viewer with the warning on no surface at all, and §7 is what created the
+ * exposure: pre-hoist the picture reached nobody, because the plain head drew the avatar and
  * media_attachments was empty.
  *
  * That matters more here than the usual "nice to have a label", because mastodon.ts deliberately
@@ -336,6 +344,14 @@ export const isSensitive = (post: Post): boolean =>
  * to blur it and the Discord head names none. `=== true` because a cache record is not a normalizer's output.
  */
 export const isSpoiler = (post: Post): boolean => post?.spoiler === true
+
+/**
+ * "The platform rates this post 18+" (types.ts Post.adult). No card draws it, so no label or blur reads
+ * this. /_api/v1 publishes it, and folds it into the `sensitive` that it and /_card send (worker.ts
+ * contentFlags), and stockState keeps an age-restricted video off YouTube's embed. `=== true` for the
+ * same reason as isSpoiler.
+ */
+export const isAdult = (post: Post): boolean => post?.adult === true
 
 /**
  * THE POST'S DATE, OR null WHEN NOBODY KNOWS IT. `Post.createdAt` is a required Date, so a normalizer
@@ -424,9 +440,15 @@ export const pendingMuxIndex = (post: Post): number =>
  * insurance everywhere else are what Discord draws here. The owner's screenshot of 2026-09-04 showed
  * the byline in the title slot and the literal 'Embed' in the author slot, and the video's title
  * nowhere. One predicate, three consumers, so they cannot drift.
+ *
+ * "NOT AGE-GATED" IS isAdult, since 2026-11-29, when YouTube's age restriction moved from `sensitive`
+ * to `adult` so that it stopped labelling the card. The stock player still has to stay away from it:
+ * YouTube's embed answers an age-restricted video with a sign-in wall, a player that errors on tap.
+ * `!post.sensitive` stays beside it for the posts cached before that deploy, which carry the old
+ * spelling for up to POST_TTL. A yt post has no other way to be `sensitive`, so it costs nothing.
  */
 export const stockState = (post: Post): boolean =>
-  post.ref?.p === 'yt' && !playableVideo(post) && !post.sensitive && pendingMuxIndex(post) < 0
+  post.ref?.p === 'yt' && !playableVideo(post) && !isAdult(post) && !post.sensitive && pendingMuxIndex(post) < 0
 
 /**
  * The embed's accent colour, per platform.
@@ -495,5 +517,7 @@ export function themeOf(p: unknown): string {
  * answering "is this sensitive" two different ways is how the warning lands on whichever one the
  * consumer did not read. Truthiness on `post.sensitive`, matching Phase 1's rule exactly, so a
  * corrupted cache value errs toward SHOWING the warning.
+ *
+ * The author's warning only: an adult rating carries no label since 2026-11-29 (see isSensitive).
  */
 export const describe = (post: Post, text: string) => (isSensitive(post) ? `[sensitive] ${text}` : text)

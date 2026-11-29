@@ -94,10 +94,15 @@ test('normalizeReddit: a gallery carries every media_metadata image', () => {
   assert.equal(post.media[1].w, 640)
 })
 
-test('normalizeReddit: NSFW sets sensitive, not a gate — the content still renders', () => {
+// REWRITTEN 2026-11-29, with the embed test below: both pinned `sensitive: true`, which labelled the card.
+// Reddit's NSFW tag is its 18+ rating, and the owner decided those unfurl unlabelled, so it sets `adult`
+// (types.ts Post.adult). Still not a gate: the content still renders.
+test('normalizeReddit: NSFW sets adult, not sensitive and not a gate — the content still renders', () => {
   const post = normalizeReddit(listing({ ...base, over_18: true }), REF)
   assert.ok(post)
-  assert.equal(post.sensitive, true)
+  assert.equal(post.adult, true)
+  assert.equal(post.sensitive, false)
+  assert.equal(normalizeReddit(listing(base), REF).adult, undefined)
 })
 
 test('normalizeReddit returns null for a removed/deleted post (loud-default, not a gate)', () => {
@@ -148,8 +153,10 @@ test('embed: an image post -> title, author, subreddit (from canonical), score, 
   assert.equal(post.sensitive, false)
 })
 
-test('embed: NSFW sets sensitive (Reddit serves it in full logged-out); a .gif image is kind:gif', () => {
-  assert.equal(normalizeReddit({ source: 'embed', html: imagePage({ nsfw: true }) }, eRef()).sensitive, true)
+test('embed: NSFW sets adult (Reddit serves it in full logged-out); a .gif image is kind:gif', () => {
+  const nsfw = normalizeReddit({ source: 'embed', html: imagePage({ nsfw: true }) }, eRef())
+  assert.equal(nsfw.adult, true)
+  assert.equal(nsfw.sensitive, false)
   assert.equal(normalizeReddit({ source: 'embed', html: imagePage({ url: 'https://i.redd.it/x.gif' }) }, eRef()).media[0].kind, 'gif')
 })
 

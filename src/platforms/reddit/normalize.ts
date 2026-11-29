@@ -135,7 +135,11 @@ const BLUR_BUTTON = /<shreddit-embed-spoiler-button\b/
 
 /**
  * THE POST IS SPOILER-TAGGED: blurred, and not for being adult. A post that is both reads as NSFW only (its
- * overlay names the adult content), so it keeps the `[sensitive]` label and its body, the same as before.
+ * overlay names the adult content), so it keeps its body, the same as before. It also kept the `[sensitive]`
+ * label until 2026-11-29, when NSFW moved to Post.adult and stopped labelling the card (the owner's call on
+ * 18+ ratings). So such a post now shows in the clear with no mark at all, spoiler included. That is the
+ * cost of the page's one shared overlay, and it is not fixed here: the owner was asked about 18+ ratings
+ * and not about this pair.
  * Arctic Shift's `spoiler` flag disagreed with the live page twice in that sample (one tag added and one
  * removed after the archive read the post), which is why the page decides.
  */
@@ -639,7 +643,10 @@ function buildFromEmbed(
       likes: Number.isFinite(score) ? score : undefined,
       replies: Number.isFinite(comments) ? comments : undefined,
     },
-    sensitive: post.nsfw === true,
+    // Reddit's NSFW tag is its 18+ rating: `adult`, never `sensitive`, so the card carries no label
+    // (types.ts Post.adult, 2026-11-29). The same on the archive and feed paths below.
+    sensitive: false,
+    ...(post.nsfw === true ? { adult: true as const } : {}),
   }
 }
 
@@ -925,7 +932,8 @@ function buildFromArchive(r: Any, ref: Extract<PostRef, { p: 'rd' }>): Post | nu
     createdAt: created,
     media: archiveMedia(rec, type, r.gifHead),
     counts: { likes: live.likes, replies: live.replies },
-    sensitive: nsfw,
+    sensitive: false,
+    ...(nsfw ? { adult: true as const } : {}),
   }
 }
 
@@ -1014,7 +1022,8 @@ function buildFromOAuth(raw: unknown, ref: Extract<PostRef, { p: 'rd' }>, gifHea
     createdAt: created,
     media: redditOAuthMedia(d, gifHead),
     counts: { likes: Number(d.score) || 0, replies: Number(d.num_comments) || 0 },
-    sensitive: d.over_18 === true,
+    sensitive: false,
+    ...(d.over_18 === true ? { adult: true as const } : {}),
   }
 }
 

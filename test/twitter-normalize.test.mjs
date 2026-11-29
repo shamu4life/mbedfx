@@ -180,14 +180,22 @@ test('a plain tweet has NO quote and NO replyTo — both fields stay undefined (
   assert.equal(post.replyTo, undefined)
 })
 
-test('possibly_sensitive drives sensitive — unlike TikTok/Instagram which are always false', () => {
+/**
+ * REWRITTEN 2026-11-29. This pinned `sensitive: true`, which labelled the card. possibly_sensitive is X's
+ * adult-media rating, and the owner decided those unfurl unlabelled, so it sets `adult` (types.ts
+ * Post.adult) and `sensitive` stays false. What it was written to pin is unchanged: the field is READ.
+ */
+test('possibly_sensitive drives adult — unlike TikTok/Instagram which have no such flag', () => {
   // Synthetic, because a fixture may or may not carry the flag. This pins that the field is READ,
   // and read from the SUCCESSFULLY-fetched post (spec sec. sensitive), not confused with the age gate.
   const base = { __typename: 'Tweet', id_str: 'X', text: 'hi',
     created_at: '2020-01-01T00:00:00.000Z', user: { screen_name: 'u', name: 'U' } }
-  assert.equal(fromSyndication({ ...base, possibly_sensitive: true }, REF('X')).sensitive, true)
-  assert.equal(fromSyndication({ ...base, possibly_sensitive: false }, REF('X')).sensitive, false)
-  assert.equal(fromSyndication(base, REF('X')).sensitive, false, 'absent means not sensitive')
+  const flagged = fromSyndication({ ...base, possibly_sensitive: true }, REF('X'))
+  assert.equal(flagged.adult, true)
+  assert.equal(flagged.sensitive, false, 'a rating, so no [sensitive] label')
+  assert.equal(fromSyndication({ ...base, possibly_sensitive: false }, REF('X')).adult, undefined)
+  assert.equal(fromSyndication(base, REF('X')).adult, undefined, 'absent means not adult')
+  assert.equal(fromSyndication(base, REF('X')).sensitive, false)
 })
 
 test('a TweetTombstone is NOT a Post — syndicationHasTweet is false and fromSyndication is null', () => {

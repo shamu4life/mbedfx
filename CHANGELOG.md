@@ -26,6 +26,13 @@ mbedfx.app's Reddit app and account, and it names no account at all. Nobody else
 
 ### Added
 
+- **`/_api/v1` says when a site rates a post 18+.** The new `adult` field is `true` for YouTube's age
+  restriction, Instagram's age gate, Reddit's and Lemmy's NSFW tag, X's `possibly_sensitive`,
+  Bluesky's porn, sexual, nudity and graphic-media labels, Imgur's mature flag, PeerTube's NSFW flag,
+  and Twitch's sexual-themes and drugs labels. `sensitive` hasn't changed: it's still `true` for all
+  of these, so code that hides `sensitive` posts hides the same ones it did before. A post that's
+  `sensitive` but not `adult` carries its author's own warning, a content warning or media they
+  marked sensitive. `public/openapi.json` has the new field.
 - **A self-hosting guide and a Deploy to Cloudflare button.** `docs/SELF-HOSTING.md` now opens with
   a table of the four ways to run mbedfx (the button, Cloudflare from a checkout, Docker Compose, and
   Node without Docker) and gives each one copy-paste steps, followed by every setting in one place.
@@ -90,6 +97,17 @@ mbedfx.app's Reddit app and account, and it names no account at all. Nobody else
 
 ### Changed
 
+- **Posts a site rates 18+ lose the `[sensitive]` label.** Since the owner's call on 2026-11-29, an
+  age-restricted YouTube video, an NSFW Reddit or Lemmy post, an X post with sensitive media, and the
+  other ratings listed under Added unfurl like any other post, in Discord, Telegram and every other
+  app. mbedfx never blurred them and doesn't now. For up to about half an hour after the deploy, a
+  post cached before it can still show the old label. The 🔞 note on an age-restricted YouTube or
+  Instagram video stays, and an age-restricted YouTube video still doesn't get YouTube's own player,
+  which would only ask the viewer to sign in. Content warnings that authors write on Mastodon and
+  Misskey keep the label, and so does media they mark sensitive. Reddit spoiler tags keep the blur
+  and the `[spoiler]` text. One case loses out: a Reddit post tagged both NSFW and spoiler is still
+  read as NSFW only, because Reddit's page draws one overlay for both, so it now shows with no mark at
+  all.
 - **The converter page names the deployment it runs on.** Until now every copy carried mbedfx.app's
   domains, so a fork's page handed out `https://mbedfx.app/...` links, told readers to swap in
   mbedfx.app, and unfurled with mbedfx.app's link and image. The Worker now adds one script block to

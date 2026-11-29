@@ -95,6 +95,7 @@ PeerTube ids from `test/fixtures/` and the Mastodon one from the converter page'
     "title": null,
     "text": "just setting up my twttr",
     "sensitive": false,
+    "adult": false,
     "spoiler": false,
     "author": {
       "name": "jack",
@@ -143,6 +144,7 @@ The answers here were driven offline through `route()` and `handle()` on 2026-08
 | `title` | string | **yes** |
 | `text` | string | no |
 | `sensitive` | boolean | no |
+| `adult` | boolean | no |
 | `spoiler` | boolean | no |
 | `author` | object | no |
 | `author.name` | string | **yes** |
@@ -201,7 +203,7 @@ What the card shows, with the card's overlays composed in. v1 gives none of the 
 its own:
 
 - a translation, followed by a `🌐 Translated from …` marker and then the original text;
-- `🔞 Age-restricted on …` on a gated YouTube video (`sensitive` is also `true`);
+- `🔞 Age-restricted on …` on a gated YouTube video (`adult` and `sensitive` are also `true`);
 - `🎬 Too long to play here. Open it on …` on a video past the length ceiling for a remux;
 - `🔴 Live stream, so no preview here. Open it on …` on a broadcast with no finished file behind
   it, streaming now or scheduled. It suppresses the length note: a card carries at most one of the
@@ -229,13 +231,35 @@ published as `""`, never verbatim. The test "A CACHED RECORD OF THE WRONG TYPE I
 `test/api.test.mjs` pins it, asserting `""` for `text` and `quote.text`; the `null` in its title is
 what a wrong-typed `width` or `height` becomes.
 
+### `sensitive` and `adult`
+
+`adult` is `true` when the platform itself rates the post 18+. That means YouTube's age restriction,
+Instagram's age gate, Reddit's and Lemmy's NSFW flag, X's `possibly_sensitive`, Bluesky's `porn`,
+`sexual`, `nudity` and `graphic-media` labels, Imgur's mature flag, PeerTube's NSFW flag, and Twitch's
+`SexualThemes` and `DrugsIntoxication` labels. The other sites publish no such rating, so `adult` is
+always `false` for them.
+
+`sensitive` is `true` for every `adult` post. It is also `true` when the author put a content warning
+on the post or marked its media sensitive, which only Mastodon and Misskey let an author do. That is
+what it meant before `adult` existed (added 2026-11-29), so a consumer that hides `sensitive` posts
+still hides the same ones. A post that is `sensitive` and not `adult` carries its author's warning.
+Both fields describe the post's own flags. A quoted post's flags aren't published, and neither is its
+media ([`quote`](#quote)). Both come from `contentFlags` (`src/worker.ts`).
+
+Since 2026-11-29 the cards treat the two differently, on the owner's decision, and blur neither. An
+`adult` post unfurls like any other post, with no label. An author's warning puts `[sensitive]` at
+the start of the card's body and of `og:description`, though never in `text`.
+A quoted post with its author's warning gets the label too, when it adds a picture to the card
+(`isSensitive`, `src/render/embed.ts`).
+
 ### `spoiler`
 
 `true` when the whole post is tagged a spoiler, which only Reddit's tag sets today. `text` is then
 exactly `[spoiler]`, whatever the post says, and `media` is unchanged: the cards ask Discord to blur
-it rather than leave it out. `spoiler` is separate from `sensitive`, which says the content is adult.
-A Reddit post that is both is published as `sensitive` only, because Reddit's page names the adult
-content and not the spoiler.
+it rather than leave it out. `spoiler` is separate from `sensitive` and `adult`. A Reddit post that is
+both NSFW and a spoiler is published as `adult` only, with its text, because Reddit's page names the
+adult content and not the spoiler. Since 2026-11-29 that post's card has no label and no blur, so
+nothing on it says it holds a spoiler.
 
 ### `width` and `height`
 

@@ -416,8 +416,8 @@ export type Media = {
    *
    * WHY IT COULD NOT BE INFERRED FROM WHAT WAS ALREADY THERE. `duration` cannot express it (an
    * age-gated video has a perfectly ordinary length, which is exactly why promisable() waved it
-   * through), `live` is false, and `sensitive` is a POST-level flag about content, not an
-   * entry-level statement about playability. /_api/v1 already showed the correctly degraded still,
+   * through), `live` is false, and `adult` (spelled `sensitive` until 2026-11-29) is a POST-level
+   * flag about content, not an entry-level statement about playability. /_api/v1 already showed the correctly degraded still,
    * so the fact was reachable — just not on the seam Discord reads.
    *
    * WHY THE VIDEO CAN NEVER PLAY, so nobody re-opens it: yt-dlp's age-gate bypass died in 2024.10.22
@@ -575,8 +575,9 @@ export type Post = {
    * marks the status `sensitive`, Mastodon's blur, which Discord is being tried on (the owner's call,
    * 2026-10-11), and the Discord head names no picture or video of its own (render/discord.ts).
    *
-   * NOT `sensitive`, which says the content is adult. A spoiler gives a story away, and the API publishes
-   * the two separately so neither is read as the other.
+   * NOT `adult`, which says the platform rates the content 18+, and not `sensitive`, which is a warning the
+   * author wrote. A spoiler gives a story away, and the API publishes the three separately so none is read as
+   * another.
    */
   spoiler?: true
   /**
@@ -590,7 +591,37 @@ export type Post = {
   quote?: Post
   /** Depth-limited to exactly 1: post.replyTo.replyTo is always undefined. */
   replyTo?: Post
+  /**
+   * THE AUTHOR PUT A WARNING ON THIS POST: a content warning they wrote, or media they marked sensitive.
+   * Set by the Mastodon-API and Misskey normalizers, the only platforms whose authors have that switch,
+   * and false everywhere else. The cards label it `[sensitive]` (render/embed.ts isSensitive), and do not
+   * blur it: the activity document asks for Discord's blur on a spoiler only.
+   *
+   * NARROWED 2026-11-29, ON THE OWNER'S DECISION. Until then it also carried every platform's adult rating,
+   * and every such post was labelled. Those ratings moved to `adult`, which no card draws. A content
+   * warning stays here, because it can hide a plot point, a death or anything else the author chose to
+   * fold away, and the owner was asked only about 18+ ratings.
+   */
   sensitive: boolean
+  /**
+   * THE PLATFORM RATES THIS POST ADULT (18+), in its own field: YouTube's age restriction, Instagram's
+   * age gate, Reddit's and Lemmy's NSFW flag, X's possibly_sensitive, Bluesky's adult labels, Imgur's
+   * mature flag, PeerTube's NSFW flag, Twitch's sexual-themes and drugs labels. Each normalizer that
+   * reads one sets this and leaves `sensitive` false.
+   *
+   * NO CARD DRAWS IT, the owner's call of 2026-11-29: an 18+ post unfurls in Discord like any other post,
+   * with no blur and no `[sensitive]` label. /_api/v1 still publishes it,
+   * as `adult` and folded into its `sensitive`, so a consumer that filters adult content keeps working
+   * (worker.ts toApiPost).
+   *
+   * IT STILL STEERS ONE CHOICE THAT IS NOT A LABEL: the stock YouTube player is never offered for an
+   * age-restricted video, because YouTube's embed answers it with a sign-in wall (render/embed.ts
+   * stockState).
+   *
+   * OPTIONAL, `true` or absent, like `spoiler`, so the normalizers that have no rating to read did not
+   * change. Read it through render/embed.ts isAdult: a cache record is not a normalizer's output.
+   */
+  adult?: true
 }
 
 export type ClientClass = 'discord' | 'telegram' | 'other-bot' | 'human'

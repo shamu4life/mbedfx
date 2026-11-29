@@ -301,12 +301,17 @@ test('AN EXACTLY-FULL ALBUM SAYS NOTHING ABOUT OVERFLOW — "+0 more" is a lie b
   assert.doesNotMatch(post.text, /more images/)
 })
 
-test('is_mature MARKS THE POST SENSITIVE', () => {
-  const post = normalizeImgurApi({
-    id: 'x', mature: true, total: 1,
+// REWRITTEN 2026-11-29: this pinned `sensitive: true`, which labelled the card. `is_mature` is Imgur's 18+
+// rating, and the owner decided those unfurl unlabelled, so it sets `adult` (types.ts Post.adult) instead.
+test('is_mature MARKS THE POST ADULT, and not sensitive', () => {
+  const ITEM = {
+    id: 'x', total: 1,
     items: [{ id: 'A61SaA1', url: 'https://i.imgur.com/A61SaA1.jpeg', kind: 'image', w: 1, h: 1, animated: false }],
-  }, REF)
-  assert.equal(post.sensitive, true)
+  }
+  const post = normalizeImgurApi({ ...ITEM, mature: true }, REF)
+  assert.equal(post.adult, true)
+  assert.equal(post.sensitive, false, 'a rating, so no [sensitive] label')
+  assert.equal(normalizeImgurApi({ ...ITEM, mature: false }, REF).adult, undefined, 'and only when Imgur says so')
 })
 
 test('normalizeImgurApi IS TOTAL OVER JUNK', () => {

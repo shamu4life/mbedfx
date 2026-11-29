@@ -46,11 +46,13 @@ test('A SPOILER-TAGGED TEXT POST SHOWS NONE OF ITS BODY', () => {
 test('AN NSFW POST WEARS THE SAME BUTTON AND IS NOT A SPOILER', () => {
   // Reddit draws <shreddit-embed-spoiler-button> over adult content too ("This post contains mature or adult
   // content."); the page's own nsfw flag tells the two apart. Read as a spoiler, an NSFW post would lose
-  // its `[sensitive]` label to `[spoiler]` and its body to the mask.
+  // its body to the mask and gain Discord's blur. It is `adult` since 2026-11-29 (it was `sensitive`, with
+  // the label that drew), so it shows unblurred and unlabelled, the owner's call on 18+ ratings.
   assert.ok(NSFW_VIDEO.includes('<shreddit-embed-spoiler-button'), 'precondition: the control carries the button')
   const post = normalizeReddit(embed(NSFW_VIDEO), { p: 'rd', sub: 'HonkaiStarRail', id: '1x2fqyu' })
   assert.equal('spoiler' in post, false)
-  assert.equal(post.sensitive, true)
+  assert.equal(post.adult, true)
+  assert.equal(post.sensitive, false)
 })
 
 test('EVERY OTHER REDDIT PAGE NORMALIZES EXACTLY AS BEFORE: no spoiler key, inline spoilers still masked in place', () => {

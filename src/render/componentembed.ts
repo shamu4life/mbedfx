@@ -313,7 +313,9 @@ function renderBody(parts: Part[], limit: number): string {
 
 /**
  * describe()'s `[sensitive] ` label, outside the trim budget so no cut can lose it. On its own line when
- * the body opens with the `-#` reply line, which only reads as subtext at the start of a line.
+ * the body opens with the `-#` reply line, which only reads as subtext at the start of a line. The same
+ * isSensitive as every other head, so an adult-rated gallery carries no label here either (2026-11-29),
+ * and an author's content warning does.
  */
 function sensitiveMarked(post: Post, body: string): string {
   if (!isSensitive(post)) return body

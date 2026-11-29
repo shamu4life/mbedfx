@@ -212,7 +212,13 @@ test('gallery#view embeds are extracted as images', () => {
   assert.equal(post.media[1].alt, undefined)
 })
 
-test('sensitive reflects label VALUES, not mere presence of any label', () => {
+/**
+ * REWRITTEN 2026-11-29. This pinned `sensitive: true` for the adult labels, which drew the `[sensitive]`
+ * label on the card. The owner decided an 18+ rating unfurls unlabelled, so the labels now set `adult`
+ * (types.ts Post.adult) and `sensitive` stays false. The rule the test was written for is unchanged:
+ * the label's VALUE decides, and a third-party labeler's tag does not.
+ */
+test('the adult labels set adult, by label VALUE, and never sensitive', () => {
   const withLabel = (val) => ({
     thread: {
       post: {
@@ -224,14 +230,15 @@ test('sensitive reflects label VALUES, not mere presence of any label', () => {
     },
   })
 
-  const porn = normalizeBluesky(withLabel('porn'), ref)
-  assert.equal(porn.sensitive, true, 'porn is in the content-warning vocabulary')
-
-  const nudity = normalizeBluesky(withLabel('nudity'), ref)
-  assert.equal(nudity.sensitive, true, 'nudity is in the content-warning vocabulary')
+  for (const val of ['porn', 'sexual', 'nudity', 'graphic-media']) {
+    const post = normalizeBluesky(withLabel(val), ref)
+    assert.equal(post.adult, true, `${val} is in the adult vocabulary`)
+    assert.equal(post.sensitive, false, `${val} is a rating, not the author's warning, so the card draws no label`)
+  }
 
   const spam = normalizeBluesky(withLabel('spam'), ref)
-  assert.equal(spam.sensitive, false, 'a benign third-party label must NOT mark the post sensitive')
+  assert.equal(spam.adult, undefined, 'a benign third-party label must NOT mark the post adult')
+  assert.equal(spam.sensitive, false)
 })
 
 test('video alt text is preserved, not dropped', () => {

@@ -57,7 +57,7 @@ test('an archive card is the embed card\'s twin: the same media kind and url at 
     const a = normalizeReddit(archived(id, kind), ref)
     assert.ok(e && a, `${id}: both renders load`)
     assert.deepEqual(media(a), media(e), `${id}: the media`)
-    for (const k of ['title', 'canonical', 'sensitive', 'spoiler', 'link']) assert.equal(a[k], e[k], `${id}: ${k}`)
+    for (const k of ['title', 'canonical', 'sensitive', 'adult', 'spoiler', 'link']) assert.equal(a[k], e[k], `${id}: ${k}`)
     assert.deepEqual([a.ref, a.author.name], [e.ref, e.author.name], `${id}: the ref and the author`)
     assert.equal(Math.floor(e.createdAt.getTime() / 1000), a.createdAt.getTime() / 1000, `${id}: the date, to the second`)
   }
@@ -121,8 +121,10 @@ test('the fields that can change are Reddit\'s or left out; the archive\'s froze
   assert.deepEqual(bare.counts, { likes: undefined, replies: undefined })
 })
 
+// `.adult` since 2026-11-29, when Reddit's NSFW moved off `sensitive` so that it stops labelling the card
+// (types.ts Post.adult). Every assertion below is otherwise the one it was.
 test('NSFW is either source\'s, and a spoiler hides the body, with NSFW winning when a post is both', () => {
-  const nsfw = (got, sub) => normalizeReddit(got, { p: 'rd', sub, id: got.id }).sensitive
+  const nsfw = (got, sub) => normalizeReddit(got, { p: 'rd', sub, id: got.id }).adult === true
   assert.equal(nsfw(archived('1x2fqyu', 'nsfw-video'), 'HonkaiStarRail'), true)
   // Reddit's "[Mature Content]" alone, as for a post marked NSFW after the archive read it.
   assert.equal(nsfw(archived('1x2fqyu', 'nsfw-video', r => ({ ...r, over_18: false })), 'HonkaiStarRail'), true)
@@ -139,7 +141,8 @@ test('NSFW is either source\'s, and a spoiler hides the body, with NSFW winning 
   assert.equal(image.spoiler, true)
   const both = normalizeReddit(archived('1x2tkke', 'spoiler-text', r => ({ ...r, over_18: true })), { p: 'rd', sub: 'OnePiece', id: '1x2tkke' })
   assert.equal(both.spoiler, undefined, 'an NSFW post reads as NSFW only, as on the embed path')
-  assert.equal(both.sensitive, true)
+  assert.equal(both.adult, true)
+  assert.equal(both.sensitive, false)
 })
 
 test('a link under the wrong subreddit still renders the post, and that subreddit\'s tagline is not taken for its body', () => {

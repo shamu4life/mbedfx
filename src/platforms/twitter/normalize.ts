@@ -272,10 +272,13 @@ function build(json: Any, ref: Extract<PostRef, { p: 'x' }>): Post | null {
     createdAt: created,
     media: mediaFrom(json.mediaDetails),
     counts,
-    // possibly_sensitive IS a real signal here, unlike TikTok/Instagram which are always false (spec
+    // possibly_sensitive IS a real signal here, unlike TikTok/Instagram which have none (spec
     // §sensitive, fact 8). This is the SUCCESSFULLY-fetched sensitive post — distinct from the age
     // gate, which is a TweetTombstone with no post at all (refused by syndicationHasTweet below).
-    sensitive: !!json.possibly_sensitive,
+    // It is X's adult-media rating, so it is `adult` since 2026-11-29 and the card carries no label
+    // (types.ts Post.adult). X has no author-written content warning for `sensitive` to hold.
+    sensitive: false,
+    ...(json.possibly_sensitive ? { adult: true as const } : {}),
   }
 }
 
@@ -461,8 +464,10 @@ function buildGuest(base: Any, ref: Extract<PostRef, { p: 'x' }>): Post | null {
     media: mediaFrom(legacy.extended_entities?.media),
     counts,
     // possibly_sensitive is the successfully-fetched sensitive signal (fact 8), distinct from the age
-    // gate (a TweetTombstone, refused by guestOutcome before this ever runs).
-    sensitive: !!legacy.possibly_sensitive,
+    // gate (a TweetTombstone, refused by guestOutcome before this ever runs). `adult`, as on the
+    // syndication path above.
+    sensitive: false,
+    ...(legacy.possibly_sensitive ? { adult: true as const } : {}),
   }
 }
 

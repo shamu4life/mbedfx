@@ -2,7 +2,7 @@ import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import {
-  clipDimensions, normalizeTwitchClip, pickRendition, signedClipUrl, twitchSensitive,
+  clipDimensions, normalizeTwitchClip, pickRendition, signedClipUrl, twitchAdult,
 } from '../src/platforms/twitch/normalize.ts'
 import { twitchForbidden } from '../src/platforms/twitch/fetch.ts'
 import { twitchMediaHost, proxyableVideoUrl } from '../src/mediaproxy.ts'
@@ -200,27 +200,35 @@ test('MatureGame IS NOT SPOILERED, AND THAT IS A MEASUREMENT', () => {
    * Scanned 1154 clips across the 30 channels live at the time (2026-07-27): 176 carried a label, and
    * EVERY ONE of the 176 was `MatureGame` — 15% of all clips, i.e. one in seven. Mapping it to
    * `sensitive` would spoiler one Twitch clip in seven in Discord and make the flag meaningless.
+   * The flag is `adult` since 2026-11-29 and draws no label, but /_api/v1 publishes it, so the same
+   * argument keeps MatureGame out of it.
    *
    * The fixture is a real `MatureGame` clip (auronplay, GTA V), so this is the measured negative.
    */
   assert.deepEqual(MATURE.contentClassificationLabels.map(l => l.id), ['MatureGame'], 'the fixture really is labelled')
   assert.equal(normalizeTwitchClip(asClip(MATURE), REF).sensitive, false, 'labelled, but not spoilered')
+  assert.equal(normalizeTwitchClip(asClip(MATURE), REF).adult, undefined, 'nor published as adult')
 })
 
-test('SexualThemes and DrugsIntoxication ARE spoilered — the two that match every other platform', () => {
+// REWRITTEN 2026-11-29: twitchSensitive became twitchAdult, because the two labels set Post.adult (an 18+
+// rating, drawn by no card) instead of Post.sensitive. The mapping rule is the same.
+test('SexualThemes and DrugsIntoxication ARE adult — the two that match every other platform', () => {
   /**
    * SYNTHETIC, and it says so. 1154 live clips yielded zero of either label, so no real payload was
    * captured; the workflow probe saw both in a wider 48-channel sweep, so the ids are real. This pins
    * the MAPPING RULE, not a capture — and the rule is what the other four exclusions are argued
-   * against in SENSITIVE_LABELS.
+   * against in ADULT_LABELS.
    */
-  assert.equal(twitchSensitive(['SexualThemes']), true)
-  assert.equal(twitchSensitive(['DrugsIntoxication']), true)
-  assert.equal(twitchSensitive(['MatureGame', 'SexualThemes']), true, 'labels stack; one match is enough')
+  assert.equal(twitchAdult(['SexualThemes']), true)
+  assert.equal(twitchAdult(['DrugsIntoxication']), true)
+  assert.equal(twitchAdult(['MatureGame', 'SexualThemes']), true, 'labels stack; one match is enough')
   for (const advisory of ['MatureGame', 'ProfanityVulgarity', 'DebatedSocialIssuesAndPolitics', 'Gambling']) {
-    assert.equal(twitchSensitive([advisory]), false, `${advisory} is advisory, not a content warning`)
+    assert.equal(twitchAdult([advisory]), false, `${advisory} is advisory, not a rating we act on`)
   }
-  assert.equal(twitchSensitive([]), false)
+  assert.equal(twitchAdult([]), false)
+  const rated = normalizeTwitchClip(asClip({ ...MATURE, contentClassificationLabels: [{ id: 'SexualThemes' }] }), REF)
+  assert.equal(rated.adult, true, 'and the normalizer sets adult from it')
+  assert.equal(rated.sensitive, false, 'never sensitive: a rating draws no label')
 })
 
 test('twitchForbidden reads a POSITIVE refusal, and is total over junk', () => {

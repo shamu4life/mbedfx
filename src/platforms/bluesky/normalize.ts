@@ -2,11 +2,13 @@ import type { Media, Post, PostRef, Profile, ProfileRef } from '../../types.ts'
 
 type Any = Record<string, any>
 
-// Bluesky's self-label content-warning vocabulary (the `val` values a labeler
-// attaches via com.atproto.label.defs#label). Third-party labelers can apply
-// arbitrary non-sensitive labels (spam, community moderation, etc.), so we key
-// off these specific values rather than "any label is present".
-const SENSITIVE_LABELS = new Set(['porn', 'sexual', 'nudity', 'graphic-media'])
+// Bluesky's adult-content label vocabulary (the `val` values a labeler, or the
+// author as a self-label, attaches via com.atproto.label.defs#label). Third-party
+// labelers can apply arbitrary non-adult labels (spam, community moderation, etc.),
+// so we key off these specific values rather than "any label is present". They set
+// Post.adult, not Post.sensitive, since 2026-11-29: the owner decided an adult rating
+// unfurls with no `[sensitive]` label and no blur.
+const ADULT_LABELS = new Set(['porn', 'sexual', 'nudity', 'graphic-media'])
 
 /** at://{did-or-handle}/app.bsky.feed.post/{rkey} -> a ref of that post's own identity. */
 function refFromUri(uri: unknown, fallbackHandle: string): Extract<PostRef, { p: 'bs' }> | null {
@@ -108,8 +110,9 @@ function build(p: Any, ref: Extract<PostRef, { p: 'bs' }>, record: Any, embed: A
     media: mediaFrom(embed),
     counts: { likes: p.likeCount, reposts: p.repostCount, replies: p.replyCount },
     // Bluesky exposes moderation labels on the record; only specific label VALUES
-    // mean sensitive — a third-party labeler's "spam" tag must not count.
-    sensitive: Array.isArray(p.labels) && p.labels.some((l: Any) => SENSITIVE_LABELS.has(l?.val)),
+    // mean adult — a third-party labeler's "spam" tag must not count.
+    sensitive: false,
+    ...(Array.isArray(p.labels) && p.labels.some((l: Any) => ADULT_LABELS.has(l?.val)) ? { adult: true as const } : {}),
   }
 }
 
