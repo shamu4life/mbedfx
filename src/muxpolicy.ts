@@ -253,6 +253,13 @@ export const YT_PROMISE_MAX_SECONDS = 240
  * The owner's report was the symptom: a play button that plays nothing, over a `/_media/{key}/0`
  * slot measured answering HTTP 503 with zero bytes. Discord had been promised a video that no
  * amount of waiting could produce, and it froze that card.
+ *
+ * SINCE 2026-11-29 `gated` MEANS WALLED (normalize.ts ytWalled), so an age-restricted video the account
+ * jar plays carries no flag and is promisable like any other. Left that way on purpose: its record says
+ * a logged-in extract selected a format, and the mux sends a jar from the same pool, so the promise is
+ * as keepable as an ordinary video's. The ordinary risk is the large one, and it is why YT_PROMISE is
+ * off in production. A pool with one dead account among live ones adds a smaller risk on top: the
+ * meta call and the mux pick accounts independently.
  */
 export function promisable(
   m: { live?: true; gated?: true; duration?: number } | null | undefined,

@@ -352,9 +352,11 @@ test('A GATED RECORD WRITTEN WITH NO JAR IS REFUSED once a pool is filled, and k
    * re-pasting reads the same record. The operator would see no change, then see `pool_unused` and be
    * told by docs/CREDENTIALS.md that their brand-new accounts are dead.
    *
-   * THE THIRD CASE IS WHAT KEEPS THIS FROM BEING A GENERATION BUMP IN DISGUISE. A record that DID carry
-   * a jar and still says gated is a measured answer — "logged in, still walled" — and re-extracting it
-   * would spend a container call per gated video per cold view, forever, to re-learn one fact.
+   * THE JARRED CASES ARE WHAT KEEP THIS FROM BEING A GENERATION BUMP IN DISGUISE. A record that DID carry
+   * a jar and says whether its extract selected a format (`formatSelected`, since 2026-11-29) is a
+   * measured answer either way, and re-extracting it would spend a container call per gated video per
+   * cold view, forever, to re-learn one fact. A jarred record WITHOUT that field is not one: see the
+   * rewritten note at FILLday0003.
    *
    * Asserted through the REAL platform arm, on the Post it builds, because that read is the one every
    * renderer and the post cache see — a record refused there is a post with no date rather than a card
@@ -379,8 +381,22 @@ test('A GATED RECORD WRITTEN WITH NO JAR IS REFUSED once a pool is filled, and k
   assert.equal(await dated('FILLday0002', GATED, {}), 1256453853000,
     'with NO pool configured nothing is invalidated — every fork and every deploy that will never set a '
     + 'secret keeps its whole cache, which is what makes this free to merge')
-  assert.equal(await dated('FILLday0003', { ...GATED, jarred: true }, YT), 1256453853000,
-    'a record that CARRIED a jar and still said gated is a measured answer, not an unanswered question')
+  /**
+   * REWRITTEN 2026-11-29. This line used to assert that `{ ...GATED, jarred: true }` is kept, as "a
+   * measured answer, not an unanswered question". It was never measured: yt-dlp reports `age_limit: 18`
+   * logged in or not, so a jar that PLAYED the video wrote the same record, and on production that day
+   * yt:G0sORVBL4kM's card said "Sign-in required" with its jarred mux complete in R2. The record now
+   * carries `formatSelected`, the container extract's own answer, and the rule moved with it: kept when
+   * it carries the answer either way, refused (and re-asked with the jar) when it predates the field.
+   */
+  assert.equal(await dated('FILLday0003', { ...GATED, jarred: true }, YT), 0,
+    'a jarred gated record with NO formatSelected cannot say whether the jar played, so it is refused')
+  assert.equal(await dated('FILLday0006', { ...GATED, jarred: true, formatSelected: false }, YT), 1256453853000,
+    'jarred and nothing selected is the measured "logged in, still walled" answer, and it is kept')
+  assert.equal(await dated('FILLday0007', { ...GATED, jarred: true, formatSelected: true }, YT), 1256453853000,
+    'jarred and a format selected is kept too: it is the record that lets the video play')
+  assert.equal(await dated('FILLday0008', { ...GATED, jarred: true }, {}), 1256453853000,
+    'and with NO pool the field-less record is still kept, so a deployment without YT_ACCOUNTS loses nothing')
   assert.equal(await dated('FILLday0004', { timestamp: 1256453853 }, YT), 1256453853000,
     'an UNGATED record is never touched — ordinary traffic must not pay for this')
 })
@@ -538,8 +554,19 @@ test('YOUTUBE COUNTS pool_unused WHEN THE JAR WAS SENT AND age_limit CAME BACK A
     return outcomes(env, 'yt')
   }
   const YT = { YT_ACCOUNTS: pool({ cookies: COOKIE }) }
-  assert.ok((await run(YT, 'JARyt000004', { ageLimit: 18, jarred: true })).includes('pool_unused'),
-    'the jar was spent and the wall held anyway = the signal')
+  /**
+   * REWRITTEN AGAIN 2026-11-29: the first case seeds `formatSelected: false`. "Jarred and gated" was
+   * the whole signal until then, and that record is also what a jar that PLAYS the video writes (yt-dlp
+   * says 18 either way). Now the record says which. The two cases after it are the ones the old seed
+   * could not tell apart.
+   */
+  assert.ok((await run(YT, 'JARyt000004', { ageLimit: 18, jarred: true, formatSelected: false })).includes('pool_unused'),
+    'the jar was spent and the extract still selected nothing = the signal')
+  assert.ok(!(await run(YT, 'JARyt000008', { ageLimit: 18, jarred: true, formatSelected: true })).includes('pool_unused'),
+    'the jar was spent and the extract SELECTED A FORMAT: the pool works, and counting it would send '
+    + 'an operator to rotate the one account playing their age-restricted videos')
+  assert.ok(!(await run(YT, 'JARyt000009', { ageLimit: 18, jarred: true })).includes('pool_unused'),
+    'a jarred record from before the field is refused unread, so it cannot report the pool dead either')
   assert.ok(!(await run({}, 'JARyt000005', { ageLimit: 18, jarred: true })).includes('pool_unused'),
     'no pool, no signal — an age-gated video with no accounts configured is expected, not a fault')
   assert.ok(!(await run(YT, 'JARyt000006', { ageLimit: 0, jarred: true })).includes('pool_unused'),
