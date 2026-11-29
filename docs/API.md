@@ -244,13 +244,13 @@ on the post or marked its media sensitive, which only Mastodon and Misskey let a
 what it meant before `adult` existed (added 2026-11-29), so a consumer that hides `sensitive` posts
 still hides the same ones. A post that is `sensitive` and not `adult` carries its author's warning.
 Both fields describe the post's own flags. A quoted post's flags aren't published, and neither is its
-media ([`quote`](#quote)). Both come from `contentFlags` (`src/worker.ts`).
+media ([`quote`](#quote)). `contentFlags` (`src/worker.ts`) computes them.
 
-Since 2026-11-29 the cards treat the two differently, on the owner's decision, and blur neither. An
+Since 2026-11-29 the cards treat them differently, on the owner's decision, and neither is blurred. An
 `adult` post unfurls like any other post, with no label. An author's warning puts `[sensitive]` at
-the start of the card's body and of `og:description`, though never in `text`.
-A quoted post with its author's warning gets the label too, when it adds a picture to the card
-(`isSensitive`, `src/render/embed.ts`).
+the start of the card's body and of `og:description`, though never in `text`. A quoted post with its
+author's warning gets the label too, when it adds a picture to the card (`isSensitive`,
+`src/render/embed.ts`).
 
 ### `spoiler`
 

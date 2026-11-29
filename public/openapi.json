@@ -344,11 +344,11 @@
           },
           "sensitive": {
             "type": "boolean",
-            "description": "`true` when the platform rates the post adult (`adult`) or its author put a content warning on it or marked its media sensitive (Mastodon, Misskey). The post's own flags only; v1 publishes nothing about the quoted post's. Since 2026-11-29 the cards label only the author's warning, with `[sensitive]`, and blur neither."
+            "description": "`true` when the platform rates the post adult (see `adult`), and when its author put a content warning on it or marked its media sensitive (Mastodon, Misskey). The post's own flags only; v1 publishes none of the quoted post's. Since 2026-11-29 the cards label only the author's warning, with `[sensitive]`, and blur neither."
           },
           "adult": {
             "type": "boolean",
-            "description": "`true` when the platform rates the post adult (18+): YouTube's age restriction, Instagram's age gate, Reddit's and Lemmy's NSFW, X's `possibly_sensitive`, Bluesky's porn, sexual, nudity and graphic-media labels, Imgur's mature flag, PeerTube's NSFW, Twitch's sexual-themes and drugs labels. `sensitive` is also `true` for these. Added 2026-11-29, when the cards stopped labelling these posts."
+            "description": "`true` when the platform rates the post adult (18+): YouTube's age restriction, Instagram's age gate, Reddit's and Lemmy's NSFW, X's `possibly_sensitive`, Bluesky's porn, sexual, nudity and graphic-media labels, Imgur's mature flag, PeerTube's NSFW, Twitch's sexual-themes and drugs labels. `sensitive` is also `true` for these. Added 2026-11-29, when the cards stopped labelling adult-rated posts."
           },
           "spoiler": {
             "type": "boolean",
