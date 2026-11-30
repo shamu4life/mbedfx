@@ -184,9 +184,12 @@ export function cookiesFor(
  *     anything about a line, because the line is the credential.
  *   - Expiry 0 or empty is a session cookie and is sent. A past expiry is not (http.cookiejar's
  *     `return_ok_expires`), so a jar that has aged out sends nothing rather than dead cookies.
- *   - The domain matches the host itself, and a parent of it only when the entry says so (a leading
- *     dot, or TRUE in the second field). The path is a prefix of the url's. A secure cookie goes only
- *     to https.
+ *   - The domain matches the host itself or any parent of it, WHATEVER THE SECOND FIELD SAYS. That is
+ *     what yt-dlp does, because it sends through http.cookiejar's DefaultCookiePolicy, whose default
+ *     `strict_ns_domain` is DomainLiberal: a Netscape cookie goes wherever ("." + host) ends with
+ *     ("." + domain), so a host-only `instagram.com` cookie reaches www.instagram.com. A browser would
+ *     not send it; matching yt-dlp keeps a jar meaning the same here and in the container. The path is
+ *     a prefix of the url's. A secure cookie goes only to https.
  *
  * NAMES AND VALUES ARE CHARSET-CHECKED, AND A COOKIE THAT FAILS IS DROPPED, NEVER REPAIRED. A control
  * character in a header value makes Headers throw, and undici's TypeError quotes the value it refused,
@@ -215,10 +218,9 @@ export function cookieHeaderFor(jar: unknown, url: string, nowSec: number): stri
     if (!line.trim() || line.startsWith('#')) continue
     const f = line.split('\t')
     if (f.length !== 7) continue
-    const [domainField, subdomains, path, secure, expiry, name, value] = f
+    const [domainField, , path, secure, expiry, name, value] = f
     const domain = domainField.toLowerCase().replace(/^\./, '')
-    const wide = domainField.startsWith('.') || subdomains.toUpperCase() === 'TRUE'
-    if (!domain || !(host === domain || (wide && host.endsWith(`.${domain}`)))) continue
+    if (!domain || !(host === domain || host.endsWith(`.${domain}`))) continue
     if (!u.pathname.startsWith(path || '/')) continue
     if (secure.toUpperCase() === 'TRUE' && u.protocol !== 'https:') continue
     if (expiry && !/^\d+(?:\.\d+)?$/.test(expiry)) continue

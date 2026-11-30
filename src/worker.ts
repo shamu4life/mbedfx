@@ -32,7 +32,7 @@ import { fetchTikTok, isTikTokCdnHost, resolveTikTokShortlink, TIKTOK_UA, withRe
 import { AWEME_PLAY, normalizeTikTok, tiktokGate, tiktokRefFrom, videoDetailScope } from './platforms/tiktok/normalize.ts'
 import {
   fetchInstagram, fetchInstagramAudienceGate, fetchInstagramFullPage, fetchInstagramGraphQLMedia, fetchInstagramLoggedIn,
-  fetchInstagramUserFeed, type GraphQLVia,
+  fetchInstagramUserFeed, IG_LOGIN_MS, readableByPk, type GraphQLVia,
 } from './platforms/instagram/fetch.ts'
 import { probeInstagramGraphQL } from './platforms/instagram/probe.ts'
 import {
@@ -357,22 +357,40 @@ function prewarmLinked(link: string, env: Env, ctx: ExecutionContext | undefined
  * the cookie-free reads produced Instagram's OWN age verdict: `failure_reason:"MA"` on the full page
  * (instagramAgeGate), or, on a reel every recovery left without its video, oEmbed's age answer
  * (instagramAudienceGate). An ordinary post, a copyright-struck reel, a deleted or private post and a
- * reel Instagram gives no reason for never reach here, so the account is never spent on them.
+ * reel Instagram gives no reason for never reach here, so the account is never spent on them. Nor is a
+ * code that is not its pk's own spelling (readableByPk): the read would be a guaranteed miss.
  *
- * AT MOST ONCE PER POST PER COLO PER POST_TTL (900 s), three ways:
- *   - A card the read draws is returned to loadPost, which caches it like any other post for
- *     POST_TTL. Its CDN urls carry an expiry of their own (`oe`), and 15 minutes sits well inside it:
- *     the reel captured logged out on 2026-10-14 (instagram-graphql-reel.json) carries a video `oe` of
- *     2026-10-15 22:10 UTC. A logged-in answer's expiry is not measured. The post cache is per colo, so
- *     a gated post viewed from two colos is read once in each.
- *   - A read that draws no card leaves a marker in the same cache (`d.cache`, threaded in as `cache`)
- *     for POST_TTL, keyed on the shortcode alone. A null is never cached by loadPost and the 🔞 card is
- *     never response-cached, so without it every fetch of a gated post would spend the account again,
- *     and a dead or flagged account is where that costs most.
- *   - Two requests for one post in one isolate share one read (igLoginInflight). Discord's head and
- *     activity fetches arrive together on a first paste.
- * The marker holds no cookie, no account and no verdict, only the fact of a read. Its key is
- * `mbedfx.internal`, the namespace /_igprobe uses, not cacheUrl's, so no post key can collide with it.
+ * HOW OFTEN, and every bound holds in this isolate even where Cloudflare's Cache API does nothing:
+ *   - THE MEMO (igLoginMemo): what a read returned, card or null, is kept in memory for POST_TTL
+ *     (900 s) per post, at most IG_LOGIN_MEMO_MAX posts. It exists because Cloudflare documents working
+ *     Cache API operations only for Workers on custom domains (workers/runtime-apis/cache, read
+ *     2026-11-29), and wrangler.jsonc and wrangler.free.jsonc deploy to *.workers.dev. Measured by
+ *     review on 2026-11-29 with a cache that stores nothing: one paste made five reads, the head and
+ *     each of four /_media range requests, since each re-runs this arm on a post-cache miss. It also
+ *     covers a request that arrives after a read finished and before loadPost's cache.put lands
+ *     (measured by the same review: two reads).
+ *   - IN FLIGHT (igLoginInflight): requests for one post in one isolate share one read. Discord's head
+ *     and activity fetches arrive together on a first paste.
+ *   - THE MARKER: a read that drew no card leaves a marker in the post cache (`d.cache`, threaded in
+ *     as `cache`) for POST_TTL, keyed on the shortcode alone, so other isolates in the colo skip the
+ *     read too. A card goes into the post cache through loadPost like any post. Both hold only where
+ *     the Cache API works: a custom domain, not *.workers.dev. Whether it holds for requests reaching
+ *     this Worker through a guest host's service binding (guesthost.ts) is not documented and not
+ *     measured; the memo bounds those either way.
+ *   - THE CEILING: at most IG_LOGIN_PER_MINUTE reads in any minute and IG_LOGIN_PER_HOUR in any hour,
+ *     per isolate, across all posts. /_card and /_api/v1 are public, so without it anyone could spend
+ *     the account once per distinct gated post as fast as they could name them. Real gated traffic is
+ *     about 6 to 14 posts a day (production, late November 2026), so the ceiling only meets abuse or a
+ *     viral wave. Over it the 🔞 card is served with no read, counted `login_capped`.
+ *   - THE DEADLINE: the read gets what is left of the caller's budget (`byMs`, an absolute time the
+ *     ig arm computes from metaBudgetMs), never more than IG_LOGIN_MS, and is skipped below
+ *     IG_LOGIN_MIN_MS, counted `login_late`. The bot head awaits getPost with no deadline of its own,
+ *     so a read at the end of a slow chain would otherwise push Discord past its patience.
+ * The memo and the marker hold no cookie and no account. The marker's key is `mbedfx.internal`, the
+ * namespace /_igprobe uses, not cacheUrl's, so no post key can collide with it. A card's CDN urls carry
+ * an expiry of their own (`oe`), and 900 s sits well inside it: the reel captured logged out on
+ * 2026-10-14 (instagram-graphql-reel.json) carries a video `oe` of 2026-10-15 22:10 UTC. A logged-in
+ * answer's expiry is not measured.
  *
  * WHICH ACCOUNT: round-robin within the isolate from a random start, over the accounts whose jar
  * carries an Instagram `sessionid` (yt-dlp's `_is_logged_in`) and that this isolate has not benched.
@@ -387,14 +405,23 @@ function prewarmLinked(link: string, env: Env, ctx: ExecutionContext | undefined
  * gives the next gated post the live accounts, and it bounds how often a locked session is shown to
  * Instagram again. A miss is not benched: nothing in it blames the account.
  *
- * COUNTED HERE, once per read made: login_recovered, login_dead or login_miss (analytics.ts). The
- * callers count the 🔞 card's own counters only when this returns null.
+ * COUNTED HERE (analytics.ts): login_recovered, login_dead or login_miss once per read made;
+ * login_capped, login_late or login_nojar when a read was due and not made. A memo, in-flight or marker
+ * hit counts nothing. The callers count the 🔞 card's own counters only when this returns null.
  */
 const IG_LOGIN_BENCH_MS = POST_TTL * 1000
+const IG_LOGIN_MEMO_MS = POST_TTL * 1000
+const IG_LOGIN_MEMO_MAX = 64
+const IG_LOGIN_PER_MINUTE = 3
+const IG_LOGIN_PER_HOUR = 20
+/** Below this much of the caller's budget the read is not started. Not measured against the endpoint. */
+const IG_LOGIN_MIN_MS = 500
 /** The path the jar's cookies are matched against: the media-info api fetchInstagramLoggedIn asks. */
 const IG_LOGIN_URL = 'https://www.instagram.com/api/v1/media/'
 const igLoginBench = new Map<number, number>()
 const igLoginInflight = new Map<string, Promise<Post | null>>()
+const igLoginMemo = new Map<string, { at: number; post: Post | null }>()
+const igLoginReads: number[] = []
 let igLoginTurn = Math.floor(Math.random() * 0x10000)
 
 const igLoginMarker = (code: string): string => `https://mbedfx.internal/iglogin/${encodeURIComponent(code)}`
@@ -408,29 +435,45 @@ function jarTag(header: string): number {
   return h >>> 0
 }
 
-/** Test seam: forget benched accounts and the in-flight reads. */
+/** Test seam: forget benched accounts, in-flight reads, the memo and the ceiling's count. */
 export function resetIgLoginForTests(): void {
   igLoginBench.clear()
   igLoginInflight.clear()
+  igLoginMemo.clear()
+  igLoginReads.length = 0
 }
 
-async function igLoggedIn(ref: PostRef, env: Env, client: ClientClass, cache?: CacheLike): Promise<Post | null> {
-  if (ref.p !== 'ig' || ref.kind === 'story') return null
-  const pool = accountPool(env, 'ig')
-  if (!pool.length) return null
+/** A memoized card is handed out as a copy, so no caller can change what the next one gets. */
+const memoCopy = (post: Post | null): Post | null => (post ? structuredClone(post) : null)
+
+function remember(code: string, post: Post | null, at: number): void {
+  igLoginMemo.delete(code)
+  igLoginMemo.set(code, { at, post })
+  // Oldest first: a Map iterates in insertion order, and a re-set moves the key to the end.
+  while (igLoginMemo.size > IG_LOGIN_MEMO_MAX) igLoginMemo.delete(igLoginMemo.keys().next().value as string)
+}
+
+async function igLoggedIn(
+  ref: PostRef, env: Env, client: ClientClass, cache: CacheLike | undefined, byMs: number,
+): Promise<Post | null> {
+  if (ref.p !== 'ig' || ref.kind === 'story' || !readableByPk(ref.code)) return null
+  if (!accountPool(env, 'ig').length) return null
+  const memo = igLoginMemo.get(ref.code)
+  if (memo && Date.now() - memo.at < IG_LOGIN_MEMO_MS) return memoCopy(memo.post)
   const running = igLoginInflight.get(ref.code)
-  if (running) return running
-  const read = igLoginOnce(ref, env, client, cache)
+  if (running) return running.then(memoCopy)
+  const read = igLoginOnce(ref, env, client, cache, byMs)
   igLoginInflight.set(ref.code, read)
   try {
-    return await read
+    return memoCopy(await read)
   } finally {
     igLoginInflight.delete(ref.code)
   }
 }
 
 async function igLoginOnce(
-  ref: Extract<PostRef, { p: 'ig'; kind: 'p' | 'reel' | 'tv' }>, env: Env, client: ClientClass, cache?: CacheLike,
+  ref: Extract<PostRef, { p: 'ig'; kind: 'p' | 'reel' | 'tv' }>, env: Env, client: ClientClass,
+  cache: CacheLike | undefined, byMs: number,
 ): Promise<Post | null> {
   const marker = igLoginMarker(ref.code)
   if (cache && await cache.match(marker).catch(() => undefined)) return null
@@ -439,14 +482,27 @@ async function igLoginOnce(
     .map(a => cookieHeaderFor(a.cookies, IG_LOGIN_URL, Math.floor(now / 1000)))
     .filter(h => /(?:^|; )sessionid=[^;]/.test(h))
   if (!jars.length) {
-    count(env, 'ig', 'login_dead', client)
+    count(env, 'ig', 'login_nojar', client)
     return null
   }
   const live = jars.filter(h => (igLoginBench.get(jarTag(h)) ?? 0) <= now)
   if (!live.length) return null
+  const left = byMs - now
+  if (!(left >= IG_LOGIN_MIN_MS)) {
+    count(env, 'ig', 'login_late', client)
+    return null
+  }
+  while (igLoginReads.length && now - igLoginReads[0] >= 3_600_000) igLoginReads.shift()
+  const lastMinute = igLoginReads.filter(t => now - t < 60_000).length
+  if (lastMinute >= IG_LOGIN_PER_MINUTE || igLoginReads.length >= IG_LOGIN_PER_HOUR) {
+    count(env, 'ig', 'login_capped', client)
+    return null
+  }
+  igLoginReads.push(now)
   const jar = live[igLoginTurn++ % live.length]
-  const answer = await fetchInstagramLoggedIn(ref.code, jar)
+  const answer = await fetchInstagramLoggedIn(ref.code, jar, Math.min(IG_LOGIN_MS, left))
   const post = instagramLoggedInCard(answer, ref)
+  remember(ref.code, post, Date.now())
   if (post) {
     count(env, 'ig', 'login_recovered', client)
     return post
@@ -538,6 +594,12 @@ export async function liveFetchPost(
       return null
     }
     case 'ig': {
+      /**
+       * THE LOGGED-IN READ'S DEADLINE, taken now so it is a budget on the whole load: the caller's
+       * metaBudgetMs (the /_card and /_api/v1 seams pass what is left of theirs), or the crawler's
+       * META_TIMEOUT_MS, which is HTML_DEADLINE_MS less the mux floor. igLoggedIn reads only what is left.
+       */
+      const igBy = Date.now() + (metaBudgetMs ?? META_TIMEOUT_MS)
       const got = await fetchInstagram(ref)
       if (!got.ok) {
         /**
@@ -684,7 +746,7 @@ export async function liveFetchPost(
              * card with its video, unblurred (the owner's choice for 18+), and counts `login_recovered` beside
              * the `fullpage_recovered` already counted above.
              */
-            const signedIn = await igLoggedIn(ref, env, client, cache)
+            const signedIn = await igLoggedIn(ref, env, client, cache, igBy)
             if (signedIn) return signedIn
             // Its own counter, not the `age_restricted` gate counter, because this card renders. See Outcome2.
             count(env, 'ig', 'reel_age_gated', client)
@@ -718,14 +780,15 @@ export async function liveFetchPost(
            * Until 2026-11-29 the jar reached only the container, which this arm never calls, so a filled
            * pool changed nothing here and pool_unused said only that the credential was in the wrong place.
            */
-          const signedIn = await igLoggedIn(ref, env, client, cache)
+          const signedIn = await igLoggedIn(ref, env, client, cache, igBy)
           if (signedIn) return signedIn
           count(env, 'ig', age, client)
           /**
            * THE POOL IS SET AND THE WALL HELD. Since the logged-in read exists this is the 🔞 card served
-           * with an account in the pool, so it falls as the pool works, and `login_dead` / `login_miss`
-           * (counted inside igLoggedIn) say why it did not. With no read made (the marker says this post
-           * was read in the last POST_TTL, or every account is benched) it is the only point.
+           * with an account in the pool, so it falls as the pool works, and the `login_*` outcomes
+           * (counted inside igLoggedIn) say why it did not. With no read made and none due (the memo or
+           * the marker says this post was read in the last POST_TTL, or every account is benched) it is
+           * the only point.
            *
            * Kept a counter rather than a comment for the reason the predicate it replaces failed: an
            * inert credential that is documented is still rediscovered from a card, while one that is

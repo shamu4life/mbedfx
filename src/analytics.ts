@@ -64,27 +64,32 @@ export type Outcome2 =
   //
   // On `ig` since 2026-11-29 it is the 🔞 card served while IG_ACCOUNTS holds an account, on both age
   // walls (`age_restricted` and `reel_age_gated`), and a gated post the logged-in read turned into a
-  // card does NOT count, so it falls as the pool works. The `login_*` trio below says why it did not.
+  // card does NOT count, so it falls as the pool works. The `login_*` outcomes below say why it did not.
   //
   // It exists because the predicate it replaces (`credentialSeamArmed`) was written for exactly this
   // purpose and then never called from anywhere, so it made nothing visible at all. A counter in the
   // arm that would have used the credential is the version that cannot rot the same way.
   | 'pool_unused'
-  // INSTAGRAM'S LOGGED-IN READ, one point per read actually made (igLoggedIn in worker.ts, since
-  // 2026-11-29). It runs only on a post the cookie-free reads already found age-gated, with an account
-  // from IG_ACCOUNTS, at most once per post per colo per POST_TTL.
+  // INSTAGRAM'S LOGGED-IN READ (igLoggedIn in worker.ts, since 2026-11-29). It is due only on a post the
+  // cookie-free reads already found age-gated, with an account in IG_ACCOUNTS, and at most once per post
+  // per isolate per POST_TTL (once per colo too where the Cache API works). One point per read made:
   //   login_recovered  the read drew the post as an ordinary card. No gate counter, and no pool_unused.
-  //   login_dead       Instagram said the session is gone (a login wall, a checkpoint, `require_login`,
-  //                    an HTML page in place of JSON; instagramSessionDead). The account needs
-  //                    replacing. Also counted, with no request made, when no account in the pool has
-  //                    an Instagram `sessionid` in its jar, which needs the same fix.
-  //   login_miss       a read that drew no card for any other reason: a timeout, a refusal naming no
-  //                    session sign, an answer about a different post, or a reel with no video in it
-  //                    (an account too young for the wall, most likely). Not the account's fault as far
-  //                    as anything here can tell, so it is not benched.
-  // Each miss or death also leaves today's 🔞 card and its counters (`age_restricted` or
-  // `reel_age_gated`, and `pool_unused`), so the trio is read beside those, never instead of them.
-  | 'login_recovered' | 'login_dead' | 'login_miss'
+  //   login_dead       Instagram named the session as gone: a redirect to the login page, a checkpoint
+  //                    or a suspension, `login_required`, `challenge_required`, or `require_login`
+  //                    without a rate-limit message (instagramSessionDead). The account needs replacing.
+  //   login_miss       no card for any other reason: a timeout, a rate limit, an HTML page, a refusal
+  //                    naming no session sign, an answer about a different post, or a video item with
+  //                    no video in it (an account too young for the wall, most likely). Nothing here
+  //                    blames the account, so it is not benched.
+  // And one point when a read was due and NOT made, so the account was not spent:
+  //   login_capped     the isolate's ceiling (3 reads a minute, 20 an hour, across posts) was reached.
+  //                    Abuse through the public /_card and /_api/v1, or a viral wave.
+  //   login_late       less than IG_LOGIN_MIN_MS of the caller's budget was left at the gate.
+  //   login_nojar      no account in the pool has an Instagram `sessionid` in its jar. Fix the secret;
+  //                    a separate name so a broken jar is not mistaken for accounts Instagram locked.
+  // Every one but login_recovered leaves today's 🔞 card and its counters (`age_restricted` or
+  // `reel_age_gated`, and `pool_unused`), so these are read beside those, never instead of them.
+  | 'login_recovered' | 'login_dead' | 'login_miss' | 'login_capped' | 'login_late' | 'login_nojar'
   // HOW MANY REDIRECTS TIKTOK PUTS BETWEEN DISCORD AND THE BYTES, counted because the answer went
   // wrong silently and stayed wrong for three weeks.
   //

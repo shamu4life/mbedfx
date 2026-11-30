@@ -842,27 +842,45 @@ export function resetInstagramSessionForTests(): void {
  * its own and nothing downstream needs it. A throw (timeout, reset, a header Headers refused) is caught
  * and returns null without its message, because undici's TypeError quotes a header value it refuses.
  *
- * IG_LOGIN_MS bounds it because this runs at the end of the slowest Instagram path there is (embed,
- * GraphQL, full page, then on a reel the feed and oEmbed too), and a deadline is a budget on the whole
- * response. 2.5 s is not measured against this endpoint; the logged-out ruling call it resembles
+ * THE TIMEOUT IS THE CALLER'S, `timeoutMs`, taken from what is left of the whole response's budget
+ * (igLoggedIn in worker.ts), because this runs at the end of the slowest Instagram path there is
+ * (embed, GraphQL, full page, then on a reel the feed and oEmbed too). IG_LOGIN_MS is only its
+ * ceiling. 2.5 s is not measured against this endpoint; the logged-out ruling call it resembles
  * answered in about 100 ms from production (2026-11-24).
+ *
+ * ONLY A CODE THAT IS ITS PK'S OWN SPELLING (readableByPk). A different spelling of the same pk would
+ * spend a read on an answer v1Item then refuses, because the item's `code` is the canonical one.
  */
 export const IG_LOGIN_MS = 2500
 export type LoggedInAnswer = { status: number; redirect: string; body: string }
 
-export async function fetchInstagramLoggedIn(code: unknown, cookie: unknown): Promise<LoggedInAnswer | null> {
-  if (typeof code !== 'string' || !SHORTCODE.test(code)) return null
+/**
+ * IS THIS CODE THE ONE SPELLING OF ITS MEDIA PK? Pure. A shortcode is the pk in base64url digits
+ * (shortcodeToPk), so a leading `A` (a zero digit) spells the same pk as the code without it, and
+ * yt-dlp's `_id_to_pk` cuts the last 28 characters off a code longer than 28 (a private post's padded
+ * share code). Either way the read would ask about a pk whose item carries a different `code`, which
+ * the card refuses, so every such spelling would be a read spent on a guaranteed `login_miss`. A real
+ * code never starts with `A`, because a pk has no leading zero digits.
+ */
+export function readableByPk(code: unknown): boolean {
+  return typeof code === 'string' && /^[B-Za-z0-9_-][A-Za-z0-9_-]{0,27}$/.test(code)
+}
+
+export async function fetchInstagramLoggedIn(
+  code: unknown, cookie: unknown, timeoutMs: number = IG_LOGIN_MS,
+): Promise<LoggedInAnswer | null> {
+  if (!readableByPk(code)) return null
   if (typeof cookie !== 'string' || !cookie) return null
-  // yt-dlp's _id_to_pk drops the 28 characters a private post's long shortcode carries after its id.
-  const pk = shortcodeToPk(code.length > 28 ? code.slice(0, -28) : code)
+  const pk = shortcodeToPk(code as string)
   if (!pk) return null
+  const ms = Math.min(IG_LOGIN_MS, Math.max(1, Math.floor(Number.isFinite(timeoutMs) ? timeoutMs : IG_LOGIN_MS)))
   try {
     // NO-RETRY: deliberate. One read per gated post is the owner's rule, and a retry would spend the
     // throwaway account twice on the same post for an answer a flagged session will not change.
     const res = await fetch(`https://www.instagram.com/api/v1/media/${pk}/info/`, {
       method: 'GET',
       redirect: 'manual',
-      signal: AbortSignal.timeout(IG_LOGIN_MS),
+      signal: AbortSignal.timeout(ms),
       headers: {
         'x-ig-app-id': IG_WEB_APP_ID, 'x-asbd-id': '359341', 'x-ig-www-claim': '0',
         origin: 'https://www.instagram.com', accept: '*/*', 'user-agent': BROWSER_UA,

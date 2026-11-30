@@ -114,7 +114,11 @@ What a Free deployment does without the container (`wrangler.free.jsonc` explain
 - A video that needs muxing shows its cover image, YouTube cards use YouTube's own player, and
   `/_clients` answers 503.
 - `YT_ACCOUNTS` does nothing, because it's spent inside the container. `IG_ACCOUNTS` still works
-  on age-gated Instagram posts, because the Worker reads those itself.
+  on age-gated Instagram posts, because the Worker reads those itself. On `*.workers.dev`, where
+  this file deploys, count on Cloudflare's Cache API storing nothing (its docs promise working cache
+  operations only on custom domains), so the post cache and the marker that keep a gated post from
+  being read twice in a colo don't hold. What still holds is each Worker instance's own limit: one
+  read per post every 15 minutes, and 3 reads a minute and 20 an hour across posts.
 
 What nobody has checked:
 

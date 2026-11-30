@@ -562,8 +562,9 @@ test('INSTAGRAM COUNTS pool_unused ON THE AGE WALL ONLY WHEN THE POOL DID NOT BE
    * falls as the pool works, and the `login_*` outcomes say why it did not.
    *
    * THIS POOL'S JAR IS FOR `.example`, so it carries no Instagram `sessionid`. That is not logged in, as
-   * yt-dlp's `_is_logged_in` reads it: no request is made, and `login_dead` says the account needs
-   * replacing. The gate and pool_unused are counted as before.
+   * yt-dlp's `_is_logged_in` reads it: no request is made, and `login_nojar` says the secret needs fixing.
+   * (Until review the same day this counted `login_dead`, which read as accounts Instagram had locked and
+   * rose with every view rather than with any death.) The gate and pool_unused are counted as before.
    *
    * Driven through the real dispatcher against the REAL captured page (the 25+ account reported
    * 2026-07-28), because the arm is reached only after the embed surface fails AND the full page
@@ -582,7 +583,8 @@ test('INSTAGRAM COUNTS pool_unused ON THE AGE WALL ONLY WHEN THE POOL DID NOT BE
   const got = outcomes(withPool, 'ig')
   assert.ok(got.includes('age_restricted'), 'the gate is still counted exactly once, unchanged')
   assert.ok(got.includes('pool_unused'), 'and the configured-but-still-walled pool alongside it')
-  assert.ok(got.includes('login_dead'), 'and the reason: no account in the pool is logged in to Instagram')
+  assert.ok(got.includes('login_nojar'), 'and the reason: no account in the pool is logged in to Instagram')
+  assert.ok(!got.includes('login_dead'), 'which is not an account Instagram said was dead')
   assert.ok(!asked.some(u => u.includes('/api/v1/media/')), 'a jar with no session is never shown to Instagram')
 
   const noPool = countingEnv()

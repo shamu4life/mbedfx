@@ -63,15 +63,28 @@ request when it's logged in. If the answer is about the post, the card is an ord
 plays from Instagram's CDN through `/_media/`, and the card isn't blurred. An ordinary post never
 spends an account.
 
-A gated post is read at most once per colo every 15 minutes (`POST_TTL`). A card stays in the post
-cache that long. A read that drew no card leaves a marker for the same time, so the next view gets
-the 🔞 card without asking Instagram again. Two views arriving together share one read.
+How often an account gets spent:
+
+- Each Worker instance reads a gated post at most once every 15 minutes (`POST_TTL`) and keeps what
+  came back in memory, card or not. Two views arriving together share one read.
+- On a custom domain the whole colo shares that limit: a card sits in the post cache, and a read that
+  drew no card leaves a marker there. Cloudflare documents working Cache API operations only for
+  custom domains, so on `*.workers.dev` count on the per-instance limit alone.
+- Each instance makes at most 3 reads a minute and 20 an hour, across all posts. `/_card` and
+  `/_api/v1` are public, so anyone can name gated posts. Past the limit the 🔞 card goes out with no
+  read, and `ig`/`login_capped` counts it. Real traffic was about 6 to 14 gated posts a day in late
+  November 2026.
+- The read gets whatever is left of the request's time budget, at most 2.5 seconds. With under half
+  a second left it isn't made, and `ig`/`login_late` counts that.
 
 Accounts take turns, starting from a random one. Sometimes Instagram's answer shows the session has
-ended: a redirect to the login page or a checkpoint, `login_required`, `challenge_required`,
-`require_login`, or an HTML page where JSON belongs. That post gets the 🔞 card, `ig`/`login_dead`
-counts it, and that Worker instance skips the account for 15 minutes. `login_dead` is the counter
-that tells you to replace an account. `ig`/`pool_unused` counts every 🔞 card served while
+ended: a redirect to the login page, a checkpoint or a suspension, `login_required`,
+`challenge_required`, or `require_login` without a rate-limit message. That post gets the 🔞 card,
+`ig`/`login_dead` counts it, and that Worker instance skips the account for 15 minutes. `login_dead`
+is the counter that tells you to replace an account. A rate limit ("Please wait a few minutes") and
+an HTML page in place of JSON count as `ig`/`login_miss` instead. Instagram sends both to Cloudflare's
+addresses whatever the account, and this repo has caught it serving 538-598 KB decoy pages at 200
+on surfaces that need no account at all. `ig`/`pool_unused` counts every 🔞 card served while
 `IG_ACCOUNTS` holds an account, so it should fall once the pool works. The query is "Are the account
 pools working" in `docs/METRICS.md`.
 
@@ -99,7 +112,16 @@ instagrapi's source. Not yet measured:
 3. Paste an age-gated reel that nobody has pasted in the last half hour, since Discord keeps its own
    copy of a card for about that long. It should play, with no 🔞.
 4. A day later, run "Are the account pools working" in `docs/METRICS.md`. `login_recovered` above
-   zero means it works. The notes under that query cover `login_dead` and `login_miss`.
+   zero means it works. The notes under that query cover the other `login_` columns.
+5. Check that a card's picture links say nothing about the account. A picture's `/_media/` link
+   answers with a 302 straight to Instagram's CDN, so the CDN URL from a logged-in answer is public in
+   that `Location` header. Get the card's `og:image` with
+   `curl -s -A 'Discordbot/2.0' https://mbedfx.app/reel/<code>/ | grep og:image`, run
+   `curl -sI` on that URL and read the `location`. URL-decode and then base64-decode its `efg`
+   parameter, and look through that and the `_nc_*` parameters for the account's numeric id (the
+   `ds_user_id` line of your export; compare on your own machine and paste neither anywhere). If
+   anything matches, those links have to be proxied instead of redirected, and that is a code change.
+   Nobody has looked yet, because no logged-in answer exists to look at.
 
 ## Getting a cookies.txt
 
@@ -248,9 +270,10 @@ jq . accounts.json    # if this errors, so did the Worker, just quietly
   `{"label":"alt1"}` is not an account. A pool of two with one bad entry runs as a pool of one, at
   twice the load on the survivor.
 - An `IG_ACCOUNTS` jar with no `sessionid` for `instagram.com` isn't logged in, and the Worker skips
-  it without asking Instagram (`cookieHeaderFor`, `src/credentials.ts`, reads the jar by yt-dlp's
-  rules). If no entry has one, every gated post counts `ig`/`login_dead`. A jar exported after
-  logging out, or exported from the wrong site, looks like this.
+  it without asking Instagram. If no entry has one, every gated post counts `ig`/`login_nojar`. A jar
+  exported after logging out, or exported from the wrong site, looks like this. `cookieHeaderFor`
+  (`src/credentials.ts`) reads the jar the way yt-dlp does, which is looser than a browser: a cookie
+  for `instagram.com` reaches `www.instagram.com` even where the export marks it host-only.
 - yt-dlp rejects a jar whose first line is not `# Netscape HTTP Cookie File`, answering `does not
   look like a Netscape format cookies file` with no other symptom. `_CookieJar.__enter__`
   (`container/server.py`) prepends the line and adds a trailing newline.

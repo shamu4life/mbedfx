@@ -1238,18 +1238,30 @@ export function instagramGraphQLCard(body: unknown, ref: PostRef): Post | null {
  * THE POSITIVE CHECK IS THE ITEM'S OWN `code`. v1Item takes only an item whose code is this post's, so a
  * decoy, a different post or an error object is never a card, whatever its status.
  *
- * A REEL WITH NO VIDEO IS NOT A SUCCESS. The gate this read exists to beat is the one that withheld the
- * video. A reel item with no `video_versions` would mean the logged-in account was walled too (an
- * account under 25 is the likely reason, since the walls measured so far are 25+), and taking it would
- * swap the 🔞 card for a cover that says less. A /p/ post with pictures and no video is an ordinary card.
+ * A VIDEO ITEM WITHOUT ITS VIDEO IS NOT A SUCCESS. The gate this read exists to beat is the one that
+ * withheld the video. A video item with no `video_versions` would mean the logged-in account was walled
+ * too (an account under 25 is the likely reason, since the walls measured so far are 25+), and taking it
+ * would swap the 🔞 card for a still that says less. Read off the ITEM's own `media_type` (2 is a video,
+ * and so is a carousel child of type 2), not off the card's /reel/ canonical: an older feed or IGTV
+ * video has `product_type` other than `clips`, so its canonical is /p/ and a canonical test would pass
+ * it as a photo, with no note. A post whose items are all pictures (type 1) is an ordinary card.
  *
  * NOT MARKED SENSITIVE for the age gate, by the owner's choice: an 18+ rating gets no blur. That keeps
  * instagramGraphQLCard's `sensitive: false`, and withNoVideoNote's own semantics are left alone.
  */
 export function instagramLoggedInCard(answer: unknown, ref: PostRef): Post | null {
   if (!answer || typeof answer !== 'object') return null
-  const card = instagramGraphQLCard((answer as { body?: unknown }).body, ref)
-  return card && !reelLacksVideo(card) ? card : null
+  if (ref.p !== 'ig' || ref.kind === 'story') return null
+  const body = (answer as { body?: unknown }).body
+  const item = v1Item(body, ref.code)
+  if (!item || videoWithheld(item)) return null
+  return instagramGraphQLCard(body, ref)
+}
+
+/** A video item, or a carousel holding one, that came back without any playable rendition. */
+function videoWithheld(item: Any): boolean {
+  const kids = Array.isArray(item.carousel_media) && item.carousel_media.length ? item.carousel_media.slice(0, 20) : [item]
+  return kids.some((k: Any) => k?.media_type === 2 && !bestVideo(k))
 }
 
 /**
@@ -1274,30 +1286,30 @@ export function instagramLoggedInCard(answer: unknown, ref: PostRef): Post | nul
  *     `checkpoint_required` with a `checkpoint_url` is the older spelling of the same lock. It is not in
  *     instagrapi's current source and is kept because it can mean nothing else.
  *   - `require_login: true`: what /api/v1/users/web_profile_info answered this egress logged out
- *     (router.ts). It also rides on Instagram's "Please wait a few minutes" rate limit, so a dead verdict
- *     can be a session that is only resting. Benched for one cache lifetime, it comes back by itself.
- *   - An HTML page in place of JSON: the 200 decoy. This API answers JSON when it honours a request, its
- *     refusals included, and the logged-out query's decoy was a 540 KB page at 200 (fetch.ts). A 429 or
- *     a 5xx page is excluded, because that is Instagram limiting or failing, not the session ending.
+ *     (router.ts). EXCEPT beside a rate-limit message ("Please wait a few minutes", "try again later"):
+ *     Instagram puts the same flag on its rate limit (instagrapi reads that message as
+ *     PleaseWaitFewMinutes, ahead of every other check), and a resting session is not a dead one.
  *
  * NOT DEAD, deliberately: a timeout or reset (null), "SecFetch Policy violation." (our request shape,
- * not the account), a JSON refusal naming none of the signs (a rate limit, "Media not found"), and an
- * answer that is not about this post. Total over junk.
+ * not the account), a rate limit, a JSON refusal naming none of the signs ("Media not found"), an
+ * answer that is not about this post, and AN HTML PAGE, whatever its status. A page where JSON belongs
+ * looks like a logged-out answer, but this repo has measured Instagram serving 538-598 KB HTML decoys at
+ * HTTP 200 to Cloudflare's egress on surfaces that need no account at all (fetchInstagram's notes), so
+ * a page says something about the egress and nothing that names the session. Only a redirect or a
+ * field does. Total over junk.
  */
 const DEAD_REDIRECT = /^\/(?:accounts\/login|challenge|accounts\/suspended)(?:\/|$)/
 const DEAD_MESSAGE = new Set(['login_required', 'checkpoint_required', 'challenge_required'])
+const RATE_LIMITED = /wait a few minutes|try again later/i
 export function instagramSessionDead(answer: unknown): boolean {
   if (!answer || typeof answer !== 'object') return false
-  const { status, redirect, body } = answer as { status?: unknown, redirect?: unknown, body?: unknown }
+  const { redirect, body } = answer as { redirect?: unknown, body?: unknown }
   if (typeof redirect === 'string' && (redirect === '/' || DEAD_REDIRECT.test(redirect))) return true
   if (typeof body !== 'string') return false
-  if (/^(?:<!doctype html|<html[\s>])/i.test(body.slice(0, 512).trimStart())) {
-    return !(status === 429 || (typeof status === 'number' && status >= 500))
-  }
   let j: Any
   try { j = JSON.parse(body) } catch { return false }
   if (!j || typeof j !== 'object' || Array.isArray(j)) return false
   if (typeof j.message === 'string' && DEAD_MESSAGE.has(j.message)) return true
-  if (j.require_login === true) return true
+  if (j.require_login === true) return !(typeof j.message === 'string' && RATE_LIMITED.test(j.message))
   return typeof j.checkpoint_url === 'string' && j.checkpoint_url.length > 0
 }

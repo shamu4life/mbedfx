@@ -3,7 +3,7 @@ import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import { handle, liveFetchPost, resetIgLoginForTests } from '../src/worker.ts'
 import { cookieHeaderFor } from '../src/credentials.ts'
-import { shortcodeToPk } from '../src/platforms/instagram/fetch.ts'
+import { readableByPk, shortcodeToPk } from '../src/platforms/instagram/fetch.ts'
 import { serializePost } from '../src/cache.ts'
 import {
   IG_AGE_NOTE, instagramLoggedInCard, instagramSessionDead,
@@ -125,7 +125,11 @@ test('cookieHeaderFor drops what a browser would not send, and never throws', ()
   assert.equal(one(line('.instagram.com', 'later', 'x', { exp: String(now + 60) })), 'later=x', 'an unexpired one is')
   assert.equal(one(line('.instagram.com', 'sess', 'x', { exp: '0' })), 'sess=x', 'expiry 0 is a session cookie, sent')
   assert.equal(one(line('i.instagram.com', 'other', 'x', { sub: 'FALSE' })), '', 'another host of instagram.com does not get it')
-  assert.equal(one(line('instagram.com', 'hostonly', 'x', { sub: 'FALSE' })), '', 'a host-only parent cookie is not a subdomain cookie')
+  // REWRITTEN 2026-11-29 after review: this asserted that a host-only `instagram.com` cookie stays off
+  // www.instagram.com, which is what a browser does and NOT what yt-dlp does. yt-dlp sends through
+  // http.cookiejar's default policy (DomainLiberal), which sends it, checked against CPython that day. The
+  // reader follows yt-dlp so a jar means the same in the Worker and in the container.
+  assert.equal(one(line('instagram.com', 'hostonly', 'x', { sub: 'FALSE' })), 'hostonly=x', 'yt-dlp sends a host-only parent cookie to www')
   assert.equal(one(line('.instagram.com', 'deep', 'x', { path: '/accounts/' })), '', 'a cookie for another path is not sent')
   assert.equal(one(line('.instagram.com', 'bad', 'a\u0001b')), '', 'a control character drops the cookie rather than reaching Headers')
   assert.equal(one(line('.instagram.com', 'semi', 'a;b')), '', 'a `;` would end the cookie early, so it is dropped')
@@ -146,6 +150,12 @@ test('a dead session is read off the CONTENT of the answer, and anything that na
    * `login_dead` tells the operator to throw an account away, so it needs Instagram to say so. Each sign is
    * sourced in instagramSessionDead's note (yt-dlp's _is_login_redirect, instagrapi's LoginRequired and
    * ChallengeRequired, this egress's own logged-out answers). Nothing here was seen with a real account.
+   *
+   * REWRITTEN 2026-11-29 after review. Two rows moved from dead to miss. An HTML page, which this pinned as
+   * the "200 decoy": Instagram serves 538-598 KB decoys at 200 to Cloudflare's egress on surfaces that need
+   * no account (fetch.ts), so a page names the egress, not the session. And `require_login` beside "Please
+   * wait a few minutes": that is the rate limit, and a resting session is not dead. `require_login` alone
+   * stays dead.
    */
   const dead = [
     { status: 302, redirect: '/accounts/login/', body: '' },
@@ -156,15 +166,18 @@ test('a dead session is read off the CONTENT of the answer, and anything that na
     { status: 200, redirect: '', body: '{"message":"login_required","logout_reason":2,"status":"fail"}' },
     { status: 400, redirect: '', body: '{"message":"challenge_required","challenge":{"url":"https://i.instagram.com/challenge/x/"},"status":"fail"}' },
     { status: 400, redirect: '', body: '{"message":"checkpoint_required","checkpoint_url":"https://www.instagram.com/challenge/x/","lock":true,"status":"fail"}' },
-    { status: 401, redirect: '', body: '{"message":"Please wait a few minutes before you try again.","require_login":true,"status":"fail"}' },
-    { status: 200, redirect: '', body: '<!DOCTYPE html><html lang="en" class="no-js not-logged-in"><head></head></html>' },
-    { status: 200, redirect: '', body: '\n  <html><body>Log in</body></html>' },
+    { status: 401, redirect: '', body: '{"require_login":true,"status":"fail"}' },
+    { status: 401, redirect: '', body: '{"message":"","require_login":true,"status":"fail"}' },
   ]
   for (const a of dead) assert.equal(instagramSessionDead(a), true, JSON.stringify(a))
   const miss = [
     null, undefined, 'x', {},
     { status: 200, redirect: '', body: 'SecFetch Policy violation.' },
     { status: 429, redirect: '', body: '{"message":"Please wait a few minutes before you try again.","status":"fail"}' },
+    { status: 401, redirect: '', body: '{"message":"Please wait a few minutes before you try again.","require_login":true,"status":"fail"}' },
+    { status: 400, redirect: '', body: '{"message":"Try again later","require_login":true,"status":"fail"}' },
+    { status: 200, redirect: '', body: '<!DOCTYPE html><html lang="en" class="no-js not-logged-in"><head></head></html>' },
+    { status: 200, redirect: '', body: '\n  <html><body>Log in</body></html>' },
     { status: 400, redirect: '', body: '{"message":"Media not found or unavailable","status":"fail"}' },
     { status: 403, redirect: '', body: '' },
     { status: 500, redirect: '', body: '<!DOCTYPE html><html><body>Sorry, something went wrong.</body></html>' },
@@ -187,6 +200,15 @@ test('the logged-in card is the existing v1 reader\'s card, unblurred, and only 
   assert.equal(instagramLoggedInCard({ body: infoAnswer('DLgdOTHERxx') }, ref), null, 'an answer about another post is never a card')
   assert.equal(instagramLoggedInCard({ body: infoAnswer(ref.code, { video_versions: [] }) }, ref), null,
     'a reel the account could not get the video of did not beat the gate')
+  // Read off the ITEM's media type, not the /reel/ canonical: an older feed or IGTV video is /p/.
+  assert.equal(instagramLoggedInCard({ body: infoAnswer(ref.code, { product_type: 'feed', video_versions: [] }) }, ref), null,
+    'a feed video without its video is not a still with no note')
+  assert.equal(instagramLoggedInCard({ body: infoAnswer(ref.code, { product_type: 'igtv', video_versions: undefined }) }, ref), null)
+  const carousel = { media_type: 8, product_type: 'carousel_container', video_versions: undefined,
+    carousel_media: [{ media_type: 1, image_versions2: REEL_ITEM.image_versions2 }, { media_type: 2, image_versions2: REEL_ITEM.image_versions2 }] }
+  assert.equal(instagramLoggedInCard({ body: infoAnswer(ref.code, carousel) }, ref), null, 'nor a carousel whose video slide lost its video')
+  const photo = instagramLoggedInCard({ body: infoAnswer(ref.code, { media_type: 1, product_type: 'feed', video_versions: undefined }) }, ref)
+  assert.ok(photo && photo.media.every(m => m.kind === 'image'), 'a picture post is an ordinary card')
   for (const junk of [null, {}, { body: '' }, { body: '<html></html>' }, { body: '{"message":"login_required"}' }]) {
     assert.equal(instagramLoggedInCard(junk, ref), null)
   }
@@ -299,14 +321,23 @@ test('ROTATION: two gated posts in a row use two accounts, and an account found 
     const env = envWith({ IG_ACCOUNTS: pool('SESSION-CANARY-DEAD', 'SESSION-CANARY-LIVE') })
     const answer = code => cookie => cookie.includes('SESSION-CANARY-DEAD') ? checkpoint() : ok(code)()
     const seen = []
-    for (const code of ['DLgdRotOneB', 'DLgdRotTwoB', 'DLgdRotThrB', 'DLgdRotFouB']) {
-      const restore = stubInstagram({ code, wall: 'ma', login: answer(code) })
-      try {
-        const post = await liveFetchPost({ p: 'ig', kind: 'p', code }, env, 'discord')
-        const cookie = restore.logins()[0]?.cookie ?? ''
-        seen.push({ dead: cookie.includes('SESSION-CANARY-DEAD'), card: !!post })
-      } finally { restore() }
-    }
+    // Five posts a minute apart, so the three-a-minute ceiling never decides one, and all inside the
+    // 15-minute bench. Round-robin with no bench would show the dead account to Instagram two or three
+    // times in five, whichever account starts, so the count below holds for either start.
+    const realNow = Date.now
+    let t = realNow()
+    Date.now = () => t
+    try {
+      for (const code of ['DLgdRotOneB', 'DLgdRotTwoB', 'DLgdRotThrB', 'DLgdRotFouB', 'DLgdRotFivB']) {
+        t += 61_000
+        const restore = stubInstagram({ code, wall: 'ma', login: answer(code) })
+        try {
+          const post = await liveFetchPost({ p: 'ig', kind: 'p', code }, env, 'discord')
+          const cookie = restore.logins()[0]?.cookie ?? ''
+          seen.push({ dead: cookie.includes('SESSION-CANARY-DEAD'), card: !!post })
+        } finally { restore() }
+      }
+    } finally { Date.now = realNow }
     assert.equal(seen.filter(s => s.dead).length, 1, `the dead account is shown to Instagram once, then benched: ${JSON.stringify(seen)}`)
     const deathAt = seen.findIndex(s => s.dead)
     assert.ok(seen.slice(deathAt + 1).every(s => s.card), 'every gated post after it goes to the live account and renders')
@@ -347,7 +378,12 @@ test('a read that draws no card for any other reason is login_miss, and the reel
   } finally { restore() }
 })
 
-test('a pool whose jars carry no Instagram sessionid makes no request and says the account needs replacing', async () => {
+/**
+ * REWRITTEN 2026-11-29 after review: this counted `login_dead` on every gated view, with no read made, so a
+ * broken export looked like accounts Instagram had locked, and the counter rose with traffic rather than with
+ * deaths. It is `login_nojar` now, its own name.
+ */
+test('a pool whose jars carry no Instagram sessionid makes no request and counts login_nojar, not login_dead', async () => {
   resetIgLoginForTests()
   const code = 'DLgdNoSessA'
   const env = envWith({ IG_ACCOUNTS: JSON.stringify([{ label: 'alt1', cookies: '# Netscape HTTP Cookie File\n.instagram.com\tTRUE\t/\tTRUE\t0\tcsrftoken\tCSRF-ONLY\n' }]) })
@@ -355,7 +391,8 @@ test('a pool whose jars carry no Instagram sessionid makes no request and says t
   try {
     assert.equal(await liveFetchPost({ p: 'ig', kind: 'p', code }, env, 'discord'), null)
     assert.equal(restore.logins().length, 0, 'a jar that is not logged in is not shown to Instagram')
-    assert.ok(igOutcomes(env).includes('login_dead'))
+    assert.ok(igOutcomes(env).includes('login_nojar'))
+    assert.ok(!igOutcomes(env).includes('login_dead'), 'no account was found dead: none was asked about')
   } finally { restore() }
 })
 
@@ -380,12 +417,15 @@ test('AT MOST ONCE PER POST PER CACHE LIFETIME: a card is served from the post c
     assert.equal(r1.logins().length, 1, 'the second view is a post-cache hit (POST_TTL) and spends nothing')
   } finally { r1() }
 
+  // REWRITTEN 2026-11-29: this said the marker stops the second read. In one isolate the memo does that now
+  // (next test); the marker is what stops ANOTHER isolate in the colo, so the memo is cleared between views.
   const bad = 'DLgdOnceBDA'
   const r2 = stubInstagram({ code: bad, wall: 'ma', login: () => new Response('{"message":"Media not found or unavailable","status":"fail"}', { status: 400 }) })
   try {
     assert.match(await view(bad), /🔞 This post is age-restricted/)
+    resetIgLoginForTests()
     assert.match(await view(bad), /🔞 This post is age-restricted/)
-    assert.equal(r2.logins().length, 1, 'a null is never cached, so the marker is what stops the second read')
+    assert.equal(r2.logins().length, 1, 'a null is never cached, so the marker is what stops another isolate\'s read')
   } finally { r2() }
   const marker = [...store.keys()].find(k => k.includes('/iglogin/'))
   assert.ok(marker, 'the marker is in the post cache')
@@ -444,6 +484,7 @@ test('NO COOKIE VALUE IN ANY OUTPUT OR LOG: not a card, the API, a counter, a co
       ['DLgdLeakTHA', 'ma', () => { throw new TypeError('Headers.append: "sessionid=SESSION-CANARY-Z" is an invalid header value.') }],
       ['DLgdLeakDDA', 'ma', checkpoint],
     ]) {
+      resetIgLoginForTests()
       const restore = stubInstagram({ code, wall, login })
       try {
         for (const req of [
@@ -479,4 +520,153 @@ test('NO COOKIE VALUE IN ANY OUTPUT OR LOG: not a card, the API, a counter, a co
   assert.doesNotMatch(JSON.stringify(env.points), CANARIES, 'no counter')
   assert.doesNotMatch(said.join('\n'), CANARIES, 'no console line')
   assert.doesNotMatch(written.join('\n'), CANARIES, 'no post-cache or R2 write')
+})
+
+// ── The bounds a review found missing (2026-11-29).
+
+test('ONE READ PER POST WITHOUT THE CACHE API: the memo holds a card and a miss, also after the first read has finished', async () => {
+  /**
+   * Cloudflare's Cache API does nothing on *.workers.dev, where wrangler.jsonc deploys a self-hosted copy, so
+   * the post cache and the marker hold nothing there. Measured by review with a cache that stores nothing:
+   * one paste made five reads (the head and each of four /_media range requests, each a post-cache miss).
+   * And on any host a request arriving after one read finished but before loadPost's put landed read again.
+   * Both are sequential here, never resolved in the same tick.
+   */
+  resetIgLoginForTests()
+  const env = envWith({ IG_ACCOUNTS: pool('SESSION-CANARY-W') })
+  const nothing = { async match() { return undefined }, async put() {} }
+  const DISCORD = 'Mozilla/5.0 (compatible; Discordbot/2.0; +https://discordapp.com)'
+  const deps = {
+    cache: nothing, fetchPost: liveFetchPost,
+    resolveShortlink: async () => ({ kind: 'unresolved' }), resolveRedditShare: async () => null, resolveMetaShare: async () => null,
+  }
+  const good = 'DLgdMemoOKA'
+  const r1 = stubInstagram({ code: good, wall: 'ma', login: ok(good) })
+  try {
+    const first = await liveFetchPost({ p: 'ig', kind: 'p', code: good }, env, 'discord')
+    assert.ok(first)
+    for (let i = 0; i < 4; i++) {
+      const again = await liveFetchPost({ p: 'ig', kind: 'p', code: good }, env, 'discord', undefined, undefined, undefined, undefined, nothing)
+      assert.deepEqual(again?.media, first.media, 'the same card, from memory')
+    }
+    await handle(new Request(`https://mbedfx.app/reel/${good}/`, { headers: { 'user-agent': DISCORD } }), env, { waitUntil() {} }, deps)
+    assert.equal(r1.logins().length, 1, 'six loads of one post, one read')
+    first.text = 'CHANGED BY A CALLER'
+    const later = await liveFetchPost({ p: 'ig', kind: 'p', code: good }, env, 'discord')
+    assert.notEqual(later.text, 'CHANGED BY A CALLER', 'each caller gets its own copy of the remembered card')
+  } finally { r1() }
+  const bad = 'DLgdMemoBDA'
+  const r2 = stubInstagram({ code: bad, wall: 'ma', login: () => new Response('{"message":"Media not found or unavailable","status":"fail"}', { status: 400 }) })
+  try {
+    for (let i = 0; i < 3; i++) assert.equal(await liveFetchPost({ p: 'ig', kind: 'p', code: bad }, env, 'discord', undefined, undefined, undefined, undefined, nothing), null)
+    assert.equal(r2.logins().length, 1, 'a miss is remembered too')
+  } finally { r2() }
+})
+
+test('A CODE THAT IS NOT ITS PK\'S OWN SPELLING IS NEVER READ: a leading A or a padded share code would be a guaranteed miss', async () => {
+  /**
+   * The read asks by pk, and the card takes only an item whose `code` is the ref's. `A` is a zero digit, so
+   * `A` + a code is the same pk, and yt-dlp's _id_to_pk cuts a code longer than 28 down to its first part.
+   * Each such spelling would spend a read on an answer the card refuses: five spellings, five reads.
+   */
+  assert.equal(readableByPk('DZFDtEhoNPy'), true)
+  for (const bad of ['ADZFDtEhoNPy', 'AADZFDtEhoNPy', 'A', '', `DZFDtEhoNPy${'x'.repeat(28)}`, 'x'.repeat(29), 'DZF.tEhoNPy', null, 7]) {
+    assert.equal(readableByPk(bad), false, String(bad))
+  }
+  assert.equal(readableByPk('x'.repeat(28)), true, '28 is the longest code the pk rule leaves whole')
+  resetIgLoginForTests()
+  const env = envWith({ IG_ACCOUNTS: pool('SESSION-CANARY-P') })
+  for (const code of ['ADLgdPadOne', `DLgdPadTwo${'Q'.repeat(28)}`]) {
+    const restore = stubInstagram({ code, wall: 'ma', login: ok(code) })
+    try {
+      assert.equal(await liveFetchPost({ p: 'ig', kind: 'p', code }, env, 'discord'), null)
+      assert.equal(restore.logins().length, 0, code)
+    } finally { restore() }
+  }
+  assert.ok(!igOutcomes(env).some(o => o.startsWith('login_')), 'no read, and none was due')
+})
+
+test('A CEILING ACROSS POSTS: three reads a minute and twenty an hour per isolate, then the 🔞 card with no read, counted login_capped', async () => {
+  /**
+   * /_card and /_api/v1 are public, so without a ceiling anyone could spend the account once per distinct
+   * gated post as fast as they could name one (review: 30 posts, 30 reads). Real gated traffic is about 6 to
+   * 14 posts a day.
+   */
+  resetIgLoginForTests()
+  const env = envWith({ IG_ACCOUNTS: pool('SESSION-CANARY-Q') })
+  let reads = 0
+  const run = async code => {
+    const restore = stubInstagram({ code, wall: 'ma', login: ok(code) })
+    const report = {}
+    try {
+      const post = await liveFetchPost({ p: 'ig', kind: 'p', code }, env, 'discord', report)
+      reads += restore.logins().length
+      return { post, report }
+    } finally { restore() }
+  }
+  for (const code of ['DLgdCapOneA', 'DLgdCapTwoA', 'DLgdCapThrA']) assert.ok((await run(code)).post)
+  const over = await run('DLgdCapFouA')
+  assert.equal(reads, 3, 'the fourth post in a minute is not read')
+  assert.equal(over.post, null)
+  assert.equal(over.report.reason, 'age_restricted', 'it gets the 🔞 card')
+  assert.deepEqual(igOutcomes(env).filter(o => o === 'login_capped'), ['login_capped'])
+
+  // The hour: a clock that moves a minute per post, so the minute bound never decides it.
+  resetIgLoginForTests()
+  const realNow = Date.now
+  let t = realNow()
+  Date.now = () => t
+  reads = 0
+  try {
+    const got = []
+    for (let i = 0; i < 22; i++) {
+      t += 61_000
+      got.push(!!(await run(`DLgdHour${String(i).padStart(3, '0')}`)).post)
+    }
+    assert.equal(reads, 20, 'twenty reads in an hour, then none')
+    assert.deepEqual(got.slice(20), [false, false])
+    t += 3_600_000
+    assert.ok((await run('DLgdHourNxt')).post, 'and the next hour reads again')
+  } finally { Date.now = realNow }
+})
+
+test('THE READ TAKES WHAT IS LEFT OF THE WHOLE BUDGET: too little and it is skipped as login_late, some and it is cut to that', async () => {
+  /**
+   * The bot head awaits getPost with no deadline of its own, and this read is the last step of the slowest
+   * Instagram chain, so a fixed 2.5 s here could push the card past Discord's patience. CLAUDE.md: every
+   * deadline is a budget on the whole response.
+   */
+  resetIgLoginForTests()
+  const env = envWith({ IG_ACCOUNTS: pool('SESSION-CANARY-T') })
+  const late = 'DLgdLateOne'
+  const r1 = stubInstagram({ code: late, wall: 'ma', login: ok(late) })
+  try {
+    const report = {}
+    assert.equal(await liveFetchPost({ p: 'ig', kind: 'p', code: late }, env, 'discord', report, undefined, 100), null)
+    assert.equal(r1.logins().length, 0, '100 ms of budget is less than the read is allowed to start with')
+    assert.equal(report.reason, 'age_restricted')
+    assert.ok(igOutcomes(env).includes('login_late'))
+  } finally { r1() }
+  // A read that never answers is abandoned when the budget runs out, not after IG_LOGIN_MS.
+  const slow = 'DLgdLateTwo'
+  const hang = (_cookie, _url) => new Promise(() => {})
+  const r2 = stubInstagram({ code: slow, wall: 'ma', login: hang })
+  const realFetch = globalThis.fetch
+  globalThis.fetch = async (u, init = {}) => {
+    if (String(u).includes('/api/v1/media/')) {
+      realFetch(u, init).catch(() => {})
+      return new Promise((_, reject) => init.signal?.addEventListener('abort', () => reject(init.signal.reason)))
+    }
+    return realFetch(u, init)
+  }
+  // Node's AbortSignal.timeout timer does not hold the event loop open, so this one does until the end.
+  const keepAlive = setTimeout(() => {}, 5000)
+  try {
+    const started = Date.now()
+    assert.equal(await liveFetchPost({ p: 'ig', kind: 'p', code: slow }, env, 'discord', {}, undefined, 1200), null)
+    const took = Date.now() - started
+    assert.ok(took < 2100, `the read was cut to the ~1200 ms left, not IG_LOGIN_MS (2500): took ${took} ms`)
+    assert.equal(r2.logins().length, 1)
+    assert.ok(igOutcomes(env).includes('login_miss'))
+  } finally { clearTimeout(keepAlive); globalThis.fetch = realFetch; r2() }
 })
