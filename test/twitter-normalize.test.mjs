@@ -325,9 +325,13 @@ test('gated-post scheme: guestOutcome splits age vs private on the guest reason'
   // TweetUnavailable.reason: 'Protected' -> private, 'NsfwLoggedOut' -> age (confirmed strings).
   assert.deepEqual(guestOutcome(mk({ __typename: 'TweetUnavailable', reason: 'Protected' })),
     { ok: false, reason: 'private' })
+  // REWRITTEN 2026-11-29: NsfwLoggedOut also carries `ageVerdict` now. It is X naming the age gate itself
+  // (yt-dlp 2026.11.23 reads it as "NSFW tweet requires authentication"), which is what lets the Worker
+  // spend an X_ACCOUNTS account. The gate it renders is unchanged.
   assert.deepEqual(guestOutcome(mk({ __typename: 'TweetUnavailable', reason: 'NsfwLoggedOut' })),
-    { ok: false, reason: 'age_restricted' })
-  // A bare TweetTombstone (the MEASURED age-wall shape, no reason) DEFAULTS to age_restricted.
+    { ok: false, reason: 'age_restricted', ageVerdict: true })
+  // A bare TweetTombstone (the MEASURED age-wall shape, no reason) DEFAULTS to age_restricted, with no
+  // verdict: a deleted tweet answers a tombstone too, so the default must never spend an account.
   assert.deepEqual(guestOutcome(mk({ __typename: 'TweetTombstone' })), { ok: false, reason: 'age_restricted' })
   // A tombstone whose text NAMES a protected account -> private (best-effort text match).
   assert.deepEqual(guestOutcome(mk({ __typename: 'TweetTombstone', tombstone: { text: { text: 'This Post is from a private account' } } })),
@@ -366,12 +370,13 @@ test('guest quote/reply survive the cache round-trip (nested identity validated 
   }
 })
 
-// ── Task 5: the ORCHESTRATOR (fetchTwitter) and the EMPTY credential seam (fetchWithCredentials).
+// ── Task 5: the ORCHESTRATOR (fetchTwitter), which since 2026-11-29 reports X's age verdict rather than
+// calling a credential seam itself.
 // fetchTwitter is I/O over the two path fetchers, so — unlike every test above — these stub
 // globalThis.fetch. That is deliberate: the thing under test is the ORCHESTRATION LOGIC (which path
-// runs, and WHEN the seam is reached vs. the guest fallback), which can only be observed across a real
-// fetch boundary, not from a fixture.
-import { fetchTwitter, fetchWithCredentials } from '../src/platforms/twitter/fetch.ts'
+// runs, and what it reports for the worker to spend an account on), which can only be observed across a
+// real fetch boundary, not from a fixture.
+import { fetchTwitter } from '../src/platforms/twitter/fetch.ts'
 
 // Swap globalThis.fetch for the duration of one test body and ALWAYS restore it, even when the body
 // throws — a leaked stub would silently corrupt every later network-touching test in this process.
@@ -380,22 +385,31 @@ const withFetch = (fn, body) => async () => {
   try { return await body() } finally { globalThis.fetch = real }
 }
 
-test('the credential seam is EMPTY EVEN WITH A POPULATED X_ACCOUNTS POOL', async () => {
-  // THE SEAM IS A TESTED BOUNDARY, NOT A TODO. It returns null, and that null is exactly what turns an
-  // age-gated tweet into an honest age_restricted failure instead of a half-built credential system. A
-  // later phase fills it to return { source:'guest', data } — the same shape fetchGuest returns — and
-  // these gated posts become ordinary successes with zero rearchitecting.
-  //
-  // REWRITTEN 2026-08-03 because the surface it described no longer exists: the secrets were
-  // CREDENTIAL_KEY + an AES-256-GCM CREDENTIAL_BUNDLE, and are now one plaintext X_ACCOUNTS pool (a
-  // Worker secret is already encrypted at rest, so the second layer bought no attacker-resistance and
-  // cost a key stored beside the thing it protects). The BEHAVIOUR under test is unchanged and the
-  // stronger case is now assertable: a pool that is READABLE still yields null, so "empty seam" means
-  // the CALL is unbuilt rather than the accounts being missing. That is the state an operator who has
-  // filled the secret is in, and worker.ts counts it as `pool_unused`.
-  assert.equal(await fetchWithCredentials({ p: 'x', id: '1' }, {}), null, 'no pool')
+test('fetchTwitter NEVER SPENDS AN ACCOUNT, EVEN WITH A POPULATED X_ACCOUNTS POOL: it reports X\'s verdict', async () => {
+  // REWRITTEN 2026-11-29, the second time. It pinned `fetchWithCredentials` returning null even with a
+  // readable pool, the staged seam that kept a gated tweet an honest 🔞 card until the logged-in call was
+  // built. That call exists now and lives in worker.ts (xLoggedIn, with fetchTwitterLoggedIn for the
+  // I/O), because deciding whether to make it needs the post cache, the time budget and per-isolate
+  // state this function is not handed. So the rule held here is the half that stays true: fetchTwitter
+  // itself sends no account, whatever the pool holds, and reports the gate with `ageVerdict` when X named
+  // the age wall in its own words. (The 2026-08-03 rewrite before it moved this test from the encrypted
+  // CREDENTIAL_BUNDLE to the plaintext pool.)
   const env = { X_ACCOUNTS: JSON.stringify([{ label: 'x1', auth_token: 'AUTH-FIXTURE', ct0: 'CT0-FIXTURE' }]) }
-  assert.equal(await fetchWithCredentials({ p: 'x', id: '1' }, env), null, 'and a readable pool, still null')
+  const BLURRED = JSON.parse(readFileSync(new URL('./fixtures/twitter-guest-blurred-tombstone.json', import.meta.url), 'utf8'))
+  const asked = []
+  await withFetch(async (url, init = {}) => {
+    const u = String(url)
+    asked.push({ u, cookie: new Headers(init.headers ?? {}).get('cookie') ?? '' })
+    if (u.includes('cdn.syndication.twimg.com')) return new Response(JSON.stringify(TOMB), { status: 200 })
+    if (u.includes('guest/activate.json')) return new Response(JSON.stringify({ guest_token: 'gt' }), { status: 200 })
+    if (u.includes('TweetResultByRestId')) return new Response(JSON.stringify(BLURRED), { status: 200 })
+    throw new Error('unexpected url ' + u)
+  }, async () => {
+    assert.deepEqual(await fetchTwitter({ p: 'x', id: '1' }, env), { ok: false, reason: 'age_restricted', ageVerdict: true })
+  })()
+  assert.ok(asked.length > 0)
+  assert.ok(asked.every(a => !a.u.includes('/i/api/graphql/') && !/AUTH-FIXTURE|CT0-FIXTURE/.test(a.cookie + a.u)),
+    'no request carries the account, and the logged-in endpoint is never asked from here')
 })
 
 // ── gated-post scheme: the syndication tombstone is EMPTY {} — it cannot tell age from private. The

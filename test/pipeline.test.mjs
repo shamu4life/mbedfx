@@ -3422,8 +3422,8 @@ test('every file this repo CITES in a source comment must actually exist', () =>
     'src/generate.ts',        // okdargy/fxTikTok — cited by platforms/tiktok/normalize.ts
     'src/embed/status.ts',    // FxEmbed — cited by render/discord.ts
     'src/helpers/snowcode.ts',// FxEmbed — cited by statusid.ts
-    // FxEmbed — the credential system the empty seam mirrors, cited by platforms/twitter/fetch.ts's
-    // fetchWithCredentials docstring. Upstream by definition: this repo ships the seam EMPTY.
+    // FxEmbed — the credential pool X's logged-in read follows, cited by platforms/twitter/fetch.ts's
+    // logged-in section (fetchTwitterLoggedIn). Upstream by definition: the path is in FxEmbed's tree.
     'src/providers/twitter/proxy/credentials.ts',
   ])
   const files = []

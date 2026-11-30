@@ -551,8 +551,9 @@ Most of these mean nothing as absolute numbers, and several mislead when read al
 | `age_restricted` | An age wall (🔞). Every emitter reads a positive signal out of the platform's payload; none infers a wall from missing tags. | `pool_unused`, same platform |
 | `private` | A login or private wall (🔒). Instagram's is the one inferential emitter, and has produced a false 🔒 from datacenter egress once. | `fullpage_recovered`, which must move the opposite way |
 | `pool_unused` | A credential pool is set and the gate held anyway. Means something different on each of three platforms, below. | `age_restricted`/`private`, same platform |
-| `login_recovered` / `login_dead` / `login_miss` | Instagram's logged-in read, one point per read made (since 2026-11-29, `igLoggedIn` in `src/worker.ts`). A read is due only after Instagram called a post age-restricted and only while `IG_ACCOUNTS` holds an account. Each Worker instance reads a post at most once every 15 minutes, and on a custom domain the colo shares that limit through the Cache API. `login_recovered`: the post was drawn as an ordinary card, and no gate counter or `pool_unused` was written for it. `login_dead`: Instagram's answer says the session ended (a redirect to the login page, a checkpoint or a suspension, `login_required`, `challenge_required`, or `require_login` without a rate-limit message), so an account needs replacing. `login_miss`: no card for any other reason, such as a timeout, a rate limit, an HTML page where JSON belongs, a refusal that names no session problem, or a video post that came back without its video (most likely an account under 25). | `ig` `pool_unused`, which counts the 🔞 cards the read didn't replace |
-| `login_capped` / `login_late` / `login_nojar` | A logged-in read was due and wasn't made, so the 🔞 card went out without spending an account (since 2026-11-29). `login_capped`: the instance had made 3 reads in the last minute or 20 in the last hour, across all posts. `/_card` and `/_api/v1` are public, so this is someone naming gated posts in bulk, or a viral wave. `login_late`: under half a second of the request's time budget was left when the read came up. `login_nojar`: no account in `IG_ACCOUNTS` has an Instagram `sessionid` in its jar, so fix the secret. | `ig` `login_recovered`: when it stays flat, whichever of these is climbing says why |
+| `login_recovered` / `login_dead` / `login_miss` | A logged-in read on `ig` or `x`, one point per read made (since 2026-11-29, `igLoggedIn` and `xLoggedIn` in `src/worker.ts`). A read is due only after the platform itself called a post age-restricted (on `x`, the guest query's "Age-restricted adult content" or `NsfwLoggedOut`), and only while the pool holds an account. Each Worker instance reads a post at most once every 15 minutes, and on a custom domain the colo shares that limit through the Cache API. `login_recovered`: the post was drawn as an ordinary card, and no gate counter or `pool_unused` was written for it. `login_dead`: the answer says the session ended, so an account needs replacing. On `ig` that is a redirect to the login page, a checkpoint or a suspension, `login_required`, `challenge_required`, or `require_login` without a rate-limit message. On `x` it is error code 32, 64 or 326, or a redirect to the login page. `login_miss`: no card for any other reason, such as a timeout, a rate limit, an HTML page where JSON belongs, a refusal that names no session problem, or, on `ig`, a video post that came back without its video (most likely an account under 25). | `pool_unused` on the same platform, which counts the 🔞 cards the read didn't replace |
+| `login_withheld` | `x` only (since 2026-11-29). An X account that works got the age gate back: a reason starting `Nsfw` (yt-dlp names `NsfwViewerHasNoStatedAge`), or the same age tombstone a guest gets. The fix is the account's birth date or its sensitive-media setting, not the secret (`docs/CREDENTIALS.md`). The instance skips that account for 15 minutes. Something wrong with one tweet (a video with no playable file, another tombstone) is `login_miss` instead and skips no one, and a gated tweet with no media of its own is drawn as a card. Nobody has seen this answer yet, so read it as a guess at X's shape. | `x` `login_recovered` and `login_dead` |
+| `login_capped` / `login_late` / `login_nojar` / `login_benched` | A logged-in read was due and wasn't made, so the 🔞 card went out without spending an account (since 2026-11-29, `ig` and `x`; `login_benched` on `x` only). `login_capped`: the instance had made 3 reads in the last minute or 20 in the last hour, across all posts. `/_card` and `/_api/v1` are public, so this is someone naming gated posts in bulk, or a viral wave. `login_late`: under half a second of the request's time budget was left when the read came up. `login_nojar`: on `ig`, no account in `IG_ACCOUNTS` has an Instagram `sessionid` in its jar; on `x`, no `X_ACCOUNTS` entry holds both `auth_token` and `ct0` in a form a header can carry. Either way, fix the secret. `login_benched`: the instance had skipped every `X_ACCOUNTS` account, as dead, withheld or resting after a rate limit, so read the `login_dead` and `login_withheld` beside it. | `login_recovered` on the same platform: when it stays flat, whichever of these is climbing says why |
 | `media_hit` / `media_miss` | On `/_media/`, cache-hit vs an upstream fetch. The miss/hit ratio is the fetch-amplification alert. | each other |
 | `api_hit` / `api_miss` | The same for the Mastodon-spoof callbacks. Separate from `media_*`: a second traffic class in those counters would blind the amplification alert. | each other |
 | `api_bad_id` | A spoof-shaped callback whose `{id}` did not decode. Kept out of `notfound`, where domain-wide 404s are noise, because this one says Discord's callbacks are arriving mangled. Always `blob1='none'`. | nothing |
@@ -576,7 +577,7 @@ Most of these mean nothing as absolute numbers, and several mislead when read al
 
 | `blob1` | What it means |
 |---|---|
-| `x` | Expected. The secret can be filled today; the Worker-side call that would spend it is a later phase. This counts the staging gap. |
+| `x` | A real signal since 2026-11-29 (the X arm of `liveFetchPost`, `src/worker.ts`). It counts a 🔞 card served after X's own age verdict while `X_ACCOUNTS` holds an entry with both `auth_token` and `ct0`. A tweet the logged-in read drew doesn't count, so it falls as the pool works, and the `login_` outcomes say why a read failed or wasn't made. 🔒 cards, and the 🔞 card an empty tombstone gets, don't count: no account is spent on those, so `age_restricted` less `pool_unused` is the 🔞 cards no account could have helped. Unlike `ig`, every `pool_unused` here has a `login_` point beside it except a tweet read in the last 15 minutes (memo or marker): an instance with every account skipped writes `login_benched`. Before 2026-11-29 nothing spent the pool, and this row counted every 🔞 and 🔒 card while it was set. |
 | `yt` | A real fault (the YouTube arm of `liveFetchPost`, `src/worker.ts`). The jar went with the container extract and the extract still selected no format (`formatSelected: false` on the record, since 2026-11-29): the accounts are signed out, rate-limited, flagged or not allowed to see the video, and need rotating. A jar that plays the video isn't counted. |
 | `ig` | A real signal since 2026-11-29 (the Instagram arm of `liveFetchPost`, `src/worker.ts`). It counts a 🔞 card served while `IG_ACCOUNTS` holds an account, on either age wall (`age_restricted` or `reel_age_gated`). A gated post the logged-in read drew doesn't count, so it falls as the pool works. The `login_` outcomes say why a read failed or wasn't made. A `pool_unused` with none beside it is a post already read in the last 15 minutes (by that instance, or in that colo on a custom domain), or a pool whose every account was found dead in the last 15 minutes. Before 2026-11-29 the jar reached only the container, so this row meant the credential was in the wrong place. |
 
@@ -585,10 +586,13 @@ Most of these mean nothing as absolute numbers, and several mislead when read al
 - `rd`/`private` only fires on the Reddit OAuth fallback, which runs only when `REDDIT_CLIENT_ID` and
   `REDDIT_CLIENT_SECRET` are set.
 - `pool_unused` needs a non-empty matching account secret, and for `x` an entry carrying both
-  `auth_token` and `ct0` (`twitterAccounts`, `src/credentials.ts:162`). An unparseable secret counts as an empty pool.
-- The six `login_` outcomes need `IG_ACCOUNTS` set and an Instagram age gate to fire on. A gated
-  post viewed again within 15 minutes on the same Worker instance, or in the same colo on a custom
-  domain, adds nothing to them.
+  `auth_token` and `ct0` (`twitterAccounts`, `src/credentials.ts`). An unparseable secret counts as an empty pool.
+- The `login_` outcomes need `IG_ACCOUNTS` or `X_ACCOUNTS` set and that platform's own age verdict to
+  fire on. A gated post viewed again within 15 minutes on the same Worker instance, or in the same
+  colo on a custom domain, adds nothing to them. On `x` neither does a padded id (`0` before a real
+  one), which is never read. The X age verdict is an English string read from a laptop: if X words it
+  in another language for Cloudflare's egress, every `x` `login_` column and `x` `pool_unused` stay at
+  zero beside a steady `age_restricted`, and the text needs measuring again from a Worker.
 - `copyright_gql` depends on a `doc_id` Meta rotates.
 - Every counter is zero if the `AE` binding is absent from the deployed bundle.
   `env.AE?.writeDataPoint` is optional-chained inside `count()` and `countMux()`
@@ -982,21 +986,31 @@ SELECT blob1 AS platform,
        SUM(_sample_interval * (blob2 = 'login_miss')) AS login_miss,
        SUM(_sample_interval * (blob2 = 'login_capped')) AS login_capped,
        SUM(_sample_interval * (blob2 = 'login_late')) AS login_late,
-       SUM(_sample_interval * (blob2 = 'login_nojar')) AS login_nojar
+       SUM(_sample_interval * (blob2 = 'login_nojar')) AS login_nojar,
+       SUM(_sample_interval * (blob2 = 'login_withheld')) AS login_withheld,
+       SUM(_sample_interval * (blob2 = 'login_benched')) AS login_benched
 FROM mbedfx_counters
 WHERE timestamp > NOW() - INTERVAL '7' DAY
   AND blob1 IN ('x', 'ig', 'yt')
 GROUP BY platform
 ```
 
-Read `yt` and `ig` as real faults and `x` as expected, per
-[`pool_unused` by platform](#pool_unused-by-platform). The last seven columns are Instagram's alone.
+Read `pool_unused` on all three as a real fault, per
+[`pool_unused` by platform](#pool_unused-by-platform). The `login_` columns are the logged-in
+reads', on `ig` and `x` only, and `login_withheld` and `login_benched` are `x`'s alone.
+`reel_age_gated` is `ig`'s.
 `login_recovered` above zero is the pool working. `login_dead` above zero is an account to replace,
-and the counter never says which one. `login_miss` with no `login_recovered` is a read that isn't
-getting through, which a fresh jar won't fix: the request, Cloudflare's egress, a rate limit, or
-accounts too young for a 25+ wall. `login_nojar` points at the secret itself. `login_capped` means
-someone is naming gated posts in bulk, and `login_late` a chain too slow to leave the read any time. In late November 2026, before `IG_ACCOUNTS` was set, production saw about 5 to 12
-`reel_age_gated` and 1 or 2 `age_restricted` on `ig` a day, which bounds how many reads to expect.
+and the counter never says which one. `login_withheld` above zero on `x` is an account that works
+but whose age or sensitive-media setting keeps X from showing it the media. `login_miss` with no
+`login_recovered` is a read that isn't getting through, which a fresh jar won't fix: the request,
+Cloudflare's egress, a rate limit, or, on `ig`, accounts too young for a 25+ wall. `login_nojar`
+points at the secret itself. `login_capped` means someone is naming gated posts in bulk, and
+`login_late` a chain too slow to leave the read any time. `login_benched` is an instance that had
+skipped every account, so it follows the deaths, withholds and rate limits beside it. In late
+November 2026, before `IG_ACCOUNTS`
+was set, production saw about 5 to 12 `reel_age_gated` and 1 or 2 `age_restricted` on `ig` a day.
+Before `X_ACCOUNTS` was set, `x` saw 1,560 `age_restricted` in 30 days, about 50 a day. Both bound
+how many reads to expect.
 
 A zero in `pool_unused` can mean the gate stopped holding, which is the pool working, or any reading
 under [Zeros that do not mean health](#zeros-that-do-not-mean-health); the dataset cannot separate

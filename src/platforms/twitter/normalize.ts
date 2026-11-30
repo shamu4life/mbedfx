@@ -429,7 +429,16 @@ function buildGuest(base: Any, ref: Extract<PostRef, { p: 'x' }>): Post | null {
 
   const userResult = base?.core?.user_results?.result
   const uCore = userResult?.core
-  const handle = handleOf(uCore?.screen_name)
+  /**
+   * TWO PLACES FOR THE AUTHOR, because the answer's shape follows the query, not the endpoint. The
+   * guest qid this file was written for puts screen_name and name on `user.core` and the avatar on
+   * `user.avatar.image_url`. yt-dlp 2026.11.23's qid (2ICDjqPd81tulZcYrtpTuQ, the logged-in read's)
+   * answers with all three on `user.legacy` and no `core` or `avatar` at all: measured residentially
+   * with a guest token on 2026-11-29 (test/fixtures/twitter-ytdlp-qid-video.json). Reading only `core`
+   * would draw every logged-in card with no author. `core` stays first, so the guest shape is unchanged.
+   */
+  const uLegacy = userResult?.legacy
+  const handle = handleOf(uCore?.screen_name) ?? handleOf(uLegacy?.screen_name)
 
   // new URL().href keeps a hostile field out of the location header worker.ts builds from canonical
   // (the CR/LF 500 fixed in 4655ee8), and /i/status/{id} resolves with no trustworthy handle.
@@ -451,11 +460,11 @@ function buildGuest(base: Any, ref: Extract<PostRef, { p: 'x' }>): Post | null {
     ref,
     canonical,
     author: {
-      name: str(uCore?.name) || handle || '',
+      name: str(uCore?.name) || str(uLegacy?.name) || handle || '',
       handle: handle ?? '',
       // No trustworthy handle -> no profile URL to build; point at the post itself (a working link).
       url: handle ? `https://x.com/${handle}` : canonical,
-      avatar: httpsUrl(userResult?.avatar?.image_url) ?? undefined,
+      avatar: httpsUrl(userResult?.avatar?.image_url) ?? httpsUrl(uLegacy?.profile_image_url_https) ?? undefined,
     },
     text,
     createdAt: created,
@@ -533,4 +542,171 @@ export function normalizeTwitter(
   ref: PostRef,
 ): Post | null {
   return got.source === 'guest' ? fromGuest(got.data, ref) : fromSyndication(got.data, ref)
+}
+
+/* ------------------------------------------------------------------------------------------- *
+ * THE LOGGED-IN READ — an age-gated tweet read with a throwaway account (owner's decision, 2026-11-29).
+ * ------------------------------------------------------------------------------------------- */
+
+/**
+ * X'S OWN AGE VERDICT, read off a guest TweetResultByRestId `result` (data.tweetResult.result). Pure.
+ * True is the only thing that lets the Worker spend an X_ACCOUNTS account (xLoggedIn in worker.ts).
+ *
+ * WHY A SECOND, STRICTER PREDICATE BESIDE guestGateReason. guestGateReason decides which card a wall
+ * gets, and it DEFAULTS to age: a bare TweetTombstone with no text, and a tombstone naming something
+ * else entirely, both come out `age_restricted`, and fetchTwitter adds a third default when the guest
+ * path gave no answer at all. That default is the right card to draw. It is the wrong reason to spend
+ * an account, because a deleted tweet answers a TweetTombstone too (fetch.ts records "This Post is
+ * from an account that no longer exists", measured 2026-08-28), and a read spent on it is a read a real
+ * gated tweet does not get. So the account is spent only where X names the age gate itself:
+ *   - a TweetTombstone whose own text reads "Age-restricted adult content". Measured on the guest qid
+ *     residentially: tweet 2081088993219710978 on 2026-07-26 (the twitter-guest-blurred-tombstone.json
+ *     fixture), then it and 1884695849596576004 again on 2026-11-29. gallery-dl
+ *     v1.32.21 keys its own age warning on the same words (`_process_tombstone`, startswith
+ *     "Age-restricted").
+ *   - a TweetUnavailable whose reason is `NsfwLoggedOut`, which yt-dlp 2026.11.23 reads as "NSFW tweet
+ *     requires authentication" (`TwitterIE._graphql_to_legacy`).
+ * The text is X's, never the author's: a tombstone carries no tweet text, and a real Tweet is never a
+ * TweetTombstone, so a tweet that SAYS "Age-restricted adult content" spends nothing. Total over junk.
+ *
+ * IT IS AN ENGLISH STRING, AND IT WAS MEASURED FROM A LAPTOP. The guest request asks for `lang=en` on
+ * syndication only and sends no language header to GraphQL, and adding one would change every tweet's
+ * guest call to fix a case nobody has seen. If X ever localizes this tombstone for Cloudflare's egress,
+ * the match fails SAFE: no read is made and the tweet keeps today's 🔞 card. Re-measure the text from a
+ * Worker once X_ACCOUNTS is loaded (docs/CREDENTIALS.md, the X section's post-setup check); a flat
+ * `x`/`login_recovered` beside a steady `x`/`age_restricted` and no `x`/`pool_unused` is what this
+ * failing would look like.
+ */
+const AGE_TOMBSTONE = /\bage-restricted adult content\b/i
+export function xAgeVerdict(result: unknown): boolean {
+  const r = result as Any
+  if (!r || typeof r !== 'object') return false
+  if (r.__typename === 'TweetUnavailable') return r.reason === 'NsfwLoggedOut'
+  if (r.__typename !== 'TweetTombstone') return false
+  const t = r.tombstone
+  return AGE_TOMBSTONE.test(str(t?.text?.text) || str(t?.text))
+}
+
+/**
+ * WHAT THE LOGGED-IN READ CAME BACK WITH (fetchTwitterLoggedIn's answer), BY CONTENT. Pure.
+ *
+ *   card      the tweet itself: an ordinary card, which the caller rates `adult`. With or without media.
+ *   withheld  X answered this ACCOUNT with its age gate again (below). The caller benches the account.
+ *   dead      X said the session is gone (twitterSessionDead below). The account needs replacing.
+ *   miss      anything else: a timeout, a rate limit, an HTML page, a 404, junk, another tweet, and
+ *             every oddity that belongs to the TWEET rather than to the account (below).
+ *
+ * THE CONTENT IS READ FIRST, WHATEVER ELSE CAME WITH IT. yt-dlp 2026.11.23 ignores an `errors` entry
+ * reading "Dependency: Unspecified" beside a good answer (`_call_api`, yt-dlp#15963), and twscrape keeps
+ * the data of an answer that carries an error beside it ("API warning with data"). So a Tweet that is
+ * this tweet is a card even next to an `errors` array, and a death is read only off an answer that is
+ * not about the tweet.
+ *
+ * THE POSITIVE CHECK IS THE RESULT'S OWN `rest_id` (or `legacy.id_str`). A Tweet about any other id is
+ * a miss, whatever its status, so a decoy, a redirect target or a quoted tweet is never drawn as this one.
+ *
+ * NO NEW PARSER. The answer is the guest path's envelope (`data.tweetResult.result`, Tweet or
+ * TweetWithVisibilityResults), read by fromGuest. One difference was measured and is handled in
+ * buildGuest: the author sits on `user.legacy` for this qid.
+ *
+ * WITHHELD IS ONLY WHAT IS ABOUT THE ACCOUNT, because the caller benches the account for it, and a
+ * reason that belongs to one tweet would take a healthy account out of turn for 15 minutes. Every
+ * reading is UNMEASURED: no logged-in answer has been seen from this Worker, because X_ACCOUNTS was not
+ * set on production when this was written. X may keep adult media from an account that is logged in and
+ * alive, for the account's own reasons: no birth date on it, a setting that hides sensitive media, an
+ * age that has not been verified, or a country whose law X applies (FxEmbed carries a change_country step
+ * for logged-in UK and EU accounts). Two answers say that:
+ *   - a TweetUnavailable whose reason starts `Nsfw`. yt-dlp 2026.11.23 names `NsfwViewerHasNoStatedAge`
+ *     beside `NsfwLoggedOut` (`_graphql_to_legacy`), the first being the account with no stated age.
+ *     NsfwLoggedOut here would be X not taking the session as signed in; it names no bad token, so it
+ *     is not called a death.
+ *   - X's age tombstone again (xAgeVerdict), the answer a guest got seconds earlier, now given to the
+ *     account.
+ *
+ * WHAT BELONGS TO THE TWEET, and why none of it benches anyone. REWRITTEN 2026-11-29 after review: the
+ * first version called all of these withheld, and one ordinary tweet could bench the only account.
+ *   - THE TWEET WITH NO MEDIA OF ITS OWN IS A CARD. fromGuest reads media only off
+ *     `legacy.extended_entities.media`, and a tweet can be gated with nothing there: a text-only post
+ *     X labels adult, media in a link card, media removed for copyright, or a quote whose media lives
+ *     on the quoted tweet. The tweet the post-setup check uses is one: the repo's guest capture of
+ *     1884695849596576004 (twitter-guest-visibility.json, July 2026) is a quote with no media of its
+ *     own. Drawing its text and its quote is what X showed the account.
+ *   - A VIDEO OR GIF WITH NO mp4 VARIANT IS A MISS. Discord cannot play an HLS playlist, and mediaFrom
+ *     would quietly turn the entry into its still (the lesson instagramLoggedInCard records for the same
+ *     shape), so it is not a card; but nothing in it says the account was refused. Read off the RAW
+ *     entries, the tweet's and its quote's, because the built card has already lost the difference.
+ *   - ANY OTHER TOMBSTONE IS A MISS: a quoted tweet deleted, an author who limits who can see a post, a
+ *     tweet removed between the guest read and this one.
+ */
+export type XLoggedInRead =
+  | { kind: 'card'; post: Post }
+  | { kind: 'withheld' }
+  | { kind: 'dead' }
+  | { kind: 'miss' }
+
+const MISS: XLoggedInRead = { kind: 'miss' }
+const WITHHELD: XLoggedInRead = { kind: 'withheld' }
+const DEAD: XLoggedInRead = { kind: 'dead' }
+
+export function twitterLoggedInRead(answer: unknown, ref: PostRef): XLoggedInRead {
+  if (ref.p !== 'x' || !answer || typeof answer !== 'object') return MISS
+  const { redirect, body } = answer as { redirect?: unknown; body?: unknown }
+  if (typeof redirect === 'string' && LOGIN_REDIRECT.test(redirect)) return DEAD
+  if (typeof body !== 'string') return MISS
+  let j: Any
+  try { j = JSON.parse(body) } catch { return MISS }
+  if (!j || typeof j !== 'object' || Array.isArray(j)) return MISS
+  const result = j.data?.tweetResult?.result
+  const type = result && typeof result === 'object' ? result.__typename : undefined
+  if (type === 'TweetUnavailable' && /^Nsfw/.test(str(result.reason))) return WITHHELD
+  if (type === 'TweetTombstone') return xAgeVerdict(result) ? WITHHELD : MISS
+  if (type === 'Tweet' || type === 'TweetWithVisibilityResults') {
+    const base = result.tweet ?? result
+    if ((str(base?.rest_id) || str(base?.legacy?.id_str)) !== ref.id) return MISS
+    const quoted = base?.quoted_status_result?.result
+    const raw = [base?.legacy?.extended_entities?.media, (quoted?.tweet ?? quoted)?.legacy?.extended_entities?.media]
+      .flatMap(l => (Array.isArray(l) ? l : []))
+    if (raw.some(m => (m?.type === 'video' || m?.type === 'animated_gif') && !pickMp4(m?.video_info?.variants))) return MISS
+    const post = fromGuest(j, ref)
+    return post ? { kind: 'card', post } : MISS
+  }
+  return twitterSessionDead(j) ? DEAD : MISS
+}
+
+/**
+ * DID X SAY THIS SESSION IS GONE? Read off a parsed logged-in answer that was not about the tweet. Pure.
+ *
+ * True sends the account to the bench and counts `login_dead`, which tells the operator to throw it
+ * away, so it takes a positive sign from X and anything this cannot name is false (`login_miss`).
+ *
+ * THE SIGNS, each with where it comes from. None has been seen from this Worker with a real account:
+ *   - error code 32, "Could not authenticate you": twscrape (queue_client.py `_check_rep`, read at main
+ *     840a475 on 2026-11-29) marks the account inactive on it; gallery-dl v1.32.21 (`TwitterAPI._call`)
+ *     aborts on the message.
+ *   - error code 64, "Your account is suspended": twscrape, the same function.
+ *   - error code 326, which twscrape reads as "Authorization: Denied by access control" and gallery-dl's
+ *     message test calls "this account is temporarily locked": a locked account.
+ *   - a redirect to X's login page (`/login`, `/i/flow/login`). No tool above handles one, because none
+ *     sees a redirect from this endpoint; it is here because a sign-in page in answer to a request that
+ *     carried a session can only mean the session was not accepted.
+ *
+ * NOT DEAD, deliberately, and each is a sign someone else reads as a death:
+ *   - a 429, and code 88 "Rate limit exceeded". twscrape calls an 88 a ban when it comes with no data, no
+ *     429 and rate-limit headers that still show requests left; this project has watched upstreams answer
+ *     Cloudflare's shared egress with rate limits that had nothing to do with the caller (the Reddit
+ *     archive, CLAUDE.md), so a rate limit is a rest (xLoggedIn), never a death.
+ *   - a 403 with no error in it. twscrape reads that as "session expired or banned"; it names nothing,
+ *     and a refusal of the egress looks exactly the same.
+ *   - an HTML page where JSON belongs, whatever its status: it says something about the egress.
+ *   - "not authorized": yt-dlp's login-required test, which names no bad token.
+ * Total over junk.
+ */
+const LOGIN_REDIRECT = /^\/(?:login|i\/flow\/login)(?:\/|$)/
+const DEAD_CODES = new Set([32, 64, 326])
+const DEAD_MESSAGE = /could not authenticate you|this account is temporarily locked|your account is suspended/i
+export function twitterSessionDead(json: unknown): boolean {
+  const errors = (json as Any)?.errors
+  if (!Array.isArray(errors)) return false
+  return errors.some(e => !!e && typeof e === 'object' &&
+    (DEAD_CODES.has((e as Any).code) || DEAD_MESSAGE.test(str((e as Any).message))))
 }

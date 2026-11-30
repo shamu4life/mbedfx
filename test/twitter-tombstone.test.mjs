@@ -20,7 +20,9 @@ import { guestOutcome } from '../src/platforms/twitter/fetch.ts'
  * "modernised" back without re-checking these assertions.
  *
  * IT DOES NOT UNLOCK THE VIDEO. Nothing credential-free does: both fxtwitter and vxtwitter fetch
- * age-restricted media with pools of real logged-in accounts. See fetchWithCredentials.
+ * age-restricted media with pools of real logged-in accounts. Since 2026-11-29 this fixture's text is
+ * also what lets the Worker spend one of X_ACCOUNTS (xAgeVerdict, then xLoggedIn and
+ * fetchTwitterLoggedIn); test/twitter-loggedin.test.mjs holds that.
  */
 const BLURRED = readFileSync(new URL('./fixtures/twitter-guest-blurred-tombstone.json', import.meta.url), 'utf8')
 

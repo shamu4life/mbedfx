@@ -24,10 +24,12 @@
  * writes its cookie jar to a private temp file it deletes. Nothing here returns a value that is safe
  * to print, so nothing here should ever be handed to something that prints.
  *
- * ONE JAR IS SPENT BY THE WORKER ITSELF since 2026-11-29: Instagram's, on a post Instagram has already
- * called age-restricted (igLoggedIn in worker.ts). cookieHeaderFor below turns the jar into the one
- * Cookie header that request sends. The header lives only in that fetch's arguments: the fetcher
- * returns the answer without it, and nothing stores, counts or renders it.
+ * TWO POOLS ARE SPENT BY THE WORKER ITSELF since 2026-11-29. Instagram's, on a post Instagram has already
+ * called age-restricted (igLoggedIn in worker.ts): cookieHeaderFor below turns the jar into the one
+ * Cookie header that request sends. And Twitter's, on a tweet X has already called age-restricted
+ * (xLoggedIn): twitterSession turns an entry into its Cookie and csrf headers. Either header lives only
+ * in that fetch's arguments: the fetcher returns the answer without it, and nothing stores, counts or
+ * renders it.
  */
 
 /**
@@ -238,6 +240,26 @@ export const twitterAccounts = (env: CredentialEnv): Account[] =>
   accountPool(env, 'x').filter(a => !!a.auth_token && !!a.ct0)
 
 /**
+ * ONE X_ACCOUNTS ENTRY AS THE TWO HEADER VALUES THE LOGGED-IN READ SENDS, or null. Pure and total.
+ * `cookie` is `auth_token=…; ct0=…` and `csrf` is the ct0 alone, because X checks that the
+ * `x-csrf-token` header equals the ct0 cookie (yt-dlp 2026.11.23 `_set_base_headers` sends exactly that).
+ *
+ * BOTH VALUES ARE CHARSET-CHECKED, AND A PAIR THAT FAILS IS REFUSED, NEVER REPAIRED, for cookieHeaderFor's
+ * reason: Headers throws on a control character and undici's TypeError quotes the value it refused, so a
+ * pasted newline would otherwise put the token into an error message. Printable ASCII with no space and
+ * no `;`, which would end the cookie early. A refused pair is not an account the read can use, so the
+ * read counts `login_nojar` rather than showing X a broken session.
+ */
+const SESSION_VALUE = /^[\x21-\x3a\x3c-\x7e]+$/
+export function twitterSession(a: Account | null | undefined): { cookie: string; csrf: string } | null {
+  const token = a?.auth_token
+  const ct0 = a?.ct0
+  if (typeof token !== 'string' || typeof ct0 !== 'string') return null
+  if (!SESSION_VALUE.test(token) || !SESSION_VALUE.test(ct0)) return null
+  return { cookie: `auth_token=${token}; ct0=${ct0}`, csrf: ct0 }
+}
+
+/**
  * COULD A CONTAINER CALL FOR THIS PLATFORM CARRY A JAR RIGHT NOW?
  *
  * Not "is the secret set" — `accountPool` is already total, so an unparseable secret is an empty pool
@@ -267,9 +289,10 @@ export const jarAvailable = (env: CredentialEnv, platform: CredentialPlatform): 
  * would have used the credential, so filling a secret and seeing no change is a number rather than a
  * mystery.
  *
- * TRUE IS NOT AN ERROR. Twitter's pool is legitimately in this state right now: the secret can be
- * filled today, and the Worker-side GraphQL call that would spend it is a later phase. That is a
- * deliberate staging decision, and the counter is how it stays visible rather than being rediscovered.
+ * TRUE IS NOT AN ERROR BY ITSELF. It says only that a pool is set; whether the gate then held is the
+ * caller's to count. Twitter's arm does not use this predicate: since 2026-11-29 its pool is spent in the
+ * Worker, and its `pool_unused` asks `twitterAccounts` instead, because an entry without the session
+ * pair is not an account that read could ever have spent.
  */
 export const poolSetButUnused = (env: CredentialEnv, platform: CredentialPlatform): boolean =>
   accountPool(env, platform).length > 0

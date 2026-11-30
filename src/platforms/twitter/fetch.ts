@@ -1,6 +1,6 @@
 import type { PostRef } from '../../types.ts'
 import type { Env } from '../../analytics.ts'
-import { syndicationHasTweet } from './normalize.ts'
+import { syndicationHasTweet, xAgeVerdict } from './normalize.ts'
 import { askTwice } from '../../fetchretry.ts'
 
 /** Read-through for cache-shaped, UNVALIDATED guest bodies — whatever JSON.parse produced. */
@@ -274,7 +274,13 @@ const GUEST_TOKEN_TTL = 7200
  * IT DOES NOT UNLOCK THE MEDIA, and nothing credential-free does. Both fxtwitter and vxtwitter fetch
  * age-restricted posts with POOLS OF REAL LOGGED-IN ACCOUNTS (`auth_token` cookies + OAuth2Session);
  * vxtwitter ships a tokenTester.py purely to find the ones that got banned, and FxEmbed ships a
- * change_country.ts because logged-in EU/UK accounts are still refused. See fetchWithCredentials.
+ * change_country.ts because logged-in EU/UK accounts are still refused. See fetchTwitterLoggedIn.
+ *
+ * THIS qid IS ALSO WHERE THE ACCOUNT IS DECIDED. The tombstone text above is X's own age verdict, and
+ * since 2026-11-29 it is the one answer that lets the Worker spend an X_ACCOUNTS account (xAgeVerdict).
+ * The logged-in read itself goes out on yt-dlp's qid instead, which answers the same gated tweet with a
+ * BARE tombstone when no account is sent (measured residentially with a guest token, 2026-11-29). So
+ * moving THIS path to that qid would silently stop every logged-in read.
  */
 const TWEET_RESULT_QID = '0aTrQMKgj95K791yXeNDRA'
 
@@ -337,10 +343,14 @@ const TWEET_RESULT_FIELD_TOGGLES = {
  * The guest three-way result, mirroring SyndicationResult — the orchestrator (Task 5) keys on the same
  * split (age_restricted -> the seam, assert_fail -> give up after both paths tried). One `Post | null`
  * cannot carry the age-gate distinction.
+ *
+ * `ageVerdict` rides only on an `age_restricted` that X NAMED (xAgeVerdict), never on the age DEFAULT
+ * guestGateReason falls back to. The card is the same either way; only the verdict may spend an
+ * account. Absent rather than false, so a result without one deep-equals what it always did.
  */
 export type GuestResult =
   | { ok: true; data: unknown }
-  | { ok: false; reason: 'age_restricted' | 'private' | 'assert_fail' }
+  | { ok: false; reason: 'age_restricted' | 'private' | 'assert_fail'; ageVerdict?: true }
 
 /** A string, or ''. The read-through for the untrusted, cache-shaped guest body. */
 const str = (v: unknown): string => (typeof v === 'string' ? v : '')
@@ -404,6 +414,7 @@ function guestGateReason(result: unknown): 'age_restricted' | 'private' | undefi
 export function guestOutcome(json: unknown): GuestResult {
   const result = (json as Any)?.data?.tweetResult?.result
   const gate = guestGateReason(result)
+  if (gate === 'age_restricted' && xAgeVerdict(result)) return { ok: false, reason: gate, ageVerdict: true }
   if (gate) return { ok: false, reason: gate }
   const legacy = result?.legacy ?? result?.tweet?.legacy
   if (result && legacy && typeof legacy === 'object') return { ok: true, data: json }
@@ -552,50 +563,176 @@ export async function fetchGuest(
  * and it keeps the SAME two-`reason` split the path fetchers use, because the worker still has to count
  * age_restricted vs assert_fail distinctly (they mean different things — the credential wall vs. both
  * paths failing to answer — and both are first-class in Outcome2).
+ *
+ * `ageVerdict` is GuestResult's, passed through: present only when X itself named the age gate. The
+ * worker spends an X_ACCOUNTS account on that and on nothing else (xLoggedIn in worker.ts).
  */
 export type TwitterFetch =
   | { ok: true; source: 'syndication' | 'guest'; data: unknown }
-  | { ok: false; reason: 'age_restricted' | 'private' | 'assert_fail' }
+  | { ok: false; reason: 'age_restricted' | 'private' | 'assert_fail'; ageVerdict?: true }
 
 /**
- * THE CREDENTIAL SEAM. Age-gated posts (TweetTombstone) are unreachable credential-free — measured on
- * both paths, both egresses (recon 2026-07-19). FxEmbed surmounts them with a pool of real logged-in
- * accounts, picked at random per request (src/providers/twitter/proxy/credentials.ts). This function is
- * where ours would be spent, and it STILL RETURNS NULL, so the tweet becomes an honest age_restricted
- * card rather than a broken one.
+ * ===================================================================================================
+ * THE LOGGED-IN READ — the credential seam, filled (owner's decision, 2026-11-29).
+ * ===================================================================================================
  *
- * THE POOL EXISTS NOW; THE CALL THAT SPENDS IT DOES NOT. `X_ACCOUNTS` is a Worker secret holding a JSON
- * array of accounts, read through `twitterAccounts()` in src/credentials.ts — which filters to the
- * entries carrying BOTH `auth_token` and `ct0`, because that pair is what a logged-in
- * TweetResultByRestId call needs and a bare cookie jar is not an account this path can use. Setting the
- * secret today changes nothing here, deliberately, and worker.ts COUNTS that (`pool_unused` in the
- * Twitter gate arm) so a filled secret with no effect is a number rather than a mystery.
+ * Until 2026-11-29 this was `fetchWithCredentials`, a tested function that returned null so a gated
+ * tweet stayed an honest 🔞 card while X_ACCOUNTS could already be filled. FxEmbed surmounts the same
+ * wall with a pool of logged-in accounts (src/providers/twitter/proxy/credentials.ts in its tree). The
+ * owner chose to do it here too, knowing a throwaway will eventually be flagged or locked and replaced.
  *
- * WHY PLAINTEXT RATHER THAN THE ENCRYPTED BUNDLE THIS COMMENT USED TO DESCRIBE. An earlier phase copied
- * FxEmbed's shape — `CREDENTIAL_KEY` + an AES-256-GCM `CREDENTIAL_BUNDLE` decrypted per request. That
- * design answers a threat FxEmbed has and we do not: it self-hosts, where the bundle sits on a disk
- * somebody else may read. A Cloudflare Worker secret is encrypted at rest, unreadable back from the
- * dashboard, and absent from the repo, so a second layer buys no attacker-resistance while costing a
- * key stored in the same place as the thing it protects — plus a bespoke encrypt step on every
- * rotation, which is the step most likely to be skipped. Both variables are gone; the pool is read
- * straight out of the secret.
- *
- * THIS IS THE INJECTION POINT, and it is deliberately a real, tested function rather than a TODO: a
- * later phase fills it (pick from `twitterAccounts(env)`, fetch TweetResultByRestId with that account's
- * auth_token + ct0) and returns { source:'guest', data } — the SAME shape fetchGuest's ok result
- * carries, so fromGuest normalizes it with no further change. Filling it turns these exact posts into
- * ordinary successes with zero rearchitecting. Do NOT half-build a credential system here now: a
- * half-built one returns SOMETHING, and something wrong from a logged-in request is how a pool gets
- * flagged.
- *
- * `_ref`/`_env` are the signature a filled seam needs (which tweet, and the env that carries
- * X_ACCOUNTS); unused while empty, prefixed so tsc does not flag them.
+ * IT IS NOT CALLED FROM fetchTwitter. The read is one request, but deciding WHETHER to make it takes the
+ * post cache, the caller's time budget, the analytics client and per-isolate state, none of which this
+ * file is handed. worker.ts's xLoggedIn holds all of that, the way igLoggedIn does for Instagram, and
+ * this file keeps to the I/O.
  */
-export async function fetchWithCredentials(
-  _ref: Extract<PostRef, { p: 'x' }>,
-  _env: Env,
-): Promise<{ source: 'guest'; data: unknown } | null> {
-  return null // empty seam: the pool is readable, the logged-in GraphQL call is a later phase
+
+/**
+ * IS THIS ID THE ONE SPELLING OF ITS TWEET? Pure. The router takes any path segment as an X id
+ * (router.ts `x()`), and X reads an id as a number, so `01884695849596576004` and
+ * `1884695849596576004` may well name one tweet. The logged-in card takes only a result whose own
+ * `rest_id` equals the ref's id (twitterLoggedInRead), so a padded spelling would be a read spent on a
+ * guaranteed miss, and since the in-isolate memo is keyed on the spelling, a stranger could spend one
+ * read per extra zero. A snowflake is a positive 63-bit integer, so its decimal has no leading zero and
+ * at most 19 digits. The same rule readableByPk keeps for Instagram's shortcodes.
+ */
+export function canonicalTweetId(id: unknown): boolean {
+  return typeof id === 'string' && /^[1-9][0-9]{0,18}$/.test(id) && BigInt(id) <= 9223372036854775807n
+}
+
+/**
+ * THE REQUEST IS yt-dlp 2026.11.23's LOGGED-IN TweetResultByRestId (yt_dlp/extractor/twitter.py, tag
+ * 2026.11.23, read 2026-11-29). `TwitterBaseIE.is_logged_in` is an `auth_token` cookie for x.com, and
+ * then `TwitterIE._extract_status` always takes the GraphQL branch: `_call_graphql_api` with
+ * `_GRAPHQL_ENDPOINT` below, the query built by `_build_graphql_query` and json-dumped compactly, sent by
+ * `_call_api` to `_GRAPHQL_API_BASE`, https://x.com/i/api/graphql/. The headers are
+ * `_set_base_headers` plus the logged-in update in `_call_api`, verbatim: `Authorization: Bearer` with
+ * `_AUTH` (the same public web bearer GUEST_BEARER holds), `x-csrf-token` set to the ct0 cookie,
+ * `x-twitter-auth-type: OAuth2Session`, `x-twitter-client-language: en`, `x-twitter-active-user: yes`.
+ * No guest token: yt-dlp fetches one only when it is NOT logged in.
+ *
+ * WHY yt-dlp's qid AND NOT THE GUEST PATH'S. The task was to make the call yt-dlp makes, and its qid is
+ * the one a maintained tool sends with cookies. Measured residentially with a guest token on 2026-11-29,
+ * it answers an ordinary tweet with the same `data.tweetResult.result` envelope fromGuest reads, the
+ * author moved to `user.legacy` (buildGuest reads both), and the gated tweet with a bare tombstone. It
+ * has not been asked with an account. If X has retired it for logged-in callers, the answer is a 400 or
+ * a 404 naming no session, which reads as `login_miss`, never as a dead account.
+ *
+ * WHAT DIFFERS FROM yt-dlp, and why:
+ *   - The cookie is `auth_token` and `ct0` only. yt-dlp sends whatever its jar holds for x.com; an
+ *     X_ACCOUNTS entry holds that pair (twitterAccounts).
+ *   - The user agent is GUEST_UA, the Chrome string the guest path already sends to this API. yt-dlp's
+ *     `std_headers` (yt_dlp/utils/networking.py) sends a random Chrome 151 to 157 from the same template,
+ *     with a browser Accept, `Accept-Language: en-us,en;q=0.5` and `Sec-Fetch-Mode: navigate`. Accept is
+ *     `application/json` here, as on the guest path. yt-dlp does not impersonate a browser on Twitter.
+ *   - No `x-client-transaction-id`. gallery-dl v1.32.21 (`TwitterAPI._transaction_id`) and twscrape both
+ *     send one on logged-in calls and yt-dlp does not. If X starts requiring it, the answer names no
+ *     session and counts `login_miss`; `login_miss` with no `login_recovered` is the sign to look here.
+ *   - `redirect: 'manual'`, so a redirect is read (twitterLoggedInRead) rather than followed, and the
+ *     cookie is never re-sent to wherever a redirect points.
+ *
+ * NO-RETRY: deliberate. A second ask spends the account twice on one tweet, and an answer from a flagged
+ * or rate-limited session is not something a second ask heals. The owner's rule is one read per gated
+ * tweet, and askTwice is the retry every other fetch here goes through.
+ *
+ * THE COOKIE AND THE CSRF TOKEN GO OUT ONLY AS THIS REQUEST'S HEADERS, to x.com, and are never returned.
+ * The answer carries the redirect's PATH alone, the body, and the two rate-limit headers, none of which
+ * holds either. A throw (timeout, reset, a header Headers refused) is caught and returns null without
+ * its message, because undici's TypeError quotes a header value it refuses.
+ *
+ * THE TIMEOUT IS THE CALLER'S, taken from what is left of the whole response's budget (xLoggedIn), since
+ * this runs after syndication, a guest activation and the guest query, each of which may have been asked
+ * twice. X_LOGIN_MS is only its ceiling and is not measured against this endpoint.
+ */
+export const X_LOGIN_MS = 2500
+const LOGGED_IN_ENDPOINT = '2ICDjqPd81tulZcYrtpTuQ/TweetResultByRestId'
+/** `TwitterIE._build_graphql_query`'s features, yt-dlp 2026.11.23, verbatim and in its order. */
+const LOGGED_IN_FEATURES = {
+  creator_subscriptions_tweet_preview_api_enabled: true,
+  tweetypie_unmention_optimization_enabled: true,
+  responsive_web_edit_tweet_api_enabled: true,
+  graphql_is_translatable_rweb_tweet_is_translatable_enabled: true,
+  view_counts_everywhere_api_enabled: true,
+  longform_notetweets_consumption_enabled: true,
+  responsive_web_twitter_article_tweet_consumption_enabled: false,
+  tweet_awards_web_tipping_enabled: false,
+  freedom_of_speech_not_reach_fetch_enabled: true,
+  standardized_nudges_misinfo: true,
+  tweet_with_visibility_results_prefer_gql_limited_actions_policy_enabled: true,
+  longform_notetweets_rich_text_read_enabled: true,
+  longform_notetweets_inline_media_enabled: true,
+  responsive_web_graphql_exclude_directive_enabled: true,
+  verified_phone_label_enabled: false,
+  responsive_web_media_download_video_enabled: false,
+  responsive_web_graphql_skip_user_profile_image_extensions_enabled: false,
+  responsive_web_graphql_timeline_navigation_enabled: true,
+  responsive_web_enhance_cards_enabled: false,
+}
+/** `TwitterIE._build_graphql_query`'s fieldToggles, yt-dlp 2026.11.23, verbatim. */
+const LOGGED_IN_FIELD_TOGGLES = { withArticleRichContentState: false }
+
+/** What X answered, with nothing in it that came from the account. Read by twitterLoggedInRead. */
+export type XLoggedInAnswer = {
+  status: number
+  /** The Location's path alone, or ''. */
+  redirect: string
+  body: string
+  /** `x-rate-limit-remaining` and `x-rate-limit-reset` (epoch seconds), or null when absent or not a number. */
+  rateRemaining: number | null
+  rateReset: number | null
+}
+
+/** One X_ACCOUNTS entry made into the two header values the read sends (twitterSession, credentials.ts). */
+export type XSession = { cookie: string; csrf: string }
+
+const intHeader = (v: string | null): number | null => (v !== null && /^\d{1,12}$/.test(v) ? Number(v) : null)
+
+export async function fetchTwitterLoggedIn(
+  id: unknown, session: XSession | null | undefined, timeoutMs: number = X_LOGIN_MS,
+): Promise<XLoggedInAnswer | null> {
+  if (!canonicalTweetId(id)) return null
+  if (!session || typeof session.cookie !== 'string' || !session.cookie) return null
+  if (typeof session.csrf !== 'string' || !session.csrf) return null
+  const ms = Math.min(X_LOGIN_MS, Math.max(1, Math.floor(Number.isFinite(timeoutMs) ? timeoutMs : X_LOGIN_MS)))
+  const variables = { tweetId: id, withCommunity: false, includePromotedContent: false, withVoice: false }
+  const url =
+    `https://x.com/i/api/graphql/${LOGGED_IN_ENDPOINT}` +
+    `?variables=${encodeURIComponent(JSON.stringify(variables))}` +
+    `&features=${encodeURIComponent(JSON.stringify(LOGGED_IN_FEATURES))}` +
+    `&fieldToggles=${encodeURIComponent(JSON.stringify(LOGGED_IN_FIELD_TOGGLES))}`
+  try {
+    // NO-RETRY: deliberate. One read per gated tweet is the owner's rule, and a second ask would spend
+    // the throwaway account twice on one tweet for an answer a flagged session will not change.
+    const res = await fetch(url, {
+      method: 'GET',
+      redirect: 'manual',
+      signal: AbortSignal.timeout(ms),
+      headers: {
+        authorization: GUEST_BEARER,
+        'x-csrf-token': session.csrf,
+        'x-twitter-auth-type': 'OAuth2Session',
+        'x-twitter-client-language': 'en',
+        'x-twitter-active-user': 'yes',
+        'user-agent': GUEST_UA,
+        accept: 'application/json',
+        cookie: session.cookie,
+      },
+    })
+    let redirect = ''
+    const location = res.headers.get('location')
+    if (location) {
+      try { redirect = new URL(location, 'https://x.com/').pathname } catch { redirect = '' }
+    }
+    return {
+      status: res.status,
+      redirect,
+      body: await res.text(),
+      rateRemaining: intHeader(res.headers.get('x-rate-limit-remaining')),
+      rateReset: intHeader(res.headers.get('x-rate-limit-reset')),
+    }
+  } catch {
+    return null
+  }
 }
 
 /**
@@ -610,16 +747,18 @@ export async function fetchWithCredentials(
  *     tombstone is EMPTY `{}` and cannot tell age from private, whereas a guest TweetUnavailable NAMES
  *     the reason (Protected -> private, NsfwLoggedOut/bare-tombstone -> age). This is the ONE extra
  *     fetch a gated post pays and a NORMAL tweet never does (a normal tweet returns ok from Path A and
- *     never reaches guest). After classifying, escalate to the seam; if it is empty, surface the
- *     classified gate.
+ *     never reaches guest). After classifying, surface the classified gate.
  *   - A syndication `assert_fail` (the {} missing-token trap, a 404 HTML poodle page, junk) is the
  *     "maybe Path A broke" case the fallback exists for, so it TRIES guest.
- *   - A guest `age_restricted`/`private` also escalates to the seam (a filled seam is the only thing
- *     that surmounts either wall); a guest `assert_fail` after syndication already failed means both
- *     paths are out of answers -> assert_fail, and the worker stacks it on its own fetch_fail.
+ *   - A guest `age_restricted`/`private` is surfaced as that gate; a guest `assert_fail` after
+ *     syndication already failed means both paths are out of answers -> assert_fail, and the worker
+ *     stacks it on its own fetch_fail.
  *
- * A filled seam returns { source:'guest', data }, which we re-wrap as an ok TwitterFetch so the exact
- * same fromGuest normalizer consumes a credentialed response — no new normalize path.
+ * THE ACCOUNT IS NOT SPENT HERE. Until 2026-11-29 both gate arms called the empty credential seam. Now
+ * they return the guest path's `ageVerdict` beside the gate, and worker.ts decides whether to make the
+ * logged-in read (xLoggedIn). The verdict is passed only from the guest answer, which is the only one
+ * that can carry it: an age DEFAULT (a bare tombstone, or the guest path not answering) gets the same
+ * 🔞 card and no verdict, so it spends nothing.
  *
  * NO try/catch around the path fetchers, deliberately: a genuinely thrown fetch (DNS, reset) propagates
  * to loadPost's try/catch in worker.ts, which turns it into null / fetch_fail — a transport failure is
@@ -638,19 +777,15 @@ export async function fetchTwitter(
     // prefer that real post over any gate message.
     const b = await fetchGuest(ref, env)
     if (b.ok) return { ok: true, source: 'guest', data: b.data }
-    const cred = await fetchWithCredentials(ref, env)
-    if (cred) return { ok: true, source: cred.source, data: cred.data }
     // 'private' ONLY on a positive guest match; a bare/unreadable guest reason (assert_fail included)
-    // DEFAULTS to age — the documented, pre-existing fallback.
-    return { ok: false, reason: b.reason === 'private' ? 'private' : 'age_restricted' }
+    // DEFAULTS to age — the documented, pre-existing fallback, and one that carries no verdict.
+    if (b.reason === 'private') return { ok: false, reason: 'private' }
+    return b.ageVerdict ? { ok: false, reason: 'age_restricted', ageVerdict: true } : { ok: false, reason: 'age_restricted' }
   }
 
   // a.reason === 'assert_fail' — the token algo/endpoint may have broken; try the fallback.
   const b = await fetchGuest(ref, env) // Path B — fallback
   if (b.ok) return { ok: true, source: 'guest', data: b.data }
-  if (b.reason === 'age_restricted' || b.reason === 'private') {
-    const cred = await fetchWithCredentials(ref, env)
-    return cred ? { ok: true, source: cred.source, data: cred.data } : { ok: false, reason: b.reason }
-  }
+  if (b.reason === 'age_restricted' || b.reason === 'private') return b
   return { ok: false, reason: 'assert_fail' }
 }

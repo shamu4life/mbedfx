@@ -56,15 +56,19 @@ import type { SmokeResult } from './smoke.ts'
 export type Outcome2 =
   | 'ok' | 'media_hit' | 'media_miss' | 'api_hit' | 'api_miss' | 'api_bad_id' | 'assert_fail'
   | 'fetch_fail' | 'age_restricted' | 'private' | 'ambiguous' | 'notfound'
-  // A credential pool IS SET and the gate was hit anyway. Two very different things land here and the
-  // platform tells them apart: on `x` it is EXPECTED — the secret can be filled today and the
-  // Worker-side call that would spend it is a later phase, so this counts the staging gap rather than
-  // a fault. On `ig`/`yt` it is a REAL SIGNAL: those do spend the pool, so a rising count means the
-  // accounts are logged out, rate-limited, or shadow-flagged, and the jar needs rotating.
+  // A credential pool IS SET and the gate was hit anyway. On every platform it is a REAL SIGNAL now:
+  // each one spends its pool, so a rising count means the accounts are logged out, rate-limited, or
+  // shadow-flagged, and the jar needs rotating. Until 2026-11-29 `x` was the exception, counting the
+  // staging gap while the call that would spend X_ACCOUNTS was not built.
   //
   // On `ig` since 2026-11-29 it is the 🔞 card served while IG_ACCOUNTS holds an account, on both age
   // walls (`age_restricted` and `reel_age_gated`), and a gated post the logged-in read turned into a
   // card does NOT count, so it falls as the pool works. The `login_*` outcomes below say why it did not.
+  //
+  // On `x` since the same day it is the 🔞 card served after X's own age verdict while X_ACCOUNTS holds
+  // an entry with both auth_token and ct0. Not a 🔒 card and not the age DEFAULT a bare tombstone gets,
+  // because the pool is never spent on those, so `age_restricted - pool_unused` on `x` is the 🔞 cards
+  // no account could have helped.
   //
   // It exists because the predicate it replaces (`credentialSeamArmed`) was written for exactly this
   // purpose and then never called from anywhere, so it made nothing visible at all. A counter in the
@@ -89,7 +93,28 @@ export type Outcome2 =
   //                    a separate name so a broken jar is not mistaken for accounts Instagram locked.
   // Every one but login_recovered leaves today's 🔞 card and its counters (`age_restricted` or
   // `reel_age_gated`, and `pool_unused`), so these are read beside those, never instead of them.
+  //
+  // X'S LOGGED-IN READ (xLoggedIn in worker.ts, since 2026-11-29) writes the same six names on `x`, with
+  // the same bounds. It is due only on a tweet X itself called age-restricted (xAgeVerdict: its "Age-
+  // restricted adult content" tombstone, or NsfwLoggedOut), with an X_ACCOUNTS entry holding both
+  // auth_token and ct0. On `x`:
+  //   login_recovered  the tweet was drawn as an ordinary card, with or without media of its own.
+  //   login_dead       X said the session is gone: error code 32 ("Could not authenticate you"), 64
+  //                    (suspended), 326 (locked), or a redirect to its login page (twitterSessionDead).
+  //   login_miss       a timeout, a 429, an HTML page, a 404, an answer about another tweet, junk, and
+  //                    what belongs to the tweet: a video with no mp4, any tombstone but the age one.
+  //   login_nojar      no X_ACCOUNTS entry holds both auth_token and ct0 in a header-safe form.
+  // and two names only `x` writes, because only X was found to have these answers:
+  //   login_withheld   X answered the account with its age gate again: a TweetUnavailable `Nsfw…`
+  //                    reason (yt-dlp names NsfwViewerHasNoStatedAge) or the age tombstone. The account
+  //                    works; its age or sensitive-media setting (or its country) does not. Fix the
+  //                    account, not the secret. It is benched in the isolate like a dead one, so the
+  //                    rest of the pool takes the next tweet.
+  //   login_benched    a read was due and every account was benched (dead or withheld) or resting after
+  //                    a rate limit, in this isolate, so none was made. Without it `pool_unused` would
+  //                    rise with nothing beside it to say why.
   | 'login_recovered' | 'login_dead' | 'login_miss' | 'login_capped' | 'login_late' | 'login_nojar'
+  | 'login_withheld' | 'login_benched'
   // HOW MANY REDIRECTS TIKTOK PUTS BETWEEN DISCORD AND THE BYTES, counted because the answer went
   // wrong silently and stayed wrong for three weeks.
   //
@@ -603,7 +628,8 @@ export interface Env {
    */
   IG_GRAPHQL_DOC_ID?: string
   /**
-   * THE CREDENTIAL SEAM'S BINDINGS — and TWO OF THE THREE ARE LIVE. Corrected 2026-08-03: this comment
+   * THE CREDENTIAL SEAM'S BINDINGS — and ALL THREE ARE LIVE since 2026-11-29 (two were until then, X's
+   * being the third; see below). Corrected 2026-08-03: this comment
    * said "READ BY NOTHING YET" and "SETTING THESE CHANGES NOTHING TODAY" for all three, and pointed at a
    * `credentialSeamArmed` that no longer exists, while the paragraph below it correctly narrowed the
    * claim to X_ACCOUNTS. Both halves could not be true. It matters more than an ordinary stale comment
@@ -616,10 +642,10 @@ export interface Env {
    *   ordinary card. See withCookieJar and jarPlatform in worker.ts for the two-name allowlist that
    *   decides which container calls may carry one, and container/server.py's _CookieJar for what
    *   happens to it there.
-   *   X_ACCOUNTS IS NOT. Twitter's gate is beaten in the WORKER, and the injection point is a real,
-   *   tested function (fetchWithCredentials in platforms/twitter/fetch.ts) that returns null. Those
-   *   posts become an honest age_restricted card instead of a broken one, which is the correct answer
-   *   without accounts rather than a bug in the fetcher.
+   *   X_ACCOUNTS IS SPENT IN THE WORKER since 2026-11-29: on a tweet X itself called age-restricted,
+   *   xLoggedIn in worker.ts makes one logged-in TweetResultByRestId read (fetchTwitterLoggedIn in
+   *   platforms/twitter/fetch.ts) with an entry's auth_token and ct0. Until then that was an empty seam
+   *   returning null, and the posts stayed an honest age_restricted card.
    *
    * INSTAGRAM'S GATE IS BEATEN IN THE WORKER TOO, since 2026-11-29. The gate is still DETECTED off the
    * Worker's own cookie-free reads (`failure_reason:MA` on the full page, or oEmbed's age answer on a
@@ -645,9 +671,10 @@ export interface Env {
    *                 the container's Instagram mux takes a jar as well, so these carry `cookies`.
    *   YT_ACCOUNTS — YouTube likewise: age_limit 18 answers `formats: 0` until a jar is present.
    *
-   * SETTING X_ACCOUNTS STILL CHANGES NOTHING TODAY — the Worker-side call that would spend it is a
-   * later phase. That is deliberate staging, and it is COUNTED (`pool_unused`) rather than left to
-   * memory, because a variable that looks live and is inert is worse than one that does not exist.
+   * SETTING X_ACCOUNTS CHANGES THE CARD since 2026-11-29, for an age-gated tweet only. Before that it was
+   * deliberate staging, COUNTED (`pool_unused`) rather than left to memory, because a variable that looks
+   * live and is inert is worse than one that does not exist; the counter now says the pool was due and the
+   * wall held, as it does on `ig`.
    */
   X_ACCOUNTS?: string
   IG_ACCOUNTS?: string

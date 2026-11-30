@@ -18,7 +18,8 @@ import { runSmoke, smokeOutcome, SMOKE_CHECKS, SMOKE_CLIENT, type SmokeResult } 
 import { cronColo, healthSummary, readHealth, recordSmoke } from './health.ts'
 import { primaryOrigin, siteName } from './instance.ts'
 import {
-  accountPool, cookieHeaderFor, cookiesFor, jarAvailable, poolSetButUnused, twitterAccounts, type CredentialPlatform,
+  accountPool, cookieHeaderFor, cookiesFor, jarAvailable, poolSetButUnused, twitterAccounts, twitterSession,
+  type CredentialPlatform,
 } from './credentials.ts'
 import {
   cacheUrl, deserializePost, postCacheKey, respCacheKey, shortPostCacheKey, shortRespCacheKey, siteKeyPart,
@@ -40,8 +41,8 @@ import {
   instagramLoggedInCard, instagramPrivateGate, instagramSessionDead, normalizeInstagram, reelLacksVideo,
   recoveredMediaFrom, withCopyrightRemux, withNoVideoNote, withRecoveredVideo,
 } from './platforms/instagram/normalize.ts'
-import { fetchTwitter } from './platforms/twitter/fetch.ts'
-import { normalizeTwitter } from './platforms/twitter/normalize.ts'
+import { canonicalTweetId, fetchTwitter, fetchTwitterLoggedIn, X_LOGIN_MS } from './platforms/twitter/fetch.ts'
+import { normalizeTwitter, twitterLoggedInRead } from './platforms/twitter/normalize.ts'
 import { fetchThreads } from './platforms/threads/fetch.ts'
 import { normalizeThreads } from './platforms/threads/normalize.ts'
 import { fetchReddit, resolveRedditShareUrl } from './platforms/reddit/fetch.ts'
@@ -525,6 +526,185 @@ async function igLoginOnce(
   return null
 }
 
+/**
+ * X'S LOGGED-IN READ: AN AGE-GATED TWEET, READ ONCE WITH A THROWAWAY ACCOUNT FROM X_ACCOUNTS. Returns an
+ * ordinary card, or null for today's 🔞 card. The owner chose this on 2026-11-29, as for Instagram above,
+ * knowing a throwaway will eventually be flagged or locked and replaced. Production counted 1,560
+ * `x`/`age_restricted` cards in the 30 days before (against 13,348 `ok`), about 50 a day.
+ *
+ * ONLY ON X'S OWN AGE VERDICT. The one caller is the x arm, and only when fetchTwitter returned
+ * `ageVerdict`: the guest query answered this tweet with X's "Age-restricted adult content" tombstone
+ * or an `NsfwLoggedOut` (xAgeVerdict, twitter/normalize.ts). A deleted, protected, suspended or
+ * unavailable tweet, an ordinary one, and the age DEFAULT a bare tombstone gets never reach here, so the
+ * account is never spent on them. Nor is an id that is not its tweet's one spelling (canonicalTweetId):
+ * the router takes any segment, and a padded spelling would be a fresh memo key and a guaranteed miss.
+ * The verdict is X's text about this id, so nothing a caller of /_card or /_api/v1 controls can
+ * produce it except naming a tweet X really gates.
+ *
+ * HOW OFTEN, and every bound holds in this isolate even where Cloudflare's Cache API does nothing
+ * (workers.dev, and requests through a guest host's binding, which is not measured): the same four as
+ * igLoggedIn, for the reasons recorded there.
+ *   - THE MEMO (xLoginMemo): card or null, per tweet, POST_TTL, at most X_LOGIN_MEMO_MAX tweets, handed
+ *     out as copies. One paste re-runs this arm for the head and each /_media request on a post-cache
+ *     miss, which on workers.dev is every request.
+ *   - IN FLIGHT (xLoginInflight): requests for one tweet in one isolate share one read.
+ *   - THE MARKER: a read that drew no card leaves a marker in the post cache for POST_TTL, keyed on the
+ *     tweet id alone, so other isolates in the colo skip it too. A card goes into the post cache through
+ *     loadPost like any post.
+ *   - THE CEILING: at most X_LOGIN_PER_MINUTE reads in any minute and X_LOGIN_PER_HOUR in any hour, per
+ *     isolate, across tweets, because /_card and /_api/v1 are public. Over it the 🔞 card goes out with no
+ *     read, counted `login_capped`.
+ * THE CEILING'S BASIS. Neither tool this follows states X's per-account limit for TweetResultByRestId:
+ * yt-dlp 2026.11.23 has no number and falls back to syndication on a 429 (`_extract_status`), and
+ * gallery-dl v1.32.21 has none either, reading `x-rate-limit-remaining` and `x-rate-limit-reset` off every
+ * answer and waiting when fewer than 6 remain (`TwitterAPI._call`, `_handle_ratelimit`). twscrape does the
+ * same per account and endpoint. The one number measured here is the GUEST token's: `x-rate-limit-limit:
+ * 500` per 15-minute window on this query, residentially, 2026-11-29. So the ceiling is sized from
+ * demand instead: about 50 gated cards a day across every colo, and 3 a minute and 20 an hour per isolate
+ * (so at most 20 in any 15-minute window, far under the 500 measured for a guest) only meets a crowd or
+ * abuse.
+ * And X's own count is obeyed where it is known, the twscrape way: an answer that is a 429, or whose
+ * `x-rate-limit-remaining` reads 0, RESTS the account until its `x-rate-limit-reset` (at most
+ * X_LOGIN_BENCH_MS ahead, and that far when X gives no reset). A rest is not a death and counts nothing.
+ *   - THE DEADLINE: the read gets what is left of the caller's budget (`byMs`, from metaBudgetMs, taken
+ *     at the top of the x arm so syndication and the guest calls are inside it), never more than
+ *     X_LOGIN_MS, and is skipped below X_LOGIN_MIN_MS, counted `login_late`.
+ * The memo and the marker hold no cookie and no account. The marker's key is `mbedfx.internal`, like
+ * Instagram's.
+ *
+ * WHICH ACCOUNT: round-robin within the isolate from a random start, over the X_ACCOUNTS entries that
+ * make a session (twitterSession: both halves present and header-safe) and that this isolate has not
+ * benched or rested. An entry that does not make one is not shown to X, and a pool with none counts
+ * `login_nojar`.
+ *
+ * BENCHED FOR POST_TTL in this isolate, keyed on jarTag of the Cookie header and held only in memory:
+ *   - a DEAD session (twitterSessionDead: codes 32, 64, 326, or a login redirect), counted `login_dead`.
+ *   - a WITHHELD answer, counted `login_withheld`: an `Nsfw…` reason or X's age tombstone again, the two
+ *     answers that are about the ACCOUNT (twitterLoggedInRead). The account is alive, but what X withheld
+ *     it for is its own (its stated age, its sensitive-media setting, its country), so the next gated
+ *     tweet would most likely be withheld from it too. Benching hands that tweet to the rest of the
+ *     pool; with two accounts and one of them withheld, not benching would fail every other gated tweet.
+ * A miss is not benched: nothing in it blames the account. That includes everything that belongs to one
+ * TWEET (a video with no mp4, any other tombstone), which the first version benched for, so that one
+ * odd tweet could take the only account out of turn (review, 2026-11-29).
+ *
+ * COUNTED HERE (analytics.ts): login_recovered, login_withheld, login_dead or login_miss once per read
+ * made; login_capped, login_late, login_nojar or login_benched when a read was due and not made. A memo,
+ * in-flight or marker hit counts nothing. The x arm counts the 🔞 card's own counters only when this
+ * returns null.
+ */
+const X_LOGIN_BENCH_MS = POST_TTL * 1000
+const X_LOGIN_MEMO_MS = POST_TTL * 1000
+const X_LOGIN_MEMO_MAX = 64
+const X_LOGIN_PER_MINUTE = 3
+const X_LOGIN_PER_HOUR = 20
+/** Below this much of the caller's budget the read is not started. Not measured against the endpoint. */
+const X_LOGIN_MIN_MS = 500
+const xLoginBench = new Map<number, number>()
+const xLoginInflight = new Map<string, Promise<Post | null>>()
+const xLoginMemo = new Map<string, { at: number; post: Post | null }>()
+const xLoginReads: number[] = []
+let xLoginTurn = Math.floor(Math.random() * 0x10000)
+
+const xLoginMarker = (id: string): string => `https://mbedfx.internal/xlogin/${encodeURIComponent(id)}`
+
+/** Test seam: forget benched and rested accounts, in-flight reads, the memo and the ceiling's count. */
+export function resetXLoginForTests(): void {
+  xLoginBench.clear()
+  xLoginInflight.clear()
+  xLoginMemo.clear()
+  xLoginReads.length = 0
+}
+
+function rememberX(id: string, post: Post | null, at: number): void {
+  xLoginMemo.delete(id)
+  xLoginMemo.set(id, { at, post })
+  while (xLoginMemo.size > X_LOGIN_MEMO_MAX) xLoginMemo.delete(xLoginMemo.keys().next().value as string)
+}
+
+async function xLoggedIn(
+  ref: PostRef, env: Env, client: ClientClass, cache: CacheLike | undefined, byMs: number,
+): Promise<Post | null> {
+  if (ref.p !== 'x' || !canonicalTweetId(ref.id)) return null
+  if (!accountPool(env, 'x').length) return null
+  const memo = xLoginMemo.get(ref.id)
+  if (memo && Date.now() - memo.at < X_LOGIN_MEMO_MS) return memoCopy(memo.post)
+  const running = xLoginInflight.get(ref.id)
+  if (running) return running.then(memoCopy)
+  const read = xLoginOnce(ref, env, client, cache, byMs)
+  xLoginInflight.set(ref.id, read)
+  try {
+    return memoCopy(await read)
+  } finally {
+    xLoginInflight.delete(ref.id)
+  }
+}
+
+async function xLoginOnce(
+  ref: Extract<PostRef, { p: 'x' }>, env: Env, client: ClientClass, cache: CacheLike | undefined, byMs: number,
+): Promise<Post | null> {
+  const marker = xLoginMarker(ref.id)
+  if (cache && await cache.match(marker).catch(() => undefined)) return null
+  const now = Date.now()
+  const sessions = twitterAccounts(env).map(twitterSession).filter((s): s is { cookie: string; csrf: string } => !!s)
+  if (!sessions.length) {
+    count(env, 'x', 'login_nojar', client)
+    return null
+  }
+  const live = sessions.filter(s => (xLoginBench.get(jarTag(s.cookie)) ?? 0) <= now)
+  if (!live.length) {
+    // Every account is benched (dead or withheld) or resting after a rate limit, in this isolate. Its own
+    // point, so `x`/pool_unused never rises alone with nothing beside it to say why; the ig arm leaves
+    // that case to its METRICS.md row instead.
+    count(env, 'x', 'login_benched', client)
+    return null
+  }
+  const left = byMs - now
+  if (!(left >= X_LOGIN_MIN_MS)) {
+    count(env, 'x', 'login_late', client)
+    return null
+  }
+  while (xLoginReads.length && now - xLoginReads[0] >= 3_600_000) xLoginReads.shift()
+  const lastMinute = xLoginReads.filter(t => now - t < 60_000).length
+  if (lastMinute >= X_LOGIN_PER_MINUTE || xLoginReads.length >= X_LOGIN_PER_HOUR) {
+    count(env, 'x', 'login_capped', client)
+    return null
+  }
+  xLoginReads.push(now)
+  const session = live[xLoginTurn++ % live.length]
+  const answer = await fetchTwitterLoggedIn(ref.id, session, Math.min(X_LOGIN_MS, left))
+  const read = twitterLoggedInRead(answer, ref)
+  // THE 18+ RATING RIDES ON THE CARD (adult; `sensitive` stays what the normalizer set): this read runs only
+  // after X's own age verdict, so the tweet it draws is one X rates 18+, whatever `possibly_sensitive` says.
+  // `adult` draws no label (the owner's choice, 2026-11-29), but /_api/v1 publishes it.
+  const post = read.kind === 'card' ? { ...read.post, adult: true as const } : null
+  const done = Date.now()
+  rememberX(ref.id, post, done)
+  const tag = jarTag(session.cookie)
+  if (answer && (answer.status === 429 || answer.rateRemaining === 0)) {
+    // X's own count, obeyed the twscrape way (see THE CEILING'S BASIS above). A reset in the past, absent,
+    // or further out than the bench is replaced by the bench, so a hostile header cannot park an account.
+    const reset = (answer.rateReset ?? 0) * 1000
+    const until = reset > done && reset <= done + X_LOGIN_BENCH_MS ? reset : done + X_LOGIN_BENCH_MS
+    xLoginBench.set(tag, Math.max(xLoginBench.get(tag) ?? 0, until))
+  }
+  if (post) {
+    count(env, 'x', 'login_recovered', client)
+    return post
+  }
+  if (read.kind === 'dead' || read.kind === 'withheld') {
+    xLoginBench.set(tag, Math.max(xLoginBench.get(tag) ?? 0, done + X_LOGIN_BENCH_MS))
+    count(env, 'x', read.kind === 'dead' ? 'login_dead' : 'login_withheld', client)
+  } else {
+    count(env, 'x', 'login_miss', client)
+  }
+  if (cache) {
+    await cache.put(marker, new Response('', { headers: { 'cache-control': `max-age=${POST_TTL}` } }))
+      .catch(() => undefined)
+  }
+  return null
+}
+
 /** caption.ts's source names, as the analytics outcomes that count them (analytics.ts body_*). */
 const BODY_OUTCOME = {
   feed: 'body_feed', crawler: 'body_crawler', archive: 'body_archive', cut: 'body_cut', none: 'body_none', unknown: 'body_unknown',
@@ -929,13 +1109,29 @@ export async function liveFetchPost(
       return withNoVideoNote(post)
     }
     case 'x': {
+      /**
+       * THE LOGGED-IN READ'S DEADLINE, taken now so it is a budget on the whole load, as the ig arm's is:
+       * syndication, a guest activation and the guest query (each possibly asked twice) all spend it
+       * before xLoggedIn reads what is left.
+       */
+      const xBy = Date.now() + (metaBudgetMs ?? META_TIMEOUT_MS)
       const got = await fetchTwitter(ref, env)
+      if (!got.ok && got.reason === 'age_restricted' && got.ageVerdict) {
+        /**
+         * X CALLED THIS TWEET AGE-RESTRICTED, IN ITS OWN WORDS, so this is the one place an X_ACCOUNTS
+         * account is spent: one logged-in read (xLoggedIn). A card it draws is returned as an ordinary
+         * post, so none of the gate's counters below are written for it: the post rendered.
+         */
+        const signedIn = await xLoggedIn(ref, env, client, cache, xBy)
+        if (signedIn) return signedIn
+      }
       if (!got.ok) {
         /**
-         * age_restricted: the credential wall, and the seam is empty this phase — a TweetTombstone that
-         * both paths return credential-free, routed here as a DISTINCT failure (crawler age-restricted
-         * embed, human 302). assert_fail: BOTH paths failed to answer — the syndication token
-         * algo/endpoint broke AND the guest path 400'd/blocked/returned junk. Counted HERE because the
+         * age_restricted: the credential wall — a TweetTombstone that both paths return credential-free,
+         * and that the logged-in read above did not turn into a card (or was never due for) — routed
+         * here as a DISTINCT failure (crawler age-restricted embed, human 302). assert_fail: BOTH paths
+         * failed to answer — the syndication token algo/endpoint broke AND the guest path
+         * 400'd/blocked/returned junk. Counted HERE because the
          * worker cannot see WHY a null came back — the same split ig makes for its decoy — and both
          * stack on top of the worker's own fetch_fail (the null-path counter below), exactly as ig's
          * assert_fail does.
@@ -952,30 +1148,33 @@ export async function liveFetchPost(
         if (got.reason === 'age_restricted' || got.reason === 'private') {
           if (report) report.reason = got.reason
           /**
-           * THE POOL IS SET AND THE WALL HELD — expected on THIS platform, and counted so that is a
-           * number rather than a memory.
+           * THE POOL WAS DUE AND THE WALL HELD. Since the logged-in read exists this counts the 🔞 card
+           * served after X's own age verdict while X_ACCOUNTS holds an entry with both auth_token and ct0
+           * (header-safe or not: a pair a header could not carry counts here and as `login_nojar`), so it
+           * falls as the pool works, and the `login_*` outcomes (counted inside xLoggedIn) say why it did
+           * not. With no read made and none due (the memo or the marker says this tweet was read in the
+           * last POST_TTL) it is the only point; every account benched or resting adds `login_benched`.
            *
-           * X_ACCOUNTS can be filled today; the Worker-side GraphQL call that would spend it is a
-           * later phase, so fetchWithCredentials returns null and these posts stay honest 🔞 / 🔒
-           * cards. That is deliberate staging, and the failure mode it creates is somebody filling a
-           * secret, seeing nothing change, and having no way to tell "the accounts are dead" from
-           * "the code does not read them yet". This counter is that way.
-           *
-           * BOTH GATES, not only the age one: fetchTwitter escalates to the seam for a `private`
-           * TweetUnavailable as well (see its fallback-order docstring), so both are arms that WOULD
-           * have spent a credential. Counting only one would under-report the staging gap by exactly
-           * the posts a filled pool is most likely to fix first.
+           * REWRITTEN 2026-11-29. Until then it counted every 🔞 and 🔒 card with a pool set, because
+           * fetchTwitter called the empty seam on both gates and the count measured the staging gap.
+           * Neither still holds: the pool is never spent on a 🔒 (a protected tweet is not X's age
+           * verdict) nor on an age DEFAULT (a bare tombstone, which a deleted tweet answers too). Counting
+           * those would keep this above zero with a pool that works perfectly; `age_restricted` less
+           * `pool_unused` is how many 🔞 cards no account could have helped.
            *
            * NOT a replacement for the `count(env, 'x', got.reason, client)` above — a second, distinct
            * point. Folding them would blunt the age_restricted rate, which is the alert that matters
            * when a pool is NOT set.
            *
-           * `twitterAccounts`, not the generic pool predicate the other two platforms use, and the
-           * difference is real: Twitter's path needs auth_token AND ct0 together, so an entry carrying
-           * only a cookie jar is not an account this arm could ever have spent. Counting it would
-           * report a staging gap where the honest answer is "that secret is the wrong shape".
+           * `twitterAccounts`, not the generic pool predicate the other two platforms use: an entry
+           * without both auth_token and ct0 is not an account the read could ever have spent. A pool of
+           * only such entries counts `login_nojar` inside xLoggedIn instead, which names the problem. And
+           * not for an id that is not its tweet's one spelling (canonicalTweetId), which xLoggedIn never
+           * reads: anyone can pad an id, and a count they can inflate at will says nothing about the pool.
            */
-          if (twitterAccounts(env).length > 0) count(env, 'x', 'pool_unused', client)
+          if (got.reason === 'age_restricted' && got.ageVerdict && canonicalTweetId(ref.id) && twitterAccounts(env).length > 0) {
+            count(env, 'x', 'pool_unused', client)
+          }
         }
         return null
       }
