@@ -42,7 +42,7 @@ export type TwitchClip = {
   durationSeconds: number
   viewCount: number
   thumbnailURL: string
-  /** Twitch's own advisory labels — see twitchSensitive() in normalize.ts for which ones we act on. */
+  /** Twitch's own advisory labels — see twitchAdult() in normalize.ts for which ones we act on. */
   labels: string[]
   broadcaster: { login: string; displayName: string; profileImageURL: string }
   curator: { login: string; displayName: string } | null

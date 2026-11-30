@@ -77,33 +77,36 @@ export function clipDimensions(quality: string, thumbnailURL: string): { w: numb
 }
 
 /**
- * WHICH OF TWITCH'S OWN LABELS MEAN "SPOILER THIS IN DISCORD".
+ * WHICH OF TWITCH'S OWN LABELS MEAN "THIS CLIP IS RATED ADULT".
  *
  * `Clip.contentClassificationLabels` is real and it stacks; six ids were observed across a live
  * census (2026-07-27): MatureGame, DebatedSocialIssuesAndPolitics, ProfanityVulgarity, SexualThemes,
  * DrugsIntoxication, Gambling. They are ADVISORY, not a gate — every labelled clip still returned
- * `authorization.forbidden: false` and played — so they belong on Post.sensitive, which is a
- * presentation flag, and NOT on the failure path.
+ * `authorization.forbidden: false` and played — so they belong on a presentation flag, and NOT on
+ * the failure path. That flag was Post.sensitive until 2026-11-29 and is Post.adult since: these are
+ * Twitch's content-classification ratings, not a warning the streamer wrote, and the owner decided
+ * an adult rating unfurls with no `[sensitive]` label and no blur. The selection below still decides
+ * what /_api/v1 publishes as `adult`.
  *
  * ONLY TWO ARE ACTED ON, and the other four are excluded on purpose rather than overlooked:
  *   - MatureGame is attached to any M-rated title, which is a large share of all of Twitch. Marking
- *     every Call of Duty clip sensitive would make the flag meaningless.
+ *     every Call of Duty clip adult would make the flag meaningless.
  *   - ProfanityVulgarity is near-universal on the channels that produce the most clips.
  *   - DebatedSocialIssuesAndPolitics is a topic label, not a content warning; spoilering political
  *     discussion is an editorial act this tool has no business performing.
  *   - Gambling is a real concern but it is a subject, not depiction, and it is the one most likely to
  *     be attached to ordinary slot-stream reaction clips.
  * SexualThemes and DrugsIntoxication are the two that match what every other platform here means by
- * `sensitive`, which is what keeps this field comparable across platforms.
+ * `adult`, which is what keeps this field comparable across platforms.
  *
  * DO NOT USE broadcaster.broadcastSettings.isMature FOR THIS. It is the channel's CURRENT stream
  * flag, not the clip's: measured, xQc's channel reads `isMature: false` while his clips carry
  * ProfanityVulgarity. It describes a live broadcast that may be years newer than the clip.
  */
-const SENSITIVE_LABELS = new Set(['SexualThemes', 'DrugsIntoxication'])
+const ADULT_LABELS = new Set(['SexualThemes', 'DrugsIntoxication'])
 
-export const twitchSensitive = (labels: string[]): boolean =>
-  labels.some(l => SENSITIVE_LABELS.has(l))
+export const twitchAdult = (labels: string[]): boolean =>
+  labels.some(l => ADULT_LABELS.has(l))
 
 /** The highest rendition at or below MAX_HEIGHT; the lowest available if every one exceeds it. */
 export function pickRendition(
@@ -196,9 +199,10 @@ export function normalizeTwitchClip(clip: TwitchClip, ref: Extract<PostRef, { p:
     media,
     counts: { views: clip.viewCount > 0 ? clip.viewCount : undefined },
     // Twitch's OWN advisory labels, filtered to the two that mean what every other platform here
-    // means by `sensitive` — see SENSITIVE_LABELS for why the other four are excluded. A hard refusal
+    // means by `adult` — see ADULT_LABELS for why the other four are excluded. A hard refusal
     // is a different mechanism entirely (the playback token's `authorization.forbidden`, read by
     // fetch.ts's twitchForbidden) and never reaches this function.
-    sensitive: twitchSensitive(clip.labels),
+    sensitive: false,
+    ...(twitchAdult(clip.labels) ? { adult: true as const } : {}),
   }
 }

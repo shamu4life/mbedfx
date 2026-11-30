@@ -64,10 +64,13 @@ test('a region block, an unmeasured gate number and junk all fall through to the
   }
 })
 
-test('an age-restricted reel says so instead of the neutral note, marks itself sensitive, and never gets both', () => {
+// `adult` since 2026-11-29, when the age gate stopped labelling the card (it was `sensitive`, the [sensitive]
+// label): the YouTube age note marks its card the same way, and this one still matches it.
+test('an age-restricted reel says so instead of the neutral note, marks itself adult, and never gets both', () => {
   const noted = withNoVideoNote(reelPost([cover]), 'age_restricted')
   assert.equal(noted.text, `${IG_AGE_NOTE}\n\nNI HOWDY MY FELLOW TOMODATCHI`)
-  assert.equal(noted.sensitive, true, 'the YouTube age note marks its card sensitive, and this one matches it')
+  assert.equal(noted.adult, true, 'the YouTube age note marks its card adult, and this one matches it')
+  assert.equal(noted.sensitive, false, 'a rating, so no [sensitive] label')
   assert.equal(withNoVideoNote(noted, 'age_restricted').text, noted.text, 'idempotent')
   assert.equal(withNoVideoNote(noted).text, noted.text, 'a later pass with no gate does not add the neutral note too')
   assert.equal(withNoVideoNote(withNoVideoNote(reelPost([cover])), 'age_restricted').text.includes(IG_AGE_NOTE), false,
@@ -120,7 +123,8 @@ test('the reported reel: refused by the shortcode query, no feed, gated by Insta
     assert.deepEqual(post.media.map(m => m.kind), ['image'], 'still only the cover: nothing logged out gets this video')
     assert.ok(post.text.startsWith(IG_AGE_NOTE), post.text)
     assert.ok(!post.text.includes(IG_NO_VIDEO_NOTE), 'one reason per card')
-    assert.equal(post.sensitive, true)
+    assert.equal(post.adult, true)
+    assert.equal(post.sensitive, false)
     assert.match(post.text, /NI HOWDY MY FELLOW TOMODATCHI$/, 'and the caption is kept after it')
     assert.ok(restore.asked.some(u => u.startsWith('https://www.instagram.com/api/v1/oembed/?url=https%3A%2F%2Fwww.instagram.com%2Freel%2FDfCz_wfx2zp%2F')),
       'the measured form of the request: the /reel/ url, encoded')
@@ -140,6 +144,7 @@ test('a reel Instagram gives no reason for, or whose gate cannot be asked, keeps
       assert.ok(post.text.startsWith(IG_NO_VIDEO_NOTE), post.text)
       assert.ok(!post.text.includes(IG_AGE_NOTE))
       assert.notEqual(post.sensitive, true)
+      assert.notEqual(post.adult, true)
       assert.ok(!points.some(b => b[1] === 'reel_age_gated' || b[1] === 'age_restricted'), 'nothing counted as a wall')
     } finally { restore() }
   }

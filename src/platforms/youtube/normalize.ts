@@ -372,17 +372,20 @@ export function withLengthNote(post: Post, duration: unknown, maxSeconds: number
 /**
  * `jarPlays` (2026-11-29) IS THE ONE CASE WHERE THE NOTE IS LEFT OFF AN AGE-RESTRICTED VIDEO: the
  * record says a logged-in extract selected a format and a jar is still configured, so the video plays
- * and "Sign-in required, so no preview here" would be false. `sensitive` is still set exactly as
- * before, because the label is the platform's statement about the content and a jar does not change
- * it. Only an explicit `true` counts; anything else is today's note. See ytWalled.
+ * and "Sign-in required, so no preview here" would be false. `adult` is still set exactly as the note
+ * branch sets it, because the rating is the platform's statement about the content and a jar does not
+ * change it, and `sensitive` is left alone, as the note branch below leaves it. Only an explicit `true`
+ * counts; anything else is today's note. See ytWalled.
  */
 export function withAgeNote(post: Post, ageLimit: unknown, jarPlays?: unknown): Post {
   if (!post) return post
   if (typeof ageLimit !== 'number' || !Number.isFinite(ageLimit) || ageLimit <= 0) return post
-  if (jarPlays === true) return post.sensitive === true ? post : { ...post, sensitive: true }
+  if (jarPlays === true) return post.adult === true ? post : { ...post, adult: true }
   const cur = typeof post.text === 'string' ? post.text : ''
   if (cur.includes(AGE_NOTE)) return post
-  return { ...post, text: cur ? `${AGE_NOTE}\n\n${cur}` : AGE_NOTE, sensitive: true }
+  // `adult`, not `sensitive`, since 2026-11-29: the note explains the missing player, and the rating no
+  // longer labels the card (types.ts Post.adult). normalizeYouTube's own spelling is the same.
+  return { ...post, text: cur ? `${AGE_NOTE}\n\n${cur}` : AGE_NOTE, adult: true }
 }
 
 /**
@@ -491,8 +494,8 @@ export function ytAgeRestricted(got: YouTubeFetch): boolean {
  * leaves today's card. The direction of the default is the point: unmeasured means walled, because a
  * play button over a slot that answers 503 forever is the 2026-09-12 report this flag exists to stop.
  *
- * NOT `sensitive`. The post's `sensitive` flag stays on ytAgeRestricted; a jar changes whether we can
- * play the video, not what the platform says about it.
+ * NOT `adult`. The post's `adult` rating stays on ytAgeRestricted; a jar changes whether we can play
+ * the video, not what the platform says about it.
  */
 export function ytWalled(got: YouTubeFetch): boolean {
   return ytAgeRestricted(got) && got?.jarPlays !== true
@@ -523,14 +526,14 @@ export function normalizeYouTube(got: YouTubeFetch, ref: PostRef): Post | null {
    */
   const live = ytLive(got)
   // ONE READ, TWO CONSUMERS, and they must not drift: the entry-level `gated` flag that stops the
-  // mux and the promise, and the post-level `sensitive` flag that makes Discord blur. This used to
-  // be spelled only at `sensitive` below, so the post could say "adult content" while its media
+  // mux and the promise, and the post-level `adult` flag (`sensitive` until 2026-11-29). This used to
+  // be spelled only at the post-level flag below, so the post could say "adult content" while its media
   // entry still advertised a playable video — the two halves of the same fact disagreeing.
   //
   // SINCE 2026-11-29 THE ENTRY READS `walled`, A NARROWER FACT, and the disagreement above stays
-  // closed because the two now say different true things: `sensitive` that the platform labels the
-  // video adult, `walled` that it is labelled AND no logged-in extract has selected a format for it.
-  // A video the jar plays is sensitive and not walled. A walled one is always sensitive too.
+  // closed because the two now say different true things: `adult` that the platform rates the video
+  // 18+, `walled` that it is rated AND no logged-in extract has selected a format for it. A video the
+  // jar plays is adult and not walled. A walled one is always adult too.
   const gated = ytAgeRestricted(got)
   const walled = ytWalled(got)
   const o: Any = got.ok && got.oembed && typeof got.oembed === 'object' ? (got.oembed as Any) : {}
@@ -606,12 +609,12 @@ export function normalizeYouTube(got: YouTubeFetch, ref: PostRef): Post | null {
     // be muxed, so it must not be dispatched and must never be promised. Stamped HERE, at build
     // time, rather than left to withAgeNote — that overlay runs AFTER settleMux in the activity
     // route's Promise.all, so a flag set there would arrive too late to refuse anything, which is
-    // precisely how the play button survived: the post KNEW it was age-gated (`sensitive` below is
-    // computed from the same call) and the one seam that had to act on it never saw the fact.
+    // precisely how the play button survived: the post KNEW it was age-gated (the post-level flag below
+    // is computed from the same call) and the one seam that had to act on it never saw the fact.
     //
     // `walled`, not `gated`, since 2026-11-29: an age-restricted video the jar plays muxes and is
     // served like any other. See ytWalled for why anything short of a measured logged-in pick stays
-    // walled.
+    // walled. The post-level `adult` below still reads `gated`, the platform's rating.
     media: [{
       kind: 'video', url: canonical, w: 0, h: 0, poster: thumb, posterW, posterH,
       remux: { page: canonical }, ...(live ? { live: true as const } : {}),
@@ -628,9 +631,12 @@ export function normalizeYouTube(got: YouTubeFetch, ref: PostRef): Post | null {
      * `views`, so drawing it is a global change to every card, not a YouTube decision.
      */
     counts: ytCounts(got),
-    // An age gate IS the platform telling us the content is adult, so the post carries the flag the
-    // renderers already understand — Discord blurs, and the shared `[sensitive]` marker applies.
-    sensitive: gated,
+    // An age gate IS the platform telling us the content is adult, so the post carries `adult`. It was
+    // `sensitive` until 2026-11-29, which labelled the card `[sensitive]`; the owner decided an 18+
+    // rating shows unlabelled and unblurred, so no card draws `adult`. AGE_NOTE above still says why
+    // there is no player, and stockState still keeps YouTube's sign-in-walled embed off the card.
+    sensitive: false,
+    ...(gated ? { adult: true as const } : {}),
   }
   // THROUGH withLiveNote RATHER THAN A THIRD TERNARY IN `text` ABOVE, so the prepend, the cap-safe
   // ordering and the idempotence have ONE spelling shared with the overlay seam. It is a no-op on

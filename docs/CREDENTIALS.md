@@ -42,7 +42,7 @@ not.
 | Secret | Spent today | Where the gate is beaten | Fields an entry must carry |
 |---|---|---|---|
 | `YT_ACCOUNTS` | Yes, since `g10` | inside yt-dlp, `container/server.py` | `cookies` |
-| `IG_ACCOUNTS` | Container path only | inside yt-dlp, the copyright-remux mux | `cookies` |
+| `IG_ACCOUNTS` | Yes, on an age gate, since 2026-11-29 | in the Worker, `igLoggedIn` (`src/worker.ts`), one logged-in read per gated post. The container's Instagram mux takes a jar too | `cookies`, holding an Instagram `sessionid` |
 | `X_ACCOUNTS` | No | `fetchWithCredentials`, `src/platforms/twitter/fetch.ts` | `auth_token` + `ct0` |
 
 `fetchWithCredentials` returns `null` today, so `X_ACCOUNTS` is staged ahead of the logged-in
@@ -53,12 +53,77 @@ gated tweet still fails once the secret is set, and each one increments `x`/`poo
 entries holding both `auth_token` and `ct0`, so an entry with only a cookie jar counts for nothing
 there.
 
-The `MA` verdict comes off the Worker's own page fetch, which carries no jar (`instagramAgeGate`,
-`src/platforms/instagram/normalize.ts:643`). A filled `IG_ACCOUNTS` reaches only the container mux,
-and gate detection stays where it was. `ig`/`pool_unused` (`src/worker.ts`) counts a post that the
-jarless page fetch found age-gated (`MA`) while `IG_ACCOUNTS` holds an account. If it climbs, the credential is
-not reaching the request that reads the `MA` verdict, and the count says nothing about whether the
-accounts are still logged in.
+### Instagram
+
+The Worker still finds Instagram's age gate without an account. Its own page fetch reads
+`"failure_reason":"MA"` (`instagramAgeGate`, `src/platforms/instagram/normalize.ts`), and for a reel
+that came back without its video, Instagram's oEmbed answer can call it age-restricted
+(`instagramAudienceGate`). Only after one of those does the Worker spend an account, on one request:
+`GET https://www.instagram.com/api/v1/media/{id}/info/` with that account's cookies
+(`fetchInstagramLoggedIn`, `src/platforms/instagram/fetch.ts`). yt-dlp 2026.11.23 makes the same
+request when it's logged in. If the answer is about the post, the card is an ordinary one. The video
+plays from Instagram's CDN through `/_media/`, and the card isn't blurred. An ordinary post never
+spends an account.
+
+How often an account gets spent:
+
+- Each Worker instance reads a gated post at most once every 15 minutes (`POST_TTL`) and keeps what
+  came back in memory, card or not. Two views arriving together share one read.
+- On a custom domain the whole colo shares that limit: a card sits in the post cache, and a read that
+  drew no card leaves a marker there. Cloudflare documents working Cache API operations only for
+  custom domains, so on `*.workers.dev` count on the per-instance limit alone.
+- Each instance makes at most 3 reads a minute and 20 an hour, across all posts. `/_card` and
+  `/_api/v1` are public, so anyone can name gated posts. Past the limit the 🔞 card goes out with no
+  read, and `ig`/`login_capped` counts it. Real traffic was about 6 to 14 gated posts a day in late
+  November 2026.
+- The read gets whatever is left of the request's time budget, at most 2.5 seconds. With under half
+  a second left it isn't made, and `ig`/`login_late` counts that.
+
+Accounts take turns, starting from a random one. Sometimes Instagram's answer shows the session has
+ended: a redirect to the login page, a checkpoint or a suspension, `login_required`,
+`challenge_required`, or `require_login` without a rate-limit message. That post gets the 🔞 card,
+`ig`/`login_dead` counts it, and that Worker instance skips the account for 15 minutes. `login_dead`
+is the counter that tells you to replace an account. A rate limit ("Please wait a few minutes") and
+an HTML page in place of JSON count as `ig`/`login_miss` instead. Instagram sends both to Cloudflare's
+addresses whatever the account, and this repo has caught it serving 538-598 KB decoy pages at 200
+on surfaces that need no account at all. `ig`/`pool_unused` counts every 🔞 card served while
+`IG_ACCOUNTS` holds an account, so it should fall once the pool works. The query is "Are the account
+pools working" in `docs/METRICS.md`.
+
+None of this has been run against Instagram. The secret wasn't set on mbedfx.app when it shipped, so
+the request, the shape of the answer and the signs of a dead session come from yt-dlp's and
+instagrapi's source. Not yet measured:
+
+- Whether Instagram answers the read from Cloudflare's addresses. yt-dlp sends it with Chrome's TLS
+  fingerprint, which a Worker can't copy. The logged-out query goes out the same way in yt-dlp and
+  does answer the Worker.
+- Whether the video URLs in a logged-in answer play without the account's cookies. Discord fetches
+  them with none.
+- What Instagram says to an account that's alive but too young. The walls measured so far are 25+
+  ("People under 25 can't see this content"), so give each throwaway a birthday more than 25 years
+  back. An account under 25 will most likely show up as `login_miss` and no cards.
+- How soon a session used from datacenter addresses in many cities gets a checkpoint.
+
+#### After filling `IG_ACCOUNTS`
+
+1. Check that each export holds a session cookie. This prints a count, never the cookie:
+   `grep -c sessionid alt1-cookies.txt` should print 1.
+2. Build `accounts.json` as in "Building the JSON" below, then push it:
+   `npx wrangler secret put IG_ACCOUNTS -c wrangler.production.jsonc < accounts.json`, and
+   `rm accounts.json`.
+3. Paste an age-gated reel that nobody has pasted in the last half hour, since Discord keeps its own
+   copy of a card for about that long. It should play, with no 🔞.
+4. A day later, run "Are the account pools working" in `docs/METRICS.md`. `login_recovered` above
+   zero means it works. The notes under that query cover the other `login_` columns.
+5. Check that a card's picture links say nothing about the account. A picture's `/_media/` link
+   answers with a 302 straight to Instagram's CDN, so the CDN URL from a logged-in answer is public in
+   that `Location` header. Get the card's `og:image` with
+   `curl -s -A 'Discordbot/2.0' https://mbedfx.app/reel/<code>/ | grep og:image`, run
+   `curl -sI` on that URL and read the `location`. URL-decode and then base64-decode its `efg`
+   parameter, and look through that and the `_nc_*` parameters for the account's numeric id (the
+   `ds_user_id` line of your export; compare on your own machine and paste neither anywhere). If
+   anything matches, those links have to be proxied instead of redirected, and that is a code change.
+   Nobody has looked yet, because no logged-in answer exists to look at.
 
 ### How YouTube decides
 
@@ -74,7 +139,7 @@ something to download (`_format_selected`, `container/server.py`). The record ke
 `formatSelected: true`, and a jar is still configured (`ytJarPlays`, `src/worker.ts`). Anything else
 keeps the note and the still picture: an answer fetched without cookies, a record from before the
 field, a pool that has since been emptied, or a jar that went out and found nothing. The post stays
-`sensitive` either way.
+rated `adult` either way, which labels nothing on the card.
 
 The first card for such a video is built before the signed-in lookup answers, so it can show the
 note. While that lookup is outstanding, mbedfx keeps the card out of its caches (`/_api/v1` and
@@ -250,6 +315,11 @@ jq . accounts.json    # if this errors, so did the Worker, just quietly
 - An entry carrying neither `cookies` nor `auth_token` is dropped (`src/credentials.ts:109`), so
   `{"label":"alt1"}` is not an account. A pool of two with one bad entry runs as a pool of one, at
   twice the load on the survivor.
+- An `IG_ACCOUNTS` jar with no `sessionid` for `instagram.com` isn't logged in, and the Worker skips
+  it without asking Instagram. If no entry has one, every gated post counts `ig`/`login_nojar`. A jar
+  exported after logging out, or exported from the wrong site, looks like this. `cookieHeaderFor`
+  (`src/credentials.ts`) reads the jar the way yt-dlp does, which is looser than a browser: a cookie
+  for `instagram.com` reaches `www.instagram.com` even where the export marks it host-only.
 - yt-dlp rejects a jar whose first line is not `# Netscape HTTP Cookie File`, answering `does not
   look like a Netscape format cookies file` with no other symptom. `_CookieJar.__enter__`
   (`container/server.py`) prepends the line and adds a trailing newline.
@@ -278,13 +348,19 @@ Replace the whole array and push it again. `wrangler secret put` has no partial 
 account means re-pushing every entry, then bumping `META_GENERATION` per "Cached gate verdicts"
 above.
 
+Instagram needs no bump. Its logged-in read keeps nothing past the post cache and its marker, both
+15 minutes, so a new `IG_ACCOUNTS` reaches every gated post within 15 minutes of the push.
+
 `pickAccount` (`src/credentials.ts:138`) picks an account at random on each request. Round-robin
 needs state the edge does not share between isolates, and taking the first entry puts the whole load
-on one account.
+on one account. Instagram's logged-in read is the exception: each Worker instance starts at a random
+account and then takes them in turn, skipping one it found dead in the last 15 minutes. It knows a
+dead account by a hash of its cookies held in memory, and that hash goes nowhere else.
 
 `label` is for the operator, to tell one throwaway from another between exports, and it is the only
 field here safe to write down. The runtime never reads it and no counter carries it. The other
 fields never reach a log line, an analytics blob, a cache key, an error body or a card: `count()`
 (`src/analytics.ts`) accepts fixed enum strings only. `pool_unused` records, per platform, that a
-jar was spent and the gate held. Making it per-account would put an account identifier where a log
-could reach.
+jar was spent and the gate held. Instagram's `login_dead` records that some account died, never which one.
+Making either per-account would put an account identifier where a log could reach. To find the dead
+one, push the accounts one at a time and watch `login_dead`.

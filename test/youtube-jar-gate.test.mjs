@@ -116,36 +116,42 @@ const fetched = ref => normalizeYouTube({ ok: true, oembed: OEMBED }, ref)
 
 // ── The pure half: what the normalizer does with the verdict it is handed.
 
-test('A VIDEO THE JAR PLAYS IS NOT WALLED: no gated entry, no note, and still sensitive', () => {
+test('A VIDEO THE JAR PLAYS IS NOT WALLED: no gated entry, no note, and still rated adult', () => {
   const ref = { p: 'yt', id: 'G0sORVBL4kM' }
   const plays = normalizeYouTube({ ok: true, oembed: OEMBED, uploadedAt: TS, ageLimit: 18, jarPlays: true, description: 'the description' }, ref)
   assert.equal(plays.media[0].gated, undefined, 'the entry muxes and is served like any other video')
   assert.equal(plays.media[0].kind, 'video')
   assert.doesNotMatch(plays.text, /Sign-in required/, '"Sign-in required, so no preview here" would be false')
   assert.equal(plays.text, 'the description', 'the body is the description, as on an ordinary video')
-  assert.equal(plays.sensitive, true, 'sensitive is the platform\'s label and a jar does not change it')
+  // `adult` since the 2026-11-29 merge of the no-adult-blur change, which moved the 18+ rating off
+  // `sensitive`: the rating is the platform's, a jar does not change it, and it labels nothing.
+  assert.equal(plays.adult, true, 'the platform\'s 18+ rating, which a jar does not change')
+  assert.equal(plays.sensitive, false, 'and no content warning')
 
   // THE CONTROLS: the same fetch with any other verdict is today's card, note and gate together.
   for (const jarPlays of [undefined, false, 'true', 1, null]) {
     const walled = normalizeYouTube({ ok: true, oembed: OEMBED, uploadedAt: TS, ageLimit: 18, jarPlays }, ref)
     assert.equal(walled.media[0].gated, true, `jarPlays=${String(jarPlays)}: walled`)
     assert.equal(walled.text, AGE_NOTE, `jarPlays=${String(jarPlays)}: the note`)
-    assert.equal(walled.sensitive, true)
+    assert.equal(walled.adult, true)
+    assert.equal(walled.sensitive, false)
   }
   // And a verdict with no age restriction is nothing at all.
   const plain = normalizeYouTube({ ok: true, oembed: OEMBED, uploadedAt: TS, jarPlays: true }, ref)
   assert.equal(plain.media[0].gated, undefined)
   assert.equal(plain.sensitive, false)
+  assert.equal(plain.adult, undefined)
   assert.equal(ytWalled({ ok: true, oembed: {}, ageLimit: 18, jarPlays: true }), false)
   assert.equal(ytWalled({ ok: true, oembed: {}, ageLimit: 18 }), true)
 })
 
-test('withAgeNote with jarPlays sets sensitive and adds no note, at the late seams too', () => {
+test('withAgeNote with jarPlays sets adult and adds no note, at the late seams too', () => {
   const base = { text: 'a caption', sensitive: false }
   const plays = withAgeNote(base, 18, true)
   assert.equal(plays.text, 'a caption', 'no note on a video the jar plays')
-  assert.equal(plays.sensitive, true, 'but the overlay still marks it, exactly as before')
-  const already = { text: 'x', sensitive: true }
+  assert.equal(plays.adult, true, 'but the overlay still rates it, exactly as the note branch does')
+  assert.equal(plays.sensitive, false, 'and leaves the content-warning flag alone')
+  const already = { text: 'x', sensitive: false, adult: true }
   assert.equal(withAgeNote(already, 18, true), already, 'same reference when there is nothing to change')
   assert.match(withAgeNote(base, 18, false).text, /^🔞 Age-restricted on YouTube/, 'false is today\'s note')
   assert.match(withAgeNote(base, 18, 'true').text, /^🔞 Age-restricted on YouTube/, 'only an explicit true counts')
@@ -163,7 +169,8 @@ test('THE PLATFORM ARM: a jarred record that selected a format plays, and only w
   const plays = await build('JARgate0001', { ...REC, jarred: true, formatSelected: true }, POOL)
   assert.equal(plays.media[0].gated, undefined, 'jarred + formatSelected + a pool: the video plays')
   assert.doesNotMatch(plays.text, /Sign-in required/)
-  assert.equal(plays.sensitive, true)
+  assert.equal(plays.adult, true)
+  assert.equal(plays.sensitive, false)
 
   const walled = await build('JARgate0002', { ...REC, jarred: true, formatSelected: false }, POOL)
   assert.equal(walled.media[0].gated, true, 'the jar went out and nothing was selected: today\'s card')
@@ -205,7 +212,7 @@ test('THE ACTIVITY DOCUMENT DRAWS THE PLAYER for a jar-playable video, and the c
   assert.equal(plays.j.media_attachments[0].type, 'video', 'a player, at last')
   assert.match(plays.j.media_attachments[0].url, /\/0$/, 'at the video slot, which serves the muxed bytes')
   assert.doesNotMatch(plays.j.content, /Sign-in required/, 'and no note saying it cannot play')
-  assert.match(plays.j.content, /\[sensitive\]/, 'the [sensitive] marker is untouched')
+  assert.doesNotMatch(plays.j.content, /\[sensitive\]/, 'and, like any 18+ card since 2026-11-29, no [sensitive] label')
   assert.equal(plays.metaCalls, 0, 'a dated, playable post asks the container nothing')
 
   const walled = await run('JARgate0006', { ...REC, jarred: true, formatSelected: false })
@@ -234,7 +241,7 @@ test('THE DISCORDBOT HEAD CARRIES og:video for a jar-playable video, the check n
   }
   const plays = await run('JARgate0021', { ...REC, jarred: true, formatSelected: true })
   assert.match(plays.html, /<meta property="og:video" content="[^"]*\/_media\/yt%3AJARgate0021\/0/, 'og:video at the mux slot')
-  assert.match(plays.desc, /\[sensitive\]/, 'the marker is untouched')
+  assert.doesNotMatch(plays.desc, /\[sensitive\]/, 'no [sensitive] label on an 18+ rating')
   assert.doesNotMatch(plays.desc, /Sign-in required/)
 
   const walled = await run('JARgate0022', { ...REC, jarred: true, formatSelected: false })
@@ -242,7 +249,7 @@ test('THE DISCORDBOT HEAD CARRIES og:video for a jar-playable video, the check n
   assert.match(walled.desc, /Sign-in required/)
 })
 
-test('/_api/v1 AND THE PREVIEW AGREE with the activity document: no note, a video, and still sensitive', async () => {
+test('/_api/v1 AND THE PREVIEW AGREE with the activity document: no note, a video, and still rated adult', async () => {
   /**
    * describeTarget is the converter preview's pipeline and the API's, and it applies withAgeNote from
    * its own read of the record. The preview is the seam nobody re-pastes to heal, so a note it added
@@ -261,7 +268,8 @@ test('/_api/v1 AND THE PREVIEW AGREE with the activity document: no note, a vide
   const plays = await run('JARgate0019', { ...REC, jarred: true, formatSelected: true })
   assert.doesNotMatch(plays.text, /Sign-in required/)
   assert.equal(plays.media[0].kind, 'video')
-  assert.equal(plays.sensitive, true)
+  assert.equal(plays.adult, true, 'the API publishes the rating')
+  assert.equal(plays.sensitive, true, 'and folds it into `sensitive` (worker.ts contentFlags)')
   const walled = await run('JARgate0020', { ...REC, jarred: true, formatSelected: false })
   assert.match(walled.text, /Sign-in required/)
   assert.equal(walled.media[0].kind, 'image')
@@ -454,7 +462,7 @@ test('A SLOW JARRED EXTRACT COSTS THE CARD NOTHING IT ALREADY KNEW: the overlay 
     const activityMs = Date.now() - t0
     assert.ok(activityMs < 2000, `the activity document does not wait for the jar (${activityMs} ms)`)
     assert.match(j.content, /Sign-in required/, 'the note, from the cookie-free label')
-    assert.match(j.content, /\[sensitive\]/, 'the marker')
+    assert.doesNotMatch(j.content, /\[sensitive\]/, 'no label on the 18+ rating (that changed the same day)')
     assert.ok(j.created_at, 'and the date')
     assert.equal(res.metaCalls().length, 1, 'the jarred extract is running behind it')
 
@@ -464,6 +472,7 @@ test('A SLOW JARRED EXTRACT COSTS THE CARD NOTHING IT ALREADY KNEW: the overlay 
     const aj = await api.json()
     const apiMs = Date.now() - t1
     assert.ok(apiMs < 2000, `a joining render takes the overlay too (${apiMs} ms)`)
+    assert.equal(aj.post.adult, true, 'the rating, known from the cookie-free label')
     assert.equal(aj.post.sensitive, true)
     assert.ok(aj.post.createdAt, 'createdAt is known, not null')
     assert.match(aj.post.text, /Sign-in required/)
@@ -584,4 +593,26 @@ test('A COOKIE-FREE ANSWER THE CONTAINER COULD NOT BEAT IS RETURNED BUT NOT STOR
   assert.equal(jar.rec, undefined, 'but they are not written while a jar could still answer')
   const none = await run('JARfall0002', {})
   assert.equal(none.rec?.ageLimit, 18, 'the control: with no pool the answer is stored, as before')
+})
+
+test('A JAR-PLAYABLE 18+ VIDEO IS UNLABELLED ON BOTH DISCORD DOCUMENTS and rated adult in the API', async () => {
+  /**
+   * Where this branch meets the no-adult-blur decision (main, 2026-11-29): an 18+ rating labels no card,
+   * and the jar only decides whether the video plays. So the head Discord reads and the activity
+   * document both carry the video and no [sensitive] label, while /_api/v1 still publishes `adult: true`
+   * (and the `sensitive` it folds that into). One record, the three surfaces a reader can see.
+   */
+  const ref = { p: 'yt', id: 'JARadult001' }
+  const seed = () => fakeR2({ [metaCacheKey(ref)]: JSON.stringify({ ...REC, jarred: true, formatSelected: true }), [`mux/${refKey(ref)}/0`]: 'MP4' })
+  const env = () => envWith(fakeResolver({}).binding, seed(), POOL)
+  const html = await (await handle(new Request(`https://mbedfx.app/watch?v=${ref.id}`, { headers: { 'user-agent': DISCORD } }),
+    env(), collectingCtx(), depsWith(fakeCache(), liveFetchPost))).text()
+  assert.match(html, /og:video/, 'the head plays')
+  assert.doesNotMatch(html, /\[sensitive\]/, 'and labels nothing')
+  const j = await (await handle(activity(ref), env(), collectingCtx(), depsWith(fakeCache(), liveFetchPost))).json()
+  assert.equal(j.media_attachments[0].type, 'video', 'the activity document plays')
+  assert.doesNotMatch(j.content, /\[sensitive\]/, 'and labels nothing')
+  assert.notEqual(j.sensitive, true, 'and asks Discord for no blur')
+  const api = await (await handle(apiFor(ref.id), env(), collectingCtx(), depsWith(fakeCache(), liveFetchPost))).json()
+  assert.equal(api.post.adult, true, 'the API still says what the platform rated it')
 })

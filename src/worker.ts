@@ -8,7 +8,7 @@ import { redirect } from './render/fail.ts'
 import { toMastodonStatus, toOEmbed } from './render/mastodon.ts'
 import { galleryCardJson } from './render/componentembed.ts'
 import { pickMedia, pickMediaEntry } from './media.ts'
-import { bytesIndex, byline, isSpoiler, knownDate, mediaOf, mediaUrl, str, themeColor, usable } from './render/embed.ts'
+import { bytesIndex, byline, isAdult, isSpoiler, knownDate, mediaOf, mediaUrl, str, themeColor, usable } from './render/embed.ts'
 import { clampText, statParts } from './render/text.ts'
 import { proxyableVideoUrl, serveDirectVideo } from './mediaproxy.ts'
 import { PIN_ID, parseRefKey, refKey } from './refkey.ts'
@@ -17,7 +17,9 @@ import { MUX_GAVE_UP_NOTE, gaveUpIsFresh, muxFailKey, promisable, ytPromiseOn } 
 import { runSmoke, smokeOutcome, SMOKE_CHECKS, SMOKE_CLIENT, type SmokeResult } from './smoke.ts'
 import { cronColo, healthSummary, readHealth, recordSmoke } from './health.ts'
 import { primaryOrigin, siteName } from './instance.ts'
-import { cookiesFor, jarAvailable, poolSetButUnused, twitterAccounts, type CredentialPlatform } from './credentials.ts'
+import {
+  accountPool, cookieHeaderFor, cookiesFor, jarAvailable, poolSetButUnused, twitterAccounts, type CredentialPlatform,
+} from './credentials.ts'
 import {
   cacheUrl, deserializePost, postCacheKey, respCacheKey, shortPostCacheKey, shortRespCacheKey, siteKeyPart,
   serializePost, POST_TTL, PROFILE_TTL, RESP_TTL, MEDIA_MAX_AGE,
@@ -29,13 +31,13 @@ import { DEFAULT_GALLERY_MODE, encodeStatusId } from './statusid.ts'
 import { fetchTikTok, isTikTokCdnHost, resolveTikTokShortlink, TIKTOK_UA, withResolvedVideo } from './platforms/tiktok/fetch.ts'
 import { AWEME_PLAY, normalizeTikTok, tiktokGate, tiktokRefFrom, videoDetailScope } from './platforms/tiktok/normalize.ts'
 import {
-  fetchInstagram, fetchInstagramAudienceGate, fetchInstagramFullPage, fetchInstagramGraphQLMedia, fetchInstagramUserFeed,
-  type GraphQLVia,
+  fetchInstagram, fetchInstagramAudienceGate, fetchInstagramFullPage, fetchInstagramGraphQLMedia, fetchInstagramLoggedIn,
+  fetchInstagramUserFeed, IG_LOGIN_MS, readableByPk, type GraphQLVia,
 } from './platforms/instagram/fetch.ts'
 import { probeInstagramGraphQL } from './platforms/instagram/probe.ts'
 import {
   instagramAgeGate, instagramAudienceGate, instagramCopyrightBlocked, instagramFullPageCard, instagramGraphQLCard,
-  instagramPrivateGate, normalizeInstagram, reelLacksVideo,
+  instagramLoggedInCard, instagramPrivateGate, instagramSessionDead, normalizeInstagram, reelLacksVideo,
   recoveredMediaFrom, withCopyrightRemux, withNoVideoNote, withRecoveredVideo,
 } from './platforms/instagram/normalize.ts'
 import { fetchTwitter } from './platforms/twitter/fetch.ts'
@@ -178,10 +180,15 @@ export interface Deps {
    * InstanceGuard.self), so a deployment cannot be made to fetch the domain it is being asked on even
    * when its operator never set OWN_HOSTS. Optional and last for `report`'s reason, and absent means
    * the guard has exactly what it had before this parameter existed, never less.
+   *
+   * `cache` is the post cache getPost already holds (`d.cache`), for ONE reader: Instagram's logged-in
+   * read leaves a short marker in it after a read that drew no card, so the next view of that post in
+   * the same colo does not spend the account again (igLoggedIn). Optional and last for `report`'s
+   * reason, and absent means only the isolate's own in-flight map stands between two reads.
    */
   fetchPost(
     ref: PostRef, env: Env, client: ClientClass, report?: FetchReport, ctx?: ExecutionContext,
-    metaBudgetMs?: number, self?: string,
+    metaBudgetMs?: number, self?: string, cache?: CacheLike,
   ): Promise<Post | null>
   /**
    * Resolve a /t/{code} short link. Separate from fetchPost because the INPUT is not a PostRef —
@@ -342,6 +349,182 @@ function prewarmLinked(link: string, env: Env, ctx: ExecutionContext | undefined
   ctx.waitUntil(muxOnce(env, key, pre.source, refKey(ref), jarPlatform(ref)).catch(() => null))
 }
 
+/**
+ * INSTAGRAM'S LOGGED-IN READ: AN AGE-GATED POST, READ ONCE WITH A THROWAWAY ACCOUNT FROM IG_ACCOUNTS.
+ * Returns an ordinary card, or null for today's 🔞 card. The owner chose this on 2026-11-29, knowing a
+ * throwaway will eventually be flagged or locked and replaced.
+ *
+ * ONLY ON THE GATE. The two callers are the ig arm's two age walls, and both are reached only after
+ * the cookie-free reads produced Instagram's OWN age verdict: `failure_reason:"MA"` on the full page
+ * (instagramAgeGate), or, on a reel every recovery left without its video, oEmbed's age answer
+ * (instagramAudienceGate). An ordinary post, a copyright-struck reel, a deleted or private post and a
+ * reel Instagram gives no reason for never reach here, so the account is never spent on them. Nor is a
+ * code that is not its pk's own spelling (readableByPk): the read would be a guaranteed miss.
+ *
+ * HOW OFTEN, and every bound holds in this isolate even where Cloudflare's Cache API does nothing:
+ *   - THE MEMO (igLoginMemo): what a read returned, card or null, is kept in memory for POST_TTL
+ *     (900 s) per post, at most IG_LOGIN_MEMO_MAX posts. It exists because Cloudflare documents working
+ *     Cache API operations only for Workers on custom domains (workers/runtime-apis/cache, read
+ *     2026-11-29), and wrangler.jsonc and wrangler.free.jsonc deploy to *.workers.dev. Measured by
+ *     review on 2026-11-29 with a cache that stores nothing: one paste made five reads, the head and
+ *     each of four /_media range requests, since each re-runs this arm on a post-cache miss. It also
+ *     covers a request that arrives after a read finished and before loadPost's cache.put lands
+ *     (measured by the same review: two reads).
+ *   - IN FLIGHT (igLoginInflight): requests for one post in one isolate share one read. Discord's head
+ *     and activity fetches arrive together on a first paste.
+ *   - THE MARKER: a read that drew no card leaves a marker in the post cache (`d.cache`, threaded in
+ *     as `cache`) for POST_TTL, keyed on the shortcode alone, so other isolates in the colo skip the
+ *     read too. A card goes into the post cache through loadPost like any post. Both hold only where
+ *     the Cache API works: a custom domain, not *.workers.dev. Whether it holds for requests reaching
+ *     this Worker through a guest host's service binding (guesthost.ts) is not documented and not
+ *     measured; the memo bounds those either way.
+ *   - THE CEILING: at most IG_LOGIN_PER_MINUTE reads in any minute and IG_LOGIN_PER_HOUR in any hour,
+ *     per isolate, across all posts. /_card and /_api/v1 are public, so without it anyone could spend
+ *     the account once per distinct gated post as fast as they could name them. Real gated traffic is
+ *     about 6 to 14 posts a day (production, late November 2026), so the ceiling only meets abuse or a
+ *     viral wave. Over it the 🔞 card is served with no read, counted `login_capped`.
+ *   - THE DEADLINE: the read gets what is left of the caller's budget (`byMs`, an absolute time the
+ *     ig arm computes from metaBudgetMs), never more than IG_LOGIN_MS, and is skipped below
+ *     IG_LOGIN_MIN_MS, counted `login_late`. The bot head awaits getPost with no deadline of its own,
+ *     so a read at the end of a slow chain would otherwise push Discord past its patience.
+ * The memo and the marker hold no cookie and no account. The marker's key is `mbedfx.internal`, the
+ * namespace /_igprobe uses, not cacheUrl's, so no post key can collide with it. A card's CDN urls carry
+ * an expiry of their own (`oe`), and 900 s sits well inside it: the reel captured logged out on
+ * 2026-10-14 (instagram-graphql-reel.json) carries a video `oe` of 2026-10-15 22:10 UTC. A logged-in
+ * answer's expiry is not measured.
+ *
+ * WHICH ACCOUNT: round-robin within the isolate from a random start, over the accounts whose jar
+ * carries an Instagram `sessionid` (yt-dlp's `_is_logged_in`) and that this isolate has not benched.
+ * credentials.ts's pickAccount picks at random for the same reason the random start exists here: no
+ * state is shared between isolates, and starting every isolate on the first account would put the
+ * whole load on it. Round-robin on top means two gated posts in a row in one isolate never land on the
+ * same account while there are two, and it is what lets a benched account's share move to the rest.
+ *
+ * A DEAD SESSION IS BENCHED FOR POST_TTL in this isolate, keyed on a 32-bit FNV hash of its Cookie
+ * header, held only in memory and never in a cache key, a log or a counter. The hash is of the
+ * header, not of the jar text, so two accounts that differ only in comments are one account. Benching
+ * gives the next gated post the live accounts, and it bounds how often a locked session is shown to
+ * Instagram again. A miss is not benched: nothing in it blames the account.
+ *
+ * COUNTED HERE (analytics.ts): login_recovered, login_dead or login_miss once per read made;
+ * login_capped, login_late or login_nojar when a read was due and not made. A memo, in-flight or marker
+ * hit counts nothing. The callers count the 🔞 card's own counters only when this returns null.
+ */
+const IG_LOGIN_BENCH_MS = POST_TTL * 1000
+const IG_LOGIN_MEMO_MS = POST_TTL * 1000
+const IG_LOGIN_MEMO_MAX = 64
+const IG_LOGIN_PER_MINUTE = 3
+const IG_LOGIN_PER_HOUR = 20
+/** Below this much of the caller's budget the read is not started. Not measured against the endpoint. */
+const IG_LOGIN_MIN_MS = 500
+/** The path the jar's cookies are matched against: the media-info api fetchInstagramLoggedIn asks. */
+const IG_LOGIN_URL = 'https://www.instagram.com/api/v1/media/'
+const igLoginBench = new Map<number, number>()
+const igLoginInflight = new Map<string, Promise<Post | null>>()
+const igLoginMemo = new Map<string, { at: number; post: Post | null }>()
+const igLoginReads: number[] = []
+let igLoginTurn = Math.floor(Math.random() * 0x10000)
+
+const igLoginMarker = (code: string): string => `https://mbedfx.internal/iglogin/${encodeURIComponent(code)}`
+
+function jarTag(header: string): number {
+  let h = 2166136261
+  for (let i = 0; i < header.length; i++) {
+    h ^= header.charCodeAt(i)
+    h = Math.imul(h, 16777619)
+  }
+  return h >>> 0
+}
+
+/** Test seam: forget benched accounts, in-flight reads, the memo and the ceiling's count. */
+export function resetIgLoginForTests(): void {
+  igLoginBench.clear()
+  igLoginInflight.clear()
+  igLoginMemo.clear()
+  igLoginReads.length = 0
+}
+
+/** A memoized card is handed out as a copy, so no caller can change what the next one gets. */
+const memoCopy = (post: Post | null): Post | null => (post ? structuredClone(post) : null)
+
+function remember(code: string, post: Post | null, at: number): void {
+  igLoginMemo.delete(code)
+  igLoginMemo.set(code, { at, post })
+  // Oldest first: a Map iterates in insertion order, and a re-set moves the key to the end.
+  while (igLoginMemo.size > IG_LOGIN_MEMO_MAX) igLoginMemo.delete(igLoginMemo.keys().next().value as string)
+}
+
+async function igLoggedIn(
+  ref: PostRef, env: Env, client: ClientClass, cache: CacheLike | undefined, byMs: number,
+): Promise<Post | null> {
+  if (ref.p !== 'ig' || ref.kind === 'story' || !readableByPk(ref.code)) return null
+  if (!accountPool(env, 'ig').length) return null
+  const memo = igLoginMemo.get(ref.code)
+  if (memo && Date.now() - memo.at < IG_LOGIN_MEMO_MS) return memoCopy(memo.post)
+  const running = igLoginInflight.get(ref.code)
+  if (running) return running.then(memoCopy)
+  const read = igLoginOnce(ref, env, client, cache, byMs)
+  igLoginInflight.set(ref.code, read)
+  try {
+    return memoCopy(await read)
+  } finally {
+    igLoginInflight.delete(ref.code)
+  }
+}
+
+async function igLoginOnce(
+  ref: Extract<PostRef, { p: 'ig'; kind: 'p' | 'reel' | 'tv' }>, env: Env, client: ClientClass,
+  cache: CacheLike | undefined, byMs: number,
+): Promise<Post | null> {
+  const marker = igLoginMarker(ref.code)
+  if (cache && await cache.match(marker).catch(() => undefined)) return null
+  const now = Date.now()
+  const jars = accountPool(env, 'ig')
+    .map(a => cookieHeaderFor(a.cookies, IG_LOGIN_URL, Math.floor(now / 1000)))
+    .filter(h => /(?:^|; )sessionid=[^;]/.test(h))
+  if (!jars.length) {
+    count(env, 'ig', 'login_nojar', client)
+    return null
+  }
+  const live = jars.filter(h => (igLoginBench.get(jarTag(h)) ?? 0) <= now)
+  if (!live.length) return null
+  const left = byMs - now
+  if (!(left >= IG_LOGIN_MIN_MS)) {
+    count(env, 'ig', 'login_late', client)
+    return null
+  }
+  while (igLoginReads.length && now - igLoginReads[0] >= 3_600_000) igLoginReads.shift()
+  const lastMinute = igLoginReads.filter(t => now - t < 60_000).length
+  if (lastMinute >= IG_LOGIN_PER_MINUTE || igLoginReads.length >= IG_LOGIN_PER_HOUR) {
+    count(env, 'ig', 'login_capped', client)
+    return null
+  }
+  igLoginReads.push(now)
+  const jar = live[igLoginTurn++ % live.length]
+  const answer = await fetchInstagramLoggedIn(ref.code, jar, Math.min(IG_LOGIN_MS, left))
+  // THE 18+ RATING RIDES ON THE CARD (adult, never sensitive): this read only ever runs after Instagram's own age
+  // verdict, so the post it draws is one Instagram rates 18+. `adult` draws no label (the owner's choice, 2026-11-29)
+  // but /_api/v1 publishes it, and leaving it off would report an age-gated post as unrated.
+  const card = instagramLoggedInCard(answer, ref)
+  const post = card ? { ...card, adult: true as const } : null
+  remember(ref.code, post, Date.now())
+  if (post) {
+    count(env, 'ig', 'login_recovered', client)
+    return post
+  }
+  if (instagramSessionDead(answer)) {
+    igLoginBench.set(jarTag(jar), Date.now() + IG_LOGIN_BENCH_MS)
+    count(env, 'ig', 'login_dead', client)
+  } else {
+    count(env, 'ig', 'login_miss', client)
+  }
+  if (cache) {
+    await cache.put(marker, new Response('', { headers: { 'cache-control': `max-age=${POST_TTL}` } }))
+      .catch(() => undefined)
+  }
+  return null
+}
+
 /** caption.ts's source names, as the analytics outcomes that count them (analytics.ts body_*). */
 const BODY_OUTCOME = {
   feed: 'body_feed', crawler: 'body_crawler', archive: 'body_archive', cut: 'body_cut', none: 'body_none', unknown: 'body_unknown',
@@ -349,7 +532,7 @@ const BODY_OUTCOME = {
 
 export async function liveFetchPost(
   ref: PostRef, env: Env, client: ClientClass, report?: FetchReport, ctx?: ExecutionContext,
-  metaBudgetMs?: number, self?: string,
+  metaBudgetMs?: number, self?: string, cache?: CacheLike,
 ): Promise<Post | null> {
   switch (ref.p) {
     case 'bs': {
@@ -416,6 +599,12 @@ export async function liveFetchPost(
       return null
     }
     case 'ig': {
+      /**
+       * THE LOGGED-IN READ'S DEADLINE, taken now so it is a budget on the whole load: the caller's
+       * metaBudgetMs (the /_card and /_api/v1 seams pass what is left of theirs), or the crawler's
+       * META_TIMEOUT_MS, which is HTML_DEADLINE_MS less the mux floor. igLoggedIn reads only what is left.
+       */
+      const igBy = Date.now() + (metaBudgetMs ?? META_TIMEOUT_MS)
       const got = await fetchInstagram(ref)
       if (!got.ok) {
         /**
@@ -554,8 +743,21 @@ export async function liveFetchPost(
           const recovered = withRecoveredVideo(card, rec)
           // Read only when no recovery found the video, so a reel that plays never counts as walled.
           const gate = reelLacksVideo(recovered) ? instagramAudienceGate(gateAnswer) : undefined
-          // Its own counter, not the `age_restricted` gate counter, because this card renders. See Outcome2.
-          if (gate) count(env, 'ig', 'reel_age_gated', client)
+          if (gate) {
+            /**
+             * INSTAGRAM CALLED THIS REEL AGE-RESTRICTED, so this is the one place on the reel path an account is
+             * spent: one logged-in read (igLoggedIn), and only now, after the shortcode query, the feed and the
+             * oEmbed gate have all run cookie-free and none found the video. A reel the read draws is an ordinary
+             * card with its video, unblurred (the owner's choice for 18+), and counts `login_recovered` beside
+             * the `fullpage_recovered` already counted above.
+             */
+            const signedIn = await igLoggedIn(ref, env, client, cache, igBy)
+            if (signedIn) return signedIn
+            // Its own counter, not the `age_restricted` gate counter, because this card renders. See Outcome2.
+            count(env, 'ig', 'reel_age_gated', client)
+            // The pool was there and this is still the 🔞 cover, which is what pool_unused counts on `ig`.
+            if (poolSetButUnused(env, 'ig')) count(env, 'ig', 'pool_unused', client)
+          }
           // Every recovery spent: a reel that is still only its cover says so (withNoVideoNote), because the cover
           // this page names has Instagram's play button printed on it (reported 2026-10-30, /reel/DfCz_wfx2zp/),
           // and says it is age-restricted when Instagram's own gate answer says so (instagramAudienceGate).
@@ -575,18 +777,23 @@ export async function liveFetchPost(
          */
         const age = instagramAgeGate(full)
         if (age) {
+          /**
+           * THE ACCOUNT IS SPENT HERE, and only because Instagram's own page said `failure_reason:"MA"`.
+           * One logged-in read (igLoggedIn) with an IG_ACCOUNTS jar. A card it draws is returned as an
+           * ordinary post, so this arm counts no gate, no pool_unused and no report.reason for it: the
+           * post rendered, and `age_restricted` stacks on fetch_fail, which this card never reaches.
+           * Until 2026-11-29 the jar reached only the container, which this arm never calls, so a filled
+           * pool changed nothing here and pool_unused said only that the credential was in the wrong place.
+           */
+          const signedIn = await igLoggedIn(ref, env, client, cache, igBy)
+          if (signedIn) return signedIn
           count(env, 'ig', age, client)
           /**
-           * THE POOL IS SET AND THE WALL HELD — and on Instagram that is worth a second point because
-           * it is the ONLY evidence available about whether the accounts are alive.
-           *
-           * WHAT IS AND IS NOT TRUE HERE, stated plainly so nobody reads more into the number than it
-           * carries. IG_ACCOUNTS is spent in the CONTAINER (the copyright-remux mux), which is a page
-           * this arm never reaches: `failure_reason":"MA"` is read off Instagram's own answer to the
-           * WORKER's page fetch, and that fetch carries no jar. So a filled pool does not beat this
-           * gate today, and a rising count is not proof the accounts are logged out — it is proof that
-           * somebody with accounts configured is still being walled, which is the signal that says
-           * "the credential is not reaching the request that needs it".
+           * THE POOL IS SET AND THE WALL HELD. Since the logged-in read exists this is the 🔞 card served
+           * with an account in the pool, so it falls as the pool works, and the `login_*` outcomes
+           * (counted inside igLoggedIn) say why it did not. With no read made and none due (the memo or
+           * the marker says this post was read in the last POST_TTL, or every account is benched) it is
+           * the only point.
            *
            * Kept a counter rather than a comment for the reason the predicate it replaces failed: an
            * inert credential that is documented is still rediscovered from a card, while one that is
@@ -1548,7 +1755,7 @@ function getPost(
   // future fourth one silently drop it. It stays optional at the Deps/liveFetchPost boundary, which is
   // the injected, .mjs-stubbed one.
   // An incomplete Post (FetchReport.incomplete) is served to this request and never written to the cache.
-  return loadPost(postCacheKey(ref), () => d.fetchPost(ref, env, client, report, ctx, metaBudgetMs, origin), d,
+  return loadPost(postCacheKey(ref), () => d.fetchPost(ref, env, client, report, ctx, metaBudgetMs, origin, d.cache), d,
     () => report.incomplete !== true)
     .then(r => ({
       post: r.post ? withResolver(r.post, env) : null, cached: r.cached, failReason: report.reason,
@@ -1935,6 +2142,23 @@ const RESOLVER_SLOTS = 4
 // date, the same 1970 it rendered before. It is less complete than a new record, not wrong, and
 // FB_META_TTL_MS retires it within 24 hours. A bump would also throw away up to 30 days of correct
 // YouTube, Dailymotion, Streamable and Imgur records to fill that one day sooner.
+//
+// (no bump, 2026-11-29): META_GENERATION stays g13 although Post.sensitive changed meaning that day.
+// Platform 18+ ratings moved to Post.adult so that they stop labelling the card (types.ts), and
+// `sensitive` kept only the author's own warning. No meta record stores either flag. A YouTube record
+// holds `ageLimit` and `jarred`, which are facts about the video and are read the same way after the
+// change. The Reddit archive record (rd-archive/, src/platforms/reddit/fetch.ts) is Arctic Shift's raw
+// JSON, and its `over_18` means what it meant. Only the post cache and the response cache hold a Post
+// or a card built with the old meaning. Both live in the Cache API for 900 s (POST_TTL, RESP_TTL) and
+// carry no generation, so for up to about half an hour after the deploy an adult post can still show
+// the old `[sensitive]` label. That is the label it already had, not a false one, and stockState reads
+// the old spelling too, so a stale age-gated YouTube post still stays off the stock player. /_api/v1
+// reads the post cache as well: for up to POST_TTL a Post cached before the deploy makes it answer
+// `adult: false` with `sensitive: true` for an adult post, and a Reddit post tagged NSFW and spoiler keeps
+// its old reading there and on the card, NSFW only and not a spoiler. A card
+// Discord crawls in that window keeps the label for good, because Discord never re-crawls a message.
+// Adding a generation to postCacheKey to close that window would cold-start every post on every
+// platform at once, an upstream fetch per post, to fix a label that clears itself in half an hour.
 //
 // (no bump, 2026-11-29): META_GENERATION stays g13 although _meta_page's dict gained `format_selected`
 // and the yt record gained `formatSelected`, and the comment above that dict says a dict change bumps
@@ -4398,8 +4622,8 @@ async function resolveYouTubeMeta(
   // THE RENDER DOES NOT WAIT WITH IT: `early` hands the Innertube record to youtubeMeta the moment it
   // lands, and that is what the card overlays. Review of 2026-11-29, reproduced offline with a 5 s
   // container: without it the activity document took 4040 ms and lost its date, its 🔞 note and its
-  // [sensitive] marker to the 4000 ms budget, and /_api/v1 cached `sensitive: false, createdAt: null`
-  // for 900 s, where main answered in 38 ms with all three. A pending jar verdict must not drop facts
+  // 18+ rating (then spelled as the [sensitive] marker) to the 4000 ms budget, and /_api/v1 cached
+  // `sensitive: false, createdAt: null` for 900 s, where main answered in 38 ms with all three. A pending jar verdict must not drop facts
   // the cookie-free answer already has. If the container gives nothing, the Innertube record is the
   // result after all, and ytPersistable keeps metaWork from storing it. With no jar configured no gate
   // is open, and the race is exactly what it was.
@@ -5415,7 +5639,7 @@ async function describeTarget(
         withCounts(withLengthNote(withLiveNote(withDescription(withUploadDate(post, warm.timestamp),
           warm.description), warm.isLive), warm.duration, MUX_MAX_SECONDS), warm),
         // ytJarPlays beside the threshold, at BOTH seams (the activity route below too): a jar that
-        // plays the video takes the "Sign-in required" note off and leaves `sensitive` as it was.
+        // plays the video takes the "Sign-in required" note off and leaves the `adult` rating as it was.
         warm.ageLimit, ytJarPlays(warm, env),
       )
       gateOpen = ytGateUnmeasured(warm, env)
@@ -5549,6 +5773,23 @@ const apiAuthor = (a: Post['author'] | undefined) => ({
 })
 
 /**
+ * THE THREE CONTENT FLAGS, as /_api/v1 publishes them. /_card sends two of them from here too, so the two
+ * cannot disagree about a post (test/api.test.mjs compares them).
+ *
+ * `sensitive` KEEPS THE MEANING IT HAD BEFORE 2026-11-29: the platform rates the post adult, OR its author
+ * put a warning on it. That day Post.sensitive narrowed to the author's warning and the adult rating moved
+ * to Post.adult, so that the cards stop labelling 18+ posts (the owner's call). The API is a published
+ * contract whose consumers filter on `sensitive`, and narrowing it with the internal field would have
+ * handed them every adult post as safe. So it is the union, and `adult` is the new field that tells the
+ * two apart. A post can have both: Bluesky sets `sensitive` for graphic-media and `adult` for porn, sexual
+ * or nudity, and one post can carry either kind of label or both.
+ */
+function contentFlags(post: Post): { sensitive: boolean; adult: boolean; spoiler: boolean } {
+  const adult = isAdult(post)
+  return { sensitive: !!post.sensitive || adult, adult, spoiler: isSpoiler(post) }
+}
+
+/**
  * THE PUBLISHED SHAPE. Every url in it is ours — `/_media/{refKey}/{i}` — never the upstream CDN's,
  * which is the same rule the renderers follow and for the same two reasons: an upstream media url is
  * frequently signed and short-lived, so publishing one hands out a link that dies, and several of
@@ -5580,13 +5821,14 @@ function toApiPost(post: Post, origin: string) {
      * `post.text.length` breaks on a payload we told them was a string.
      */
     text: str(post.text) || '',
-    sensitive: !!post.sensitive,
     /**
-     * THE WHOLE POST IS TAGGED A SPOILER (Reddit's tag, since 2026-10-11). `text` is then `[spoiler]`, and
-     * without this a consumer could not tell that marker from a post that says exactly that. Separate from
-     * `sensitive`, which says the content is adult: a consumer filtering one must not catch the other.
+     * `sensitive`, then `adult`, then `spoiler`, all from contentFlags. `spoiler` says THE WHOLE POST IS
+     * TAGGED A SPOILER (Reddit's tag, since 2026-10-11): `text` is then `[spoiler]`, and without it a
+     * consumer could not tell that marker from a post that says exactly that. It is separate from the
+     * other two, which are about adult content and warnings: a consumer filtering one must not catch
+     * another.
      */
-    spoiler: isSpoiler(post),
+    ...contentFlags(post),
     author: {
       ...apiAuthor(post.author),
       avatar: str(post.author?.avatar) ? mediaUrl(origin, post, 'avatar') : null,
@@ -5722,11 +5964,18 @@ function tagLinked(linked: Post): Post {
 }
 
 /**
- * The Reddit card with the settled linked entries as its media. Sensitive if either post is: a link to
- * an age-gated video is no less gated for having been posted to Reddit.
+ * The Reddit card with the settled linked entries as its media. Adult if either post is, and carrying a
+ * warning if either does: a link to an age-gated video is no less gated for having been posted to Reddit.
+ * Both flags, because the age gate moved from `sensitive` to `adult` on 2026-11-29 and this line used to
+ * carry it under the old name; with `sensitive` alone, a Reddit card for an age-restricted YouTube video
+ * would tell /_api/v1 it was not adult.
  */
 function withLinked(post: Post, settledLinked: Post): Post {
-  return { ...post, media: mediaOf(settledLinked), sensitive: !!post.sensitive || !!settledLinked.sensitive }
+  const adult = isAdult(post) || isAdult(settledLinked)
+  return {
+    ...post, media: mediaOf(settledLinked), sensitive: !!post.sensitive || !!settledLinked.sensitive,
+    ...(adult ? { adult: true as const } : {}),
+  }
 }
 
 async function renderPostRoute(
@@ -7289,8 +7538,12 @@ async function serve(req: Request, env: Env, ctx: ExecutionContext, d: Deps): Pr
             canonical: post.quote.canonical || null,
           }
           : null,
-        sensitive: !!post.sensitive,
-        // The page blurs the preview's media for this, as Discord is asked to blur the card's.
+        // The API's `sensitive`, from the same function, so the two cannot disagree about a post: still true
+        // for an adult-rated one, as before 2026-11-29. NO `adult` KEY HERE, on purpose: the page draws
+        // nothing for either flag, and test/gallery-card.test.mjs holds this answer byte for byte to the one
+        // the owner approved, so a key the page never reads is not worth moving it. The page blurs the
+        // preview's media for `spoiler`, as Discord is asked to blur the card's.
+        sensitive: contentFlags(post).sensitive,
         spoiler: isSpoiler(post),
         /**
          * `null` FOR AN UNKNOWN DATE, because that is what the card now shows: nothing. The page prints

@@ -865,8 +865,9 @@ export function instagramCopyrightBlocked(html: unknown): boolean {
  * "signed-in viewers only" would be a guess on the second. What is true in both is what the card says.
  *
  * THE CAUSE IS NAMED ONLY WHEN INSTAGRAM NAMES IT. Passed `'age_restricted'` (instagramAudienceGate, which reads
- * Instagram's own gate answer), the card carries IG_AGE_NOTE instead, and is marked sensitive the way YouTube's
- * age note marks it. Anything else keeps the neutral note above.
+ * Instagram's own gate answer), the card carries IG_AGE_NOTE instead, and is marked `adult` the way YouTube's
+ * age note marks it (`sensitive` until 2026-11-29, when the owner decided an 18+ rating carries no label).
+ * Anything else keeps the neutral note above.
  *
  * REELS ONLY, read off the canonical, which is `/reel/` only when the page itself said so (canonicalFor). A /p/
  * post with one picture is a photo as often as not, and a note on a photo would be the false claim this replaces.
@@ -886,7 +887,7 @@ export function withNoVideoNote<T extends Post | null>(post: T, gate?: 'age_rest
   if (!post || !reelLacksVideo(post)) return post
   const cur = typeof post.text === 'string' ? post.text : ''
   if (cur.includes(IG_NO_VIDEO_NOTE) || cur.includes(IG_AGE_NOTE)) return post
-  if (gate === 'age_restricted') return { ...post, text: cur ? `${IG_AGE_NOTE}\n\n${cur}` : IG_AGE_NOTE, sensitive: true }
+  if (gate === 'age_restricted') return { ...post, text: cur ? `${IG_AGE_NOTE}\n\n${cur}` : IG_AGE_NOTE, adult: true }
   return { ...post, text: cur ? `${IG_NO_VIDEO_NOTE}\n\n${cur}` : IG_NO_VIDEO_NOTE }
 }
 
@@ -1218,4 +1219,98 @@ export function instagramGraphQLCard(body: unknown, ref: PostRef): Post | null {
     counts,
     sensitive: false,
   }
+}
+
+/* ------------------------------------------------------------------------------------------- *
+ * THE LOGGED-IN READ — an age-gated post read with a throwaway account (owner's decision, 2026-11-29).
+ * ------------------------------------------------------------------------------------------- */
+
+/**
+ * THE CARD FROM A LOGGED-IN MEDIA-INFO ANSWER (fetchInstagramLoggedIn), or null. Pure.
+ *
+ * NO NEW PARSER. The answer is `{items:[item], num_results, status}`, a top-level `items` envelope,
+ * which v1Item already reads for the account feed. The item is the v1 media object: yt-dlp 2026.11.23
+ * hands this endpoint's `items[0]` and the logged-out query's `if_not_gated_logged_out` to one function,
+ * `_extract_product`, and instagramGraphQLCard already reads the second. So the card, the candidate
+ * rule, the host check on every url and `sensitive: false` all come from there. NOT CAPTURED: no
+ * logged-in answer has been seen from this Worker, because IG_ACCOUNTS was not set on production when
+ * this was written. The shape is yt-dlp's reading of it.
+ *
+ * THE POSITIVE CHECK IS THE ITEM'S OWN `code`. v1Item takes only an item whose code is this post's, so a
+ * decoy, a different post or an error object is never a card, whatever its status.
+ *
+ * A VIDEO ITEM WITHOUT ITS VIDEO IS NOT A SUCCESS. The gate this read exists to beat is the one that
+ * withheld the video. A video item with no `video_versions` would mean the logged-in account was walled
+ * too (an account under 25 is the likely reason, since the walls measured so far are 25+), and taking it
+ * would swap the 🔞 card for a still that says less. Read off the ITEM's own `media_type` (2 is a video,
+ * and so is a carousel child of type 2), not off the card's /reel/ canonical: an older feed or IGTV
+ * video has `product_type` other than `clips`, so its canonical is /p/ and a canonical test would pass
+ * it as a photo, with no note. A post whose items are all pictures (type 1) is an ordinary card.
+ *
+ * NOT MARKED SENSITIVE for the age gate, by the owner's choice: an 18+ rating gets no blur. That keeps
+ * instagramGraphQLCard's `sensitive: false`, and withNoVideoNote's own semantics are left alone.
+ */
+export function instagramLoggedInCard(answer: unknown, ref: PostRef): Post | null {
+  if (!answer || typeof answer !== 'object') return null
+  if (ref.p !== 'ig' || ref.kind === 'story') return null
+  const body = (answer as { body?: unknown }).body
+  const item = v1Item(body, ref.code)
+  if (!item || videoWithheld(item)) return null
+  return instagramGraphQLCard(body, ref)
+}
+
+/** A video item, or a carousel holding one, that came back without any playable rendition. */
+function videoWithheld(item: Any): boolean {
+  const kids = Array.isArray(item.carousel_media) && item.carousel_media.length ? item.carousel_media.slice(0, 20) : [item]
+  return kids.some((k: Any) => k?.media_type === 2 && !bestVideo(k))
+}
+
+/**
+ * DID INSTAGRAM SAY THIS SESSION IS GONE? Read off the logged-in read's answer, BY CONTENT. Pure.
+ *
+ * True means the account needs replacing, and that is what the operator acts on (`login_dead`,
+ * analytics.ts): a throwaway gets thrown away. So it takes a positive sign from Instagram, and anything
+ * this cannot name is false (`login_miss`), which costs the operator nothing.
+ *
+ * THE SIGNS, each with where it comes from. None has been seen from this Worker with a real account,
+ * because the secret was not set when this was written:
+ *   - A redirect to /accounts/login or to `/`: yt-dlp 2026.11.23's `_is_login_redirect`, which is how it
+ *     decides "The provided Instagram account cookies are no longer valid".
+ *   - A redirect to /challenge (a checkpoint) or /accounts/suspended: instagrapi's web client
+ *     (mixins/public.py, read 2026-11-29) treats a request that lands on /login/ or /challenge/ as
+ *     ClientLoginRequired, and its private client calls a challenge pointing at /suspended/ an
+ *     AccountSuspended.
+ *   - `message: "login_required"`: this endpoint's anonymous answer from this egress
+ *     (fetchInstagramUserFeed's note on `i.instagram.com/api/v1/media/{id}/info/`), and instagrapi's
+ *     LoginRequired (mixins/private.py, on a 403).
+ *   - `message: "challenge_required"`: instagrapi's ChallengeRequired (mixins/private.py, on a 400).
+ *     `checkpoint_required` with a `checkpoint_url` is the older spelling of the same lock. It is not in
+ *     instagrapi's current source and is kept because it can mean nothing else.
+ *   - `require_login: true`: what /api/v1/users/web_profile_info answered this egress logged out
+ *     (router.ts). EXCEPT beside a rate-limit message ("Please wait a few minutes", "try again later"):
+ *     Instagram puts the same flag on its rate limit (instagrapi reads that message as
+ *     PleaseWaitFewMinutes, ahead of every other check), and a resting session is not a dead one.
+ *
+ * NOT DEAD, deliberately: a timeout or reset (null), "SecFetch Policy violation." (our request shape,
+ * not the account), a rate limit, a JSON refusal naming none of the signs ("Media not found"), an
+ * answer that is not about this post, and AN HTML PAGE, whatever its status. A page where JSON belongs
+ * looks like a logged-out answer, but this repo has measured Instagram serving 538-598 KB HTML decoys at
+ * HTTP 200 to Cloudflare's egress on surfaces that need no account at all (fetchInstagram's notes), so
+ * a page says something about the egress and nothing that names the session. Only a redirect or a
+ * field does. Total over junk.
+ */
+const DEAD_REDIRECT = /^\/(?:accounts\/login|challenge|accounts\/suspended)(?:\/|$)/
+const DEAD_MESSAGE = new Set(['login_required', 'checkpoint_required', 'challenge_required'])
+const RATE_LIMITED = /wait a few minutes|try again later/i
+export function instagramSessionDead(answer: unknown): boolean {
+  if (!answer || typeof answer !== 'object') return false
+  const { redirect, body } = answer as { redirect?: unknown, body?: unknown }
+  if (typeof redirect === 'string' && (redirect === '/' || DEAD_REDIRECT.test(redirect))) return true
+  if (typeof body !== 'string') return false
+  let j: Any
+  try { j = JSON.parse(body) } catch { return false }
+  if (!j || typeof j !== 'object' || Array.isArray(j)) return false
+  if (typeof j.message === 'string' && DEAD_MESSAGE.has(j.message)) return true
+  if (j.require_login === true) return !(typeof j.message === 'string' && RATE_LIMITED.test(j.message))
+  return typeof j.checkpoint_url === 'string' && j.checkpoint_url.length > 0
 }

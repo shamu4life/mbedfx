@@ -241,12 +241,17 @@ test('THE CANONICAL IS THE PASTED INSTANCE, deliberately — not the origin', ()
   assert.equal(normalizeLemmy(FED, REF).canonical, 'https://sopuli.xyz/post/49387259')
 })
 
+// REWRITTEN 2026-11-29: the NSFW half pinned `sensitive: true`, which labelled the card. Lemmy's NSFW flag
+// is an 18+ rating, and the owner decided those unfurl unlabelled, so it sets `adult` (types.ts Post.adult).
 test('NSFW and the counts come through', () => {
   const post = normalizeLemmy(FED, REF)
   assert.equal(post.sensitive, false)
+  assert.equal(post.adult, undefined)
   assert.equal(typeof post.counts.likes, 'number')
   assert.equal(typeof post.counts.replies, 'number')
-  assert.equal(normalizeLemmy({ ...FED, post: { ...FED.post, nsfw: true } }, REF).sensitive, true)
+  const nsfw = normalizeLemmy({ ...FED, post: { ...FED.post, nsfw: true } }, REF)
+  assert.equal(nsfw.adult, true)
+  assert.equal(nsfw.sensitive, false, 'a rating, so no [sensitive] label')
 })
 
 test('Lemmy disturbs no neighbour — the depth-3 shape it shares with Threads and Instagram', () => {

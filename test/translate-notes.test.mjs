@@ -163,7 +163,7 @@ test('a noted Instagram reel renders its translation on both documents, note fir
     fetchPost: async ref => ({
       ref, canonical: `https://www.instagram.com/reel/${code}/`,
       author: { name: 'Jake Sing Chan', handle: 'jakesing_', url: 'https://www.instagram.com/jakesing_/' },
-      text: NOTED, createdAt: new Date('2026-10-28T16:00:45Z'), counts: {}, sensitive: true,
+      text: NOTED, createdAt: new Date('2026-10-28T16:00:45Z'), counts: {}, sensitive: false, adult: true,
       media: [{ kind: 'image', url: `https://scontent.cdninstagram.com/${code}_cover.jpg`, w: 0, h: 0 }],
     }),
     resolveShortlink: async () => ({ kind: 'unresolved' }),

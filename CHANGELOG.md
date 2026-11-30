@@ -22,10 +22,35 @@ If your fork's converter page should keep its media-only box, list your `d.` ori
 `PUBLIC_ORIGIN`: the box now shows only for a domain whose `d.` name is listed there or in
 `OWN_HOSTS`. If your fork sets `REDDIT_CLIENT_ID` and `REDDIT_CLIENT_SECRET`, set `REDDIT_USER_AGENT`
 too, in Reddit's `web:<host>:<version> (by /u/<you>)` form: the default user agent no longer names
-mbedfx.app's Reddit app and account, and it names no account at all. Nobody else has anything to do.
+mbedfx.app's Reddit app and account, and it names no account at all. If your fork sets
+`IG_ACCOUNTS`, the Worker now spends those accounts on age-gated Instagram posts too (see Added).
+Nobody else has anything to do.
 
 ### Added
 
+- **Age-gated Instagram posts can play, with a throwaway account.** Once Instagram itself says a
+  post is age-restricted (the full page's `failure_reason` MA, or oEmbed's answer for a reel with no
+  video) and `IG_ACCOUNTS` holds an account, the Worker reads the post once with that account's
+  cookies, the way yt-dlp 2026.11.23 does when logged in. The card that comes back is an ordinary
+  one, with the video and no blur. Ordinary posts never spend an account. Each Worker instance
+  reads a gated post at most once every 15 minutes, a custom domain shares that across the colo, and
+  an instance makes at most 3 reads a minute and 20 an hour, because `/_card` and `/_api/v1` are
+  public. The read also gets only what's left of the request's time. The accounts take turns. If
+  Instagram's answer says an account is logged out, locked or suspended, that post keeps the 🔞
+  card, the account is skipped for a while, and `login_dead` goes up: that's your cue to replace it.
+  A rate limit or a stray HTML page counts as `login_miss`, not as a dead account. `login_capped`,
+  `login_late` and `login_nojar` count the reads that were due and not made. `pool_unused` on `ig`
+  now counts only the 🔞 cards served while the pool holds an account. Nobody has tried it against
+  Instagram yet: the secret wasn't set on mbedfx.app when this shipped, so the request and the
+  answer it expects come from yt-dlp's source. `docs/CREDENTIALS.md` has the setup and the checks
+  to run afterwards.
+- **`/_api/v1` says when a post is rated 18+.** The new `adult` field is `true` for YouTube's age
+  restriction, Instagram's age gate, Reddit's and Lemmy's NSFW tag, X's `possibly_sensitive`,
+  Bluesky's porn, sexual and nudity labels, Imgur's mature flag, PeerTube's NSFW flag, and Twitch's
+  sexual-themes and drugs labels. `sensitive` hasn't changed: it's still `true` for all of these, so
+  code that hides `sensitive` posts hides the same ones it did before. A post that's `sensitive` but
+  not `adult` carries only a content warning: one written on Mastodon or Misskey, media its author
+  marked sensitive there, or Bluesky's graphic-media label. `public/openapi.json` has the new field.
 - **A self-hosting guide and a Deploy to Cloudflare button.** `docs/SELF-HOSTING.md` now opens with
   a table of the four ways to run mbedfx (the button, Cloudflare from a checkout, Docker Compose, and
   Node without Docker) and gives each one copy-paste steps, followed by every setting in one place.
@@ -90,6 +115,19 @@ mbedfx.app's Reddit app and account, and it names no account at all. Nobody else
 
 ### Changed
 
+- **Posts rated 18+ lose the `[sensitive]` label.** Since the owner's call on 2026-11-29, an
+  age-restricted YouTube video, an NSFW Reddit or Lemmy post, an X post with sensitive media, and the
+  other ratings listed under Added unfurl like any other post, in Discord, Telegram and every other
+  app. mbedfx never blurred them and doesn't now. For up to about half an hour after the deploy, a
+  post cached before it can still show the old label. The 🔞 note on an age-restricted YouTube or
+  Instagram video stays, and an age-restricted YouTube video still doesn't get YouTube's own player,
+  which would only ask the viewer to sign in. Content warnings keep the label: the ones authors write
+  on Mastodon and Misskey, media they mark sensitive, and Bluesky's graphic-media label. Reddit spoiler
+  tags keep the blur and the `[spoiler]` text, and a Reddit post tagged both NSFW and spoiler now gets
+  them too when mbedfx reads it from Reddit's API or the Arctic Shift archive, which name the tag.
+  Until now such a post showed its text under the `[sensitive]` label. Reddit's embed page draws one
+  overlay for both, so a post read from there is still treated as NSFW only and shows with no mark at
+  all.
 - **The converter page names the deployment it runs on.** Until now every copy carried mbedfx.app's
   domains, so a fork's page handed out `https://mbedfx.app/...` links, told readers to swap in
   mbedfx.app, and unfurled with mbedfx.app's link and image. The Worker now adds one script block to
@@ -158,11 +196,12 @@ mbedfx.app's Reddit app and account, and it names no account at all. Nobody else
   file for one such video while its card refused to play it. yt-dlp labels a video 18+ whether it's
   signed in or not, so the label couldn't tell the two cases apart. The container now also reports
   whether the signed-in lookup found a format to download, and the card plays the video when it did.
-  The post is still marked sensitive. Without `YT_ACCOUNTS`, or when the account can't open the
-  video, the card hasn't changed, and `yt`/`pool_unused` now counts only that second case. The
-  first paste of such a video is built before the signed-in lookup answers, so it can still show
-  the note. mbedfx doesn't cache that card, and the next paste plays. If you build the `container/` image yourself, rebuild it: an older image doesn't send the new
-  field, so the note stays.
+  Like any 18+ card it has no `[sensitive]` label, and `/_api/v1` still says `adult: true`.
+  Without `YT_ACCOUNTS`, or when the account can't open the video, the card hasn't changed, and
+  `yt`/`pool_unused` now counts only that second case. The first paste of such a video is built
+  before the signed-in lookup answers, so it can still show the note. mbedfx doesn't cache that
+  card, and the next paste plays. If you build the `container/` image yourself, rebuild it: an older
+  image doesn't send the new field, so the note stays.
 - **Instagram photo cards now show the author's picture when the account has a story up or the post
   is a collaboration.** Two of ten posts checked on 2026-11-26 had no avatar for one of those reasons.
   Instagram's header for a collaboration has one picture per account, and the card now uses the one

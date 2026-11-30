@@ -46,11 +46,13 @@ test('A SPOILER-TAGGED TEXT POST SHOWS NONE OF ITS BODY', () => {
 test('AN NSFW POST WEARS THE SAME BUTTON AND IS NOT A SPOILER', () => {
   // Reddit draws <shreddit-embed-spoiler-button> over adult content too ("This post contains mature or adult
   // content."); the page's own nsfw flag tells the two apart. Read as a spoiler, an NSFW post would lose
-  // its `[sensitive]` label to `[spoiler]` and its body to the mask.
+  // its body to the mask and gain Discord's blur. It is `adult` since 2026-11-29 (it was `sensitive`, with
+  // the label that drew), so it shows unblurred and unlabelled, the owner's call on 18+ ratings.
   assert.ok(NSFW_VIDEO.includes('<shreddit-embed-spoiler-button'), 'precondition: the control carries the button')
   const post = normalizeReddit(embed(NSFW_VIDEO), { p: 'rd', sub: 'HonkaiStarRail', id: '1x2fqyu' })
   assert.equal('spoiler' in post, false)
-  assert.equal(post.sensitive, true)
+  assert.equal(post.adult, true)
+  assert.equal(post.sensitive, false)
 })
 
 test('EVERY OTHER REDDIT PAGE NORMALIZES EXACTLY AS BEFORE: no spoiler key, inline spoilers still masked in place', () => {
@@ -77,9 +79,15 @@ test('THE OAUTH LISTING NAMES THE TAG OUTRIGHT, on the same terms as the page', 
   const tagged = normalizeReddit({ source: 'json', data: listing({ spoiler: true }) }, ref)
   assert.equal(tagged.spoiler, true)
   assert.equal(tagged.text, '[spoiler]')
+  // REWRITTEN 2026-11-29. This pinned "NSFW wins": a post tagged both was not a spoiler, to match the embed
+  // page, which cannot see the tag on an NSFW post. The NSFW label warned for both then. NSFW draws nothing
+  // since that day (Post.adult), so this listing, which names the tag outright, keeps the spoiler, and the
+  // post is adult as well. The embed page still reads such a post as NSFW only (the test above).
   const both = normalizeReddit({ source: 'json', data: listing({ spoiler: true, over_18: true }) }, ref)
-  assert.equal('spoiler' in both, false, 'NSFW wins, as on the page, because both renders share a cache key')
-  assert.equal(both.text, 'the reveal')
+  assert.equal(both.spoiler, true, 'the author\'s tag is kept')
+  assert.equal(both.text, '[spoiler]')
+  assert.equal(both.adult, true, 'and the rating with it')
+  assert.equal(both.sensitive, false)
 })
 
 /** Global fetch answered per host; every request recorded. */
