@@ -24,9 +24,27 @@ If your fork's converter page should keep its media-only box, list your `d.` ori
 too, in Reddit's `web:<host>:<version> (by /u/<you>)` form: the default user agent no longer names
 mbedfx.app's Reddit app and account, and it names no account at all. If your fork sets
 `IG_ACCOUNTS`, the Worker now spends those accounts on age-gated Instagram posts too (see Added).
+If it sets `X_ACCOUNTS`, the Worker now spends those on age-gated tweets, so before you deploy give
+each X account a birth date and turn on its sensitive-media setting, or X may keep the media from it.
 Nobody else has anything to do.
 
 ### Added
+
+- **Age-gated tweets can play, with a throwaway account.** Untested against X so far: nobody has
+  run it with a real account, and the request and the answers it expects come from the source of
+  yt-dlp 2026.11.23, gallery-dl and twscrape. When X's own guest answer calls a tweet "Age-restricted
+  adult content" and `X_ACCOUNTS` holds an account, the Worker reads the tweet once with that
+  account's `auth_token` and `ct0`, the way yt-dlp does when it has X cookies. The card that comes
+  back is an ordinary one, with the video, no blur and no label, and `/_api/v1` marks it `adult`.
+  An ordinary, deleted, protected or suspended tweet never spends an account, and neither does a
+  padded id. The limits are Instagram's: at most one read of a tweet every 15 minutes per Worker
+  instance (and per colo on a custom domain), 3 reads a minute and 20 an hour per instance, and only
+  what's left of the request's time. A 429 or an exhausted `x-rate-limit-remaining` rests that
+  account until X's reset, for 15 minutes at most. `login_dead` goes up when X says an account is
+  logged out, suspended or locked. `login_withheld` is new: X answered a working account and kept
+  the media back, which usually means the account's age or sensitive-media setting. `pool_unused` on
+  `x` now counts only the 🔞 cards served after X's own age verdict with a usable account in the
+  pool. `docs/CREDENTIALS.md` covers exporting `auth_token` and `ct0`, and the checks to run after.
 
 - **Age-gated Instagram posts can play, with a throwaway account.** Once Instagram itself says a
   post is age-restricted (the full page's `failure_reason` MA, or oEmbed's answer for a reel with no

@@ -43,15 +43,14 @@ not.
 |---|---|---|---|
 | `YT_ACCOUNTS` | Yes, since `g10` | inside yt-dlp, `container/server.py` | `cookies` |
 | `IG_ACCOUNTS` | Yes, on an age gate, since 2026-11-29 | in the Worker, `igLoggedIn` (`src/worker.ts`), one logged-in read per gated post. The container's Instagram mux takes a jar too | `cookies`, holding an Instagram `sessionid` |
-| `X_ACCOUNTS` | No | `fetchWithCredentials`, `src/platforms/twitter/fetch.ts` | `auth_token` + `ct0` |
+| `X_ACCOUNTS` | Yes, on an age gate, since 2026-11-29 | in the Worker, `xLoggedIn` (`src/worker.ts`), one logged-in read per gated tweet | `auth_token` + `ct0` |
 
-`fetchWithCredentials` returns `null` today, so `X_ACCOUNTS` is staged ahead of the logged-in
-`TweetResultByRestId` call that would spend it. The seam stays empty on purpose: a half-built path
-returns *something*, and a wrong answer from a logged-in request is what gets a pool flagged. A
-gated tweet still fails once the secret is set, and each one increments `x`/`pool_unused`
-(`src/worker.ts`) through `twitterAccounts()` (`src/credentials.ts:162`). That function keeps only
-entries holding both `auth_token` and `ct0`, so an entry with only a cookie jar counts for nothing
-there.
+Until 2026-11-29 the X entry pointed at `fetchWithCredentials`, a placeholder that returned `null`.
+A filled `X_ACCOUNTS` changed nothing then, and every gated tweet added one to `x`/`pool_unused`.
+The read that replaced it is `fetchTwitterLoggedIn` (`src/platforms/twitter/fetch.ts`), and
+`xLoggedIn` decides when it runs. Both use only the entries `twitterAccounts()`
+(`src/credentials.ts`) keeps, the ones holding both `auth_token` and `ct0`, so an entry with only a
+cookie jar counts for nothing there.
 
 ### Instagram
 
@@ -124,6 +123,119 @@ instagrapi's source. Not yet measured:
    `ds_user_id` line of your export; compare on your own machine and paste neither anywhere). If
    anything matches, those links have to be proxied instead of redirected, and that is a code change.
    Nobody has looked yet, because no logged-in answer exists to look at.
+
+### X (Twitter)
+
+The Worker still finds X's age gate without an account. For a gated tweet, syndication answers an
+empty tombstone, so the Worker asks X's guest query, which says "Age-restricted adult content. This
+content might not be appropriate for people under 18 years old. To view this media, you'll need to
+log in to X." (`xAgeVerdict`, `src/platforms/twitter/normalize.ts`; a `TweetUnavailable` with the
+reason `NsfwLoggedOut` counts too). Only after X says that does the Worker spend an account, on one
+request: `GET https://x.com/i/api/graphql/2ICDjqPd81tulZcYrtpTuQ/TweetResultByRestId`, with the
+account's `auth_token` and `ct0` as cookies and `ct0` again as the `x-csrf-token` header
+(`fetchTwitterLoggedIn`, `src/platforms/twitter/fetch.ts`). yt-dlp 2026.11.23 sends the same request
+when it has X cookies. If the answer is the tweet with its media, the card is an ordinary one. It
+isn't blurred or labeled, and `/_api/v1` gives it `"adult": true`. The video plays from
+`video.twimg.com` through `/_media/` like any other X video. The cookies go to x.com and nowhere
+else.
+
+No account is spent on an ordinary tweet, a deleted or suspended account, a protected tweet, or an
+empty tombstone with no text in it. That last one still gets the 🔞 card, as it always has, but a
+deleted tweet answers the same way, so it isn't enough to spend an account on. A padded id such as
+`0` followed by a real one isn't read either. Anyone can type one, and the answer could never match.
+
+How often an account gets spent follows the Instagram limits above:
+
+- Each Worker instance reads a gated tweet at most once every 15 minutes and keeps what came back
+  in memory, card or not. Two views arriving together share one read.
+- On a custom domain the whole colo shares that limit, through the post cache and a marker. On
+  `*.workers.dev`, count on the per-instance limit alone.
+- Each instance makes at most 3 reads a minute and 20 an hour across all tweets. Past that, the 🔞
+  card goes out with no read and `x`/`login_capped` counts it. mbedfx.app served 1,560 🔞 X cards in
+  the 30 days before this shipped, about 50 a day.
+- The read gets whatever is left of the request's time budget, at most 2.5 seconds. With under half
+  a second left it isn't made, and `x`/`login_late` counts that.
+- X's own rate-limit headers decide when an account rests. A 429, or `x-rate-limit-remaining: 0`,
+  takes that account out of turn until `x-rate-limit-reset`, for 15 minutes at most. Neither yt-dlp
+  nor gallery-dl writes down X's per-account limit for this query. gallery-dl reads the headers as
+  they come and waits when few are left, and twscrape does the same per account. The only number
+  measured here is the guest token's: 500 per 15 minutes, from a laptop on 2026-11-29.
+
+Accounts take turns, starting from a random one. A read that draws no card, or one that was due and
+couldn't be made, counts as one of these:
+
+| Outcome | What X said | What to do |
+|---|---|---|
+| `x`/`login_dead` | Error code 32 ("Could not authenticate you"), 64 (suspended) or 326 (locked), or a redirect to the login page | Replace the account. That Worker instance skips it for 15 minutes |
+| `x`/`login_withheld` | The account works, but X kept the media back anyway: a reason starting `Nsfw` (yt-dlp knows `NsfwViewerHasNoStatedAge`), the age tombstone again, or the tweet without its media | Fix the account's settings (step 2 below), not the secret. It's skipped for 15 minutes too, so the rest of the pool takes the next tweet |
+| `x`/`login_miss` | Anything else: a rate limit, an empty 403, an HTML page, a 404, an answer about another tweet | Nothing about the account. A run of these with no `login_recovered` points at the request (below) |
+| `x`/`login_nojar` | No read was made: no entry holds both `auth_token` and `ct0` in a form a header can carry | Fix the secret. A pasted newline or space is enough to cause it |
+
+The error codes come from twscrape and gallery-dl, which treat them as a lost account. twscrape also
+calls an empty 403 a lost session, and this doesn't: an empty answer names nothing, and X's refusal
+of Cloudflare's addresses would look the same. `x`/`pool_unused` counts only the 🔞 cards served
+after X's age verdict while `X_ACCOUNTS` holds an entry with both fields, so a working pool brings it
+down.
+
+None of this has been run against X with an account. The secret wasn't set on mbedfx.app when it
+shipped, so the request and the shape of its answer come from yt-dlp's source, and the signs of a
+dead or withheld account from yt-dlp's, gallery-dl's and twscrape's. Not yet measured:
+
+- Whether X answers the read from Cloudflare's addresses.
+- Whether X still answers yt-dlp's query id for a logged-in account. With a guest token from a
+  laptop on 2026-11-29 it answered an ordinary tweet in the shape the card reads. If X has retired it,
+  expect `login_miss` and no `login_recovered`.
+- Whether X now wants an `x-client-transaction-id` header. gallery-dl and twscrape send one on
+  logged-in calls, while yt-dlp and this request don't. The symptom would be the same as above.
+- What X tells an account whose age or settings don't allow adult media. `login_withheld` is read
+  from yt-dlp's source, not from an answer anyone has seen.
+- Whether the video URLs in a logged-in answer play without cookies. Discord fetches them with none.
+  Public tweets' videos did on 2026-07-19.
+- How soon X locks a session used from datacenter addresses in many cities.
+
+#### Getting `auth_token` and `ct0`
+
+1. In a private window, log into x.com as the throwaway.
+2. In its settings, give it a birth date more than 18 years back, and turn on "Display media that may
+   contain sensitive content" (Settings, then Privacy and safety, then Content you see). An account
+   without these is the likeliest source of `login_withheld`. FxEmbed moves its accounts to another
+   country because X still refuses logged-in accounts from the UK and the EU. Nobody has checked
+   whether that applies here.
+3. Export cookies for x.com as in "Getting a cookies.txt" below, then close the window without
+   logging out.
+4. Build the entry from the export. This prints neither value:
+
+```sh
+jq -n --arg a "$(awk -F'\t' '$6=="auth_token"{print $7; exit}' alt1-x-cookies.txt)" \
+      --arg c "$(awk -F'\t' '$6=="ct0"{print $7; exit}' alt1-x-cookies.txt)" \
+  '[{label:"alt1",auth_token:$a,ct0:$c}]' > accounts.json
+```
+
+`auth_token` is HttpOnly, so the export writes it on a `#HttpOnly_.x.com` line. awk still finds the
+name and the value in the sixth and seventh fields.
+
+#### After filling `X_ACCOUNTS`
+
+1. Check the entries without printing them:
+   `jq '[.[] | {label, auth_token: (.auth_token | length), ct0: (.ct0 | length)}]' accounts.json`
+   should show two lengths above zero for each entry.
+2. Push it with
+   `npx wrangler secret put X_ACCOUNTS -c wrangler.production.jsonc < accounts.json`, then
+   `rm accounts.json alt1-x-cookies.txt`.
+3. Ask for a known gated tweet:
+   `curl -s 'https://mbedfx.app/_api/v1?url=https://x.com/i/status/1884695849596576004'`. Before the
+   push it answers `"code": "age_restricted"`. After it, the answer should be a post with
+   `"adult": true`. Allow 15 minutes after the push, or use a gated tweet nobody has asked about in
+   that time.
+4. Check that the video plays without the account. Get the card's video link with
+   `curl -s -A 'Discordbot/2.0' https://mbedfx.app/i/status/1884695849596576004 | grep og:video`,
+   run `curl -sI` on it, then `curl -sI` on the `location` it answers with. That one should answer
+   200 with `content-type: video/mp4`. If it doesn't, the video needs the account's cookies after
+   all, which is a code change. The `location` should be a plain `video.twimg.com` path. If any part
+   of it matches your `auth_token` or `ct0` (compare on your own machine, and paste neither
+   anywhere), stop and take the secret down.
+5. A day later, run "Are the account pools working" in `docs/METRICS.md`. `login_recovered` above
+   zero on `x` means it works.
 
 ### How YouTube decides
 
@@ -249,7 +361,8 @@ there is no prompt and the answer defaults to yes. Either way the pool lands on 
 wrangler prints `Success!`. Only the output line naming the Worker shows the mistake, and mbedfx.app
 keeps the old pool. On your own deployment of the generic file, drop the `-c`.
 
-`IG_ACCOUNTS` takes the same command. Twitter entries hold a session pair:
+`IG_ACCOUNTS` takes the same command. Twitter entries hold a session pair, built as in "Getting
+`auth_token` and `ct0`" above:
 
 ```json
 [ { "label": "alt1", "auth_token": "...", "ct0": "..." } ]
@@ -320,6 +433,10 @@ jq . accounts.json    # if this errors, so did the Worker, just quietly
   exported after logging out, or exported from the wrong site, looks like this. `cookieHeaderFor`
   (`src/credentials.ts`) reads the jar the way yt-dlp does, which is looser than a browser: a cookie
   for `instagram.com` reaches `www.instagram.com` even where the export marks it host-only.
+- An `X_ACCOUNTS` entry needs both `auth_token` and `ct0`, each a single run of printable characters
+  with no space or `;` (`twitterSession`, `src/credentials.ts`). If no entry qualifies, the Worker
+  asks X nothing and every gated tweet counts `x`/`login_nojar`. A trailing newline from a copy and
+  paste is the usual cause.
 - yt-dlp rejects a jar whose first line is not `# Netscape HTTP Cookie File`, answering `does not
   look like a Netscape format cookies file` with no other symptom. `_CookieJar.__enter__`
   (`container/server.py`) prepends the line and adds a trailing newline.
@@ -348,19 +465,22 @@ Replace the whole array and push it again. `wrangler secret put` has no partial 
 account means re-pushing every entry, then bumping `META_GENERATION` per "Cached gate verdicts"
 above.
 
-Instagram needs no bump. Its logged-in read keeps nothing past the post cache and its marker, both
-15 minutes, so a new `IG_ACCOUNTS` reaches every gated post within 15 minutes of the push.
+Instagram and X need no bump. Their logged-in reads keep nothing past the post cache and the marker,
+both 15 minutes, so a new `IG_ACCOUNTS` or `X_ACCOUNTS` reaches every gated post within 15 minutes of
+the push.
 
 `pickAccount` (`src/credentials.ts:138`) picks an account at random on each request. Round-robin
 needs state the edge does not share between isolates, and taking the first entry puts the whole load
-on one account. Instagram's logged-in read is the exception: each Worker instance starts at a random
-account and then takes them in turn, skipping one it found dead in the last 15 minutes. It knows a
-dead account by a hash of its cookies held in memory, and that hash goes nowhere else.
+on one account. The Instagram and X logged-in reads are the exception: each Worker instance starts
+at a random account and then takes them in turn, skipping one it found dead in the last 15 minutes
+(on X, also one X withheld media from, or one resting after a rate limit). It knows an account by a
+hash of its cookies held in memory, and that hash goes nowhere else.
 
 `label` is for the operator, to tell one throwaway from another between exports, and it is the only
 field here safe to write down. The runtime never reads it and no counter carries it. The other
 fields never reach a log line, an analytics blob, a cache key, an error body or a card: `count()`
 (`src/analytics.ts`) accepts fixed enum strings only. `pool_unused` records, per platform, that a
-jar was spent and the gate held. Instagram's `login_dead` records that some account died, never which one.
+jar was spent and the gate held. `login_dead` on `ig` and `x` records that some account died, never
+which one.
 Making either per-account would put an account identifier where a log could reach. To find the dead
 one, push the accounts one at a time and watch `login_dead`.
