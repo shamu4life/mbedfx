@@ -235,8 +235,9 @@ what a wrong-typed `width` or `height` becomes.
 ### `sensitive` and `adult`
 
 `adult` is `true` when the post carries an 18+ rating, set by the platform or by the poster through one
-of the platform's flags. That means YouTube's age restriction, Instagram's age gate, Reddit's and
-Lemmy's NSFW flag, X's `possibly_sensitive`, Bluesky's `porn`, `sexual` and `nudity` labels, Imgur's
+of the platform's flags. That means YouTube's age restriction, Instagram's and X's age gates (on a
+post an instance read with a logged-in account), Reddit's and Lemmy's NSFW flag, X's
+`possibly_sensitive`, Bluesky's `porn`, `sexual` and `nudity` labels, Imgur's
 mature flag, PeerTube's NSFW flag, and Twitch's `SexualThemes` and `DrugsIntoxication` labels. The
 other sites publish no such rating, so `adult` is always `false` for them.
 

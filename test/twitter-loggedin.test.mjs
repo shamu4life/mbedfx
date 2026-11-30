@@ -4,7 +4,7 @@ import { readFileSync } from 'node:fs'
 import { handle, liveFetchPost, resetXLoginForTests } from '../src/worker.ts'
 import { twitterSession } from '../src/credentials.ts'
 import { canonicalTweetId, resetGuestToken } from '../src/platforms/twitter/fetch.ts'
-import { fromGuest, twitterLoggedInRead, twitterSessionDead, xAgeVerdict } from '../src/platforms/twitter/normalize.ts'
+import { fromGuest, normalizeTwitter, twitterLoggedInRead, twitterSessionDead, xAgeVerdict } from '../src/platforms/twitter/normalize.ts'
 import { serializePost } from '../src/cache.ts'
 
 /**
@@ -170,16 +170,35 @@ test('a dead session is read off X\'s error CODE or a login redirect, and a rate
   ]) assert.equal(read(a), 'miss', JSON.stringify(a)?.slice(0, 120))
 })
 
-test('WITHHELD IS ITS OWN ANSWER: an Nsfw reason, a tombstone, or the tweet without its media, read off the raw entries', () => {
+test('WITHHELD IS ONLY WHAT IS ABOUT THE ACCOUNT: an Nsfw reason or the age tombstone again; what belongs to one tweet is a card or a miss', () => {
+  /**
+   * REWRITTEN 2026-11-29 after review. This pinned three more answers as withheld: any tombstone, a tweet
+   * with no media of its own, and a video with no mp4. The caller benches an account on withheld, so one
+   * ordinary tweet could take a healthy account out of turn for 15 minutes; review's repro benched the
+   * only account on a text-only tweet, and the next, ordinary gated video got no read at all. The known
+   * gated tweet the post-setup check uses (1884695849596576004) was captured as a quote with no media of
+   * its own. Now only the two answers about the ACCOUNT are withheld, a tweet with no media is a card, and
+   * a video Discord could not play or a tombstone that is not the age gate is a miss, which benches no one.
+   */
   const ref = { p: 'x', id: '1890000000000000002' }
   const read = body => twitterLoggedInRead({ status: 200, redirect: '', body }, ref).kind
   assert.equal(read(guestResult({ __typename: 'TweetUnavailable', reason: 'NsfwViewerHasNoStatedAge' })), 'withheld', 'yt-dlp 2026.11.23 names this one')
   assert.equal(read(guestResult({ __typename: 'TweetUnavailable', reason: 'NsfwLoggedOut' })), 'withheld')
-  assert.equal(read(BLURRED), 'withheld', 'the same tombstone a guest gets, now given to the account')
-  assert.equal(read(answerFor(ref.id, r => { delete r.legacy.extended_entities })), 'withheld', 'the tweet without its media')
-  assert.equal(read(answerFor(ref.id, r => { r.legacy.extended_entities.media[0].video_info.variants = r.legacy.extended_entities.media[0].video_info.variants.filter(v => v.content_type !== 'video/mp4') })),
-    'withheld', 'a video with only its HLS playlist is not a video Discord can play, and mediaFrom would quietly make it a still')
+  assert.equal(read(BLURRED), 'withheld', 'the same age tombstone a guest gets, now given to the account')
   assert.equal(read(answerFor(ref.id)), 'card')
+  assert.equal(read(answerFor(ref.id, r => { delete r.legacy.extended_entities })), 'card',
+    'a gated tweet with no media of its own (text-only, a link card, media removed) is drawn as what X showed')
+  const quoteOnly = JSON.parse(load('twitter-guest-visibility.json'))
+  quoteOnly.data.tweetResult.result.tweet.quoted_status_result = { result: YTDLP_QID.data.tweetResult.result }
+  assert.equal(twitterLoggedInRead({ status: 200, redirect: '', body: JSON.stringify(quoteOnly) }, { p: 'x', id: '1884695849596576004' }).kind, 'card',
+    'the post-setup tweet\'s captured shape (a quote with no media of its own), its quoted tweet given a video')
+  assert.equal(twitterLoggedInRead({ status: 200, redirect: '', body: load('twitter-guest-visibility.json') }, { p: 'x', id: '1884695849596576004' }).kind, 'card',
+    'and as captured, its quoted tweet a tombstone: X showed the text, so the text is drawn')
+  assert.equal(read(answerFor(ref.id, r => { r.legacy.extended_entities.media[0].video_info.variants = r.legacy.extended_entities.media[0].video_info.variants.filter(v => v.content_type !== 'video/mp4') })),
+    'miss', 'a video with only its HLS playlist is not a card (mediaFrom would quietly make it a still), and it blames no account')
+  for (const text of ['This Post is from an account that no longer exists. Learn more', 'This Post is unavailable.', ''])
+    assert.equal(read(guestResult({ __typename: 'TweetTombstone', tombstone: { text: { text } } })), 'miss', `a tombstone that is not the age gate: ${text}`)
+  assert.equal(read(guestResult({ __typename: 'TweetTombstone' })), 'miss')
   // CONTENT FIRST: yt-dlp ignores "Dependency: Unspecified" beside a good answer, and so does this.
   const withNoise = JSON.parse(answerFor(ref.id))
   withNoise.errors = [{ code: 32, message: 'Dependency: Unspecified' }]
@@ -205,6 +224,28 @@ test('the logged-in answer\'s author is on user.legacy for yt-dlp\'s qid, and th
   const guest = JSON.parse(load('twitter-guest-tweet.json'))
   guest.data.tweetResult.result.core.user_results.result.legacy.screen_name = 'not_this_one'
   assert.equal(fromGuest(guest, { p: 'x', id: '20' }).author.handle, 'jack')
+})
+
+test('THE GUEST PATH GETS THE SAME FALLBACK: a guest answer with its author only on user.legacy is no longer authorless', () => {
+  /**
+   * buildGuest is shared, so the user.legacy fallback runs on every guest-path tweet too, not only on the
+   * logged-in read. Before 2026-11-29 a guest answer in that shape drew a card named by nobody, linked to
+   * /i/status/{id}; now it gets its author. Pinned through normalizeTwitter with source `guest`, the entry
+   * the worker calls for a guest answer, so the change is visible as a guest-path change. A guest answer
+   * that carries `user.core` is unchanged (the test above).
+   */
+  const guest = JSON.parse(load('twitter-guest-tweet.json'))
+  const user = guest.data.tweetResult.result.core.user_results.result
+  delete user.core
+  delete user.avatar
+  user.legacy.screen_name = 'jack'
+  user.legacy.name = 'jack (legacy)'
+  user.legacy.profile_image_url_https = 'https://pbs.twimg.com/profile_images/1/legacy_normal.jpg'
+  const post = normalizeTwitter({ source: 'guest', data: guest }, { p: 'x', id: '20' })
+  assert.equal(post.author.handle, 'jack')
+  assert.equal(post.author.name, 'jack (legacy)')
+  assert.equal(post.author.avatar, 'https://pbs.twimg.com/profile_images/1/legacy_normal.jpg')
+  assert.equal(post.canonical, 'https://x.com/jack/status/20')
 })
 
 test('twitterSession makes the two header values from an entry, and refuses a value a header could not carry', () => {
@@ -360,12 +401,14 @@ test('WITHHELD FROM THE ACCOUNT: the 🔞 card, login_withheld (not dead, not a 
    * UNMEASURED: X may keep adult media from an account that is logged in and alive (no stated age, the
    * sensitive-media setting off, an unverified age, a country). Whatever the reason it is the account's, so
    * the next gated tweet would be withheld from it too, and benching hands that tweet to the rest of the pool.
+   *
+   * REWRITTEN 2026-11-29 after review: two of the four variants this ran (the tweet without its media, and a
+   * video with no mp4) belong to the tweet, not the account. They moved to the next test, which pins that
+   * they bench no one.
    */
   const variants = [
     ['an Nsfw reason', () => new Response(guestResult({ __typename: 'TweetUnavailable', reason: 'NsfwViewerHasNoStatedAge' }), { status: 200 })],
     ['the age tombstone again', () => new Response(BLURRED, { status: 200 })],
-    ['the tweet without its media', id => new Response(answerFor(id, r => { delete r.legacy.extended_entities }), { status: 200 })],
-    ['a video with no mp4', id => new Response(answerFor(id, r => { for (const m of r.legacy.extended_entities.media) m.video_info.variants = [] }), { status: 200 })],
   ]
   let n = 0
   for (const [what, answer] of variants) {
@@ -400,6 +443,73 @@ test('WITHHELD FROM THE ACCOUNT: the 🔞 card, login_withheld (not dead, not a 
   assert.ok(!xOutcomes(env).includes('login_dead'), 'and never called dead: it works, its settings do not')
 })
 
+test('WHAT BELONGS TO ONE TWEET BENCHES NO ONE: a text-only gated tweet is a card, an unplayable video or another tombstone a miss, and the only account reads the next tweet', async () => {
+  /**
+   * Review's repro (2026-11-29), with one account: a gated tweet whose logged-in answer had no media benched
+   * the account, and the next ordinary gated video a minute later got no read and the 🔞 card. Each case
+   * here is followed by an ordinary gated video read by the same, only account.
+   */
+  const cases = [
+    ['a text-only tweet', id => answerFor(id, r => { delete r.legacy.extended_entities; r.legacy.entities.media = [] }), true, 'login_recovered'],
+    ['a video with no mp4', id => answerFor(id, r => { for (const m of r.legacy.extended_entities.media) m.video_info.variants = [] }), false, 'login_miss'],
+    ['a tombstone that is not the age gate', () => guestResult({ __typename: 'TweetTombstone', tombstone: { text: { text: 'This Post is from an account that no longer exists. Learn more' } } }), false, 'login_miss'],
+  ]
+  let n = 0
+  for (const [what, body, drawn, outcome] of cases) {
+    resetXLoginForTests()
+    const env = envWith({ X_ACCOUNTS: pool(acct('ONE')) })
+    const odd = `18900000000000006${String(n++).padStart(2, '0')}`
+    const next = `18900000000000006${String(n++).padStart(2, '0')}`
+    const clock = frozenClock()
+    try {
+      const r1 = stubX({ login: () => new Response(body(odd), { status: 200 }) })
+      try {
+        const post = await liveFetchPost({ p: 'x', id: odd }, env, 'discord')
+        assert.equal(!!post, drawn, `${what}: ${drawn ? 'a card' : 'the 🔞 card'}`)
+        if (post) {
+          assert.equal(post.adult, true, `${what}: rated 18+`)
+          assert.equal(post.media.length, 0, `${what}: drawn as X showed it, with no media`)
+        }
+        assert.equal(r1.logins().length, 1)
+      } finally { r1() }
+      clock.step(61_000)
+      const r2 = stubX({ login: ok(next) })
+      try {
+        assert.ok(await liveFetchPost({ p: 'x', id: next }, env, 'discord'), `${what}: the next gated tweet still gets the account`)
+        assert.equal(r2.logins().length, 1)
+      } finally { r2() }
+    } finally { clock.restore() }
+    const got = xOutcomes(env)
+    assert.ok(got.includes(outcome), `${what}: ${JSON.stringify(got)}`)
+    assert.ok(!got.includes('login_withheld') && !got.includes('login_benched') && !got.includes('login_dead'), `${what}: ${JSON.stringify(got)}`)
+  }
+})
+
+test('EVERY ACCOUNT BENCHED OR RESTING IS ITS OWN POINT: login_benched beside pool_unused, and no read', async () => {
+  /**
+   * Review (2026-11-29): with every account out of turn the read returned with no point at all, so
+   * `x`/pool_unused rose alone and nothing said why. Instagram leaves that case to its METRICS.md row;
+   * X counts it.
+   */
+  resetXLoginForTests()
+  const env = envWith({ X_ACCOUNTS: pool(acct('B')) })
+  const clock = frozenClock()
+  try {
+    const r1 = stubX({ login: unauthenticated })
+    try { await liveFetchPost({ p: 'x', id: '1890000000000000651' }, env, 'discord') } finally { r1() }
+    clock.step(61_000)
+    const r2 = stubX({ login: ok('1890000000000000652') })
+    const report = {}
+    try {
+      assert.equal(await liveFetchPost({ p: 'x', id: '1890000000000000652' }, env, 'discord', report), null)
+      assert.equal(r2.logins().length, 0, 'the only account is benched, so X is not asked')
+      assert.equal(report.reason, 'age_restricted')
+    } finally { r2() }
+  } finally { clock.restore() }
+  assert.deepEqual(xOutcomes(env).filter(o => o.startsWith('login_')), ['login_dead', 'login_benched'])
+  assert.equal(xOutcomes(env).filter(o => o === 'pool_unused').length, 2, 'both 🔞 cards still count pool_unused')
+})
+
 test('A RATE LIMIT IS A REST, NOT A DEATH: a 429 or remaining 0 parks the account until X\'s reset, at most 15 minutes', async () => {
   /**
    * twscrape's rule (queue_client.py `_check_rep`): remaining 0 with a reset, or a 429, locks the account
@@ -426,6 +536,8 @@ test('A RATE LIMIT IS A REST, NOT A DEATH: a 429 or remaining 0 parks the accoun
     clock.step(61_000)
     assert.equal(await once('1890000000000000602', ok('1890000000000000602')), null, 'inside the reset: no read')
     assert.equal(reads, 1)
+    assert.deepEqual(xOutcomes(env).filter(o => o.startsWith('login_')), ['login_miss', 'login_benched'],
+      'and the read that was due says why it was not made')
     clock.step(300_000)
     assert.ok(await once('1890000000000000603', ok('1890000000000000603')), 'after the reset: read again')
     assert.equal(reads, 2)

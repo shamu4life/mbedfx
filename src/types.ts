@@ -612,8 +612,9 @@ export type Post = {
   sensitive: boolean
   /**
    * THE POST CARRIES AN 18+ RATING, set by the platform or by the poster through the platform's own flag:
-   * YouTube's age restriction, Instagram's age gate, Reddit's and Lemmy's NSFW flag, X's
-   * possibly_sensitive, Bluesky's porn, sexual and nudity labels, Imgur's mature flag, PeerTube's NSFW
+   * YouTube's age restriction, Instagram's and X's age gates (on a post a logged-in read drew), Reddit's
+   * and Lemmy's NSFW flag, X's possibly_sensitive, Bluesky's porn, sexual and nudity labels, Imgur's
+   * mature flag, PeerTube's NSFW
    * flag, Twitch's sexual-themes and drugs labels. Each normalizer that reads one sets this. Only Bluesky
    * can set `sensitive` beside it, for a post that also carries graphic-media.
    *

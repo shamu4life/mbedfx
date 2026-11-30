@@ -579,15 +579,19 @@ async function igLoginOnce(
  *
  * BENCHED FOR POST_TTL in this isolate, keyed on jarTag of the Cookie header and held only in memory:
  *   - a DEAD session (twitterSessionDead: codes 32, 64, 326, or a login redirect), counted `login_dead`.
- *   - a WITHHELD answer, counted `login_withheld`. The account is alive, but what X withheld it for is
- *     the account's own (its stated age, its sensitive-media setting, its country), so the next gated
+ *   - a WITHHELD answer, counted `login_withheld`: an `Nsfw…` reason or X's age tombstone again, the two
+ *     answers that are about the ACCOUNT (twitterLoggedInRead). The account is alive, but what X withheld
+ *     it for is its own (its stated age, its sensitive-media setting, its country), so the next gated
  *     tweet would most likely be withheld from it too. Benching hands that tweet to the rest of the
  *     pool; with two accounts and one of them withheld, not benching would fail every other gated tweet.
- * A miss is not benched: nothing in it blames the account.
+ * A miss is not benched: nothing in it blames the account. That includes everything that belongs to one
+ * TWEET (a video with no mp4, any other tombstone), which the first version benched for, so that one
+ * odd tweet could take the only account out of turn (review, 2026-11-29).
  *
  * COUNTED HERE (analytics.ts): login_recovered, login_withheld, login_dead or login_miss once per read
- * made; login_capped, login_late or login_nojar when a read was due and not made. A memo, in-flight or
- * marker hit counts nothing. The x arm counts the 🔞 card's own counters only when this returns null.
+ * made; login_capped, login_late, login_nojar or login_benched when a read was due and not made. A memo,
+ * in-flight or marker hit counts nothing. The x arm counts the 🔞 card's own counters only when this
+ * returns null.
  */
 const X_LOGIN_BENCH_MS = POST_TTL * 1000
 const X_LOGIN_MEMO_MS = POST_TTL * 1000
@@ -648,7 +652,13 @@ async function xLoginOnce(
     return null
   }
   const live = sessions.filter(s => (xLoginBench.get(jarTag(s.cookie)) ?? 0) <= now)
-  if (!live.length) return null
+  if (!live.length) {
+    // Every account is benched (dead or withheld) or resting after a rate limit, in this isolate. Its own
+    // point, so `x`/pool_unused never rises alone with nothing beside it to say why; the ig arm leaves
+    // that case to its METRICS.md row instead.
+    count(env, 'x', 'login_benched', client)
+    return null
+  }
   const left = byMs - now
   if (!(left >= X_LOGIN_MIN_MS)) {
     count(env, 'x', 'login_late', client)
@@ -1139,10 +1149,11 @@ export async function liveFetchPost(
           if (report) report.reason = got.reason
           /**
            * THE POOL WAS DUE AND THE WALL HELD. Since the logged-in read exists this counts the 🔞 card
-           * served after X's own age verdict while X_ACCOUNTS holds a usable account, so it falls as the
-           * pool works, and the `login_*` outcomes (counted inside xLoggedIn) say why it did not. With no
-           * read made and none due (the memo or the marker says this tweet was read in the last POST_TTL,
-           * or every account is benched or resting) it is the only point.
+           * served after X's own age verdict while X_ACCOUNTS holds an entry with both auth_token and ct0
+           * (header-safe or not: a pair a header could not carry counts here and as `login_nojar`), so it
+           * falls as the pool works, and the `login_*` outcomes (counted inside xLoggedIn) say why it did
+           * not. With no read made and none due (the memo or the marker says this tweet was read in the
+           * last POST_TTL) it is the only point; every account benched or resting adds `login_benched`.
            *
            * REWRITTEN 2026-11-29. Until then it counted every 🔞 and 🔒 card with a pool set, because
            * fetchTwitter called the empty seam on both gates and the count measured the staging gap.

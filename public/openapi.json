@@ -348,7 +348,7 @@
           },
           "adult": {
             "type": "boolean",
-            "description": "`true` when the post carries an 18+ rating, set by the platform or by the poster through one of the platform's flags: YouTube's age restriction, Instagram's age gate, Reddit's and Lemmy's NSFW, X's `possibly_sensitive`, Bluesky's porn, sexual and nudity labels, Imgur's mature flag, PeerTube's NSFW, Twitch's sexual-themes and drugs labels. `sensitive` is also `true` for these. Added 2026-11-29, when the cards stopped labelling adult-rated posts."
+            "description": "`true` when the post carries an 18+ rating, set by the platform or by the poster through one of the platform's flags: YouTube's age restriction, Instagram's and X's age gates (on a post an instance read with a logged-in account), Reddit's and Lemmy's NSFW, X's `possibly_sensitive`, Bluesky's porn, sexual and nudity labels, Imgur's mature flag, PeerTube's NSFW, Twitch's sexual-themes and drugs labels. `sensitive` is also `true` for these. Added 2026-11-29, when the cards stopped labelling adult-rated posts."
           },
           "spoiler": {
             "type": "boolean",

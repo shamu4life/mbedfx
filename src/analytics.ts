@@ -96,19 +96,25 @@ export type Outcome2 =
   //
   // X'S LOGGED-IN READ (xLoggedIn in worker.ts, since 2026-11-29) writes the same six names on `x`, with
   // the same bounds. It is due only on a tweet X itself called age-restricted (xAgeVerdict: its "Age-
-  // restricted adult content" tombstone, or NsfwLoggedOut), with a usable account in X_ACCOUNTS. On `x`:
+  // restricted adult content" tombstone, or NsfwLoggedOut), with an X_ACCOUNTS entry holding both
+  // auth_token and ct0. On `x`:
+  //   login_recovered  the tweet was drawn as an ordinary card, with or without media of its own.
   //   login_dead       X said the session is gone: error code 32 ("Could not authenticate you"), 64
   //                    (suspended), 326 (locked), or a redirect to its login page (twitterSessionDead).
-  //   login_miss       a timeout, a 429, an HTML page, a 404, an answer about another tweet, junk.
+  //   login_miss       a timeout, a 429, an HTML page, a 404, an answer about another tweet, junk, and
+  //                    what belongs to the tweet: a video with no mp4, any tombstone but the age one.
   //   login_nojar      no X_ACCOUNTS entry holds both auth_token and ct0 in a header-safe form.
-  // and one name only `x` writes, because only X was found to have this answer:
-  //   login_withheld   X answered for the account and still kept the media from it: a TweetUnavailable
-  //                    `Nsfw…` reason (yt-dlp names NsfwViewerHasNoStatedAge), a tombstone, or the
-  //                    tweet without its media. The account works; its age or sensitive-media setting
-  //                    (or its country) does not. Fix the account, not the secret. It is benched in the
-  //                    isolate like a dead one, so the rest of the pool takes the next tweet.
+  // and two names only `x` writes, because only X was found to have these answers:
+  //   login_withheld   X answered the account with its age gate again: a TweetUnavailable `Nsfw…`
+  //                    reason (yt-dlp names NsfwViewerHasNoStatedAge) or the age tombstone. The account
+  //                    works; its age or sensitive-media setting (or its country) does not. Fix the
+  //                    account, not the secret. It is benched in the isolate like a dead one, so the
+  //                    rest of the pool takes the next tweet.
+  //   login_benched    a read was due and every account was benched (dead or withheld) or resting after
+  //                    a rate limit, in this isolate, so none was made. Without it `pool_unused` would
+  //                    rise with nothing beside it to say why.
   | 'login_recovered' | 'login_dead' | 'login_miss' | 'login_capped' | 'login_late' | 'login_nojar'
-  | 'login_withheld'
+  | 'login_withheld' | 'login_benched'
   // HOW MANY REDIRECTS TIKTOK PUTS BETWEEN DISCORD AND THE BYTES, counted because the answer went
   // wrong silently and stayed wrong for three weeks.
   //
