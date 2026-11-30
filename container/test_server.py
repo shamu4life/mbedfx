@@ -582,7 +582,7 @@ class MetaFormatSelected(unittest.TestCase):
             self.assertIs(srv._format_selected(bad), False, f"{bad!r}")
 
 
-REDDIT_MASTER ="https://v.redd.it/muy8yipuynid1/HLSPlaylist.m3u8"
+REDDIT_MASTER = "https://v.redd.it/muy8yipuynid1/HLSPlaylist.m3u8"
 
 # Lines from `ffmpeg -hide_banner -h demuxer=hls`, trimmed (other options and the long default lists
 # cut): the first from a 7.1.5 built from Debian's source, the second from Ubuntu's 6.1.1-3ubuntu5.

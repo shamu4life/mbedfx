@@ -255,11 +255,13 @@ export const YT_PROMISE_MAX_SECONDS = 240
  * amount of waiting could produce, and it froze that card.
  *
  * SINCE 2026-11-29 `gated` MEANS WALLED (normalize.ts ytWalled), so an age-restricted video the account
- * jar plays carries no flag and is promisable like any other. Left that way on purpose: its record says
- * a logged-in extract selected a format, and the mux sends a jar from the same pool, so the promise is
- * as keepable as an ordinary video's. The ordinary risk is the large one, and it is why YT_PROMISE is
- * off in production. A pool with one dead account among live ones adds a smaller risk on top: the
- * meta call and the mux pick accounts independently.
+ * jar plays carries no flag and is promisable like any other. Left that way while YT_PROMISE is off in
+ * production, and NOT because the promise is as safe as an ordinary video's (corrected in review,
+ * 2026-11-29). Its record says a logged-in extract selected a format, which holds only while the jar
+ * still works: `formatSelected: true` is believed for 30 days, jarAvailable checks that a jar is
+ * configured rather than that it works, and in a pool mixing live and dead accounts the meta call and
+ * the mux pick accounts independently. Each of those is a promise frozen dead in a Discord message.
+ * Before turning YT_PROMISE on, refuse an age-restricted entry here until its mux is in R2.
  */
 export function promisable(
   m: { live?: true; gated?: true; duration?: number } | null | undefined,

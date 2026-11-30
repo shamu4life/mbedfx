@@ -3,6 +3,7 @@ import assert from 'node:assert/strict'
 import { handle, liveFetchPost, metaCacheKey } from '../src/worker.ts'
 import { refKey } from '../src/refkey.ts'
 import { encodeStatusId } from '../src/statusid.ts'
+import { cacheUrl, postCacheKey } from '../src/cache.ts'
 import { AGE_NOTE, normalizeYouTube, withAgeNote, ytWalled } from '../src/platforms/youtube/normalize.ts'
 
 /**
@@ -66,7 +67,7 @@ const collectingCtx = () => {
 }
 const fakeCache = () => {
   const m = new Map()
-  return { async match(k) { const v = m.get(k); return v ? v.clone() : undefined }, async put(k, v) { m.set(k, v.clone()) } }
+  return { size: () => m.size, async match(k) { const v = m.get(k); return v ? v.clone() : undefined }, async put(k, v) { m.set(k, v.clone()) } }
 }
 function fakeR2(seed = {}) {
   const store = new Map(Object.entries(seed).map(([k, v]) => [k, { text: v, uploaded: new Date() }]))
@@ -398,5 +399,189 @@ test('A COOKIE-FREE SELECTION IS NOT THE JAR PLAYING, even on a deployment that 
   } finally { Math.random = realRandom }
   assert.equal('cookies' in res.metaCalls()[0], false, 'precondition: this extract carried no jar')
   assert.match(j.content, /Sign-in required/, 'an unjarred selection does not take the note off')
-  assert.equal(r2.stored(metaCacheKey(ref)).jarred, undefined)
+  // REWRITTEN 2026-11-29 (review): this asserted a stored record with no `jarred`. That record's gate
+  // is still open while a jar is configured, so it is no longer written at all (ytPersistable), and
+  // the next view asks again, likely with the jar.
+  assert.equal(r2.stored(metaCacheKey(ref)), undefined, 'an open-gate answer is not stored')
+})
+
+// ── Review of 2026-11-29: a pending jar verdict must not cost the card what it already knows, and a
+// wall nobody has measured is provisional. Each reproduced offline against the real handle().
+
+/** A resolver whose meta calls wait until the test releases them, so a "slow" container is exact. */
+function heldResolver(meta) {
+  const held = []
+  const bodies = []
+  return {
+    bodies,
+    metaCalls: () => bodies.filter(b => b.meta === true),
+    release: () => { for (const r of held.splice(0)) r(Response.json(meta)) },
+    binding: {
+      getByName: () => ({
+        async fetch(_url, init) {
+          const body = JSON.parse(init.body)
+          bodies.push(body)
+          if (body.meta === true) return new Promise(r => held.push(r))
+          return new Response('MP4', { headers: { 'content-type': 'video/mp4', 'content-length': '3' } })
+        },
+      }),
+    },
+  }
+}
+const apiFor = id => new Request(`https://mbedfx.app/_api/v1?url=${encodeURIComponent(`https://www.youtube.com/watch?v=${id}`)}`)
+const depsWith = (cache, fetchPost) =>
+  ({ cache, fetchPost, resolveShortlink: async () => ({ kind: 'unresolved' }), resolveRedditShare: async () => null })
+
+test('A SLOW JARRED EXTRACT COSTS THE CARD NOTHING IT ALREADY KNEW: the overlay is Innertube\'s, the record is the jar\'s', async () => {
+  /**
+   * THE BLOCKER the review measured with a 5 s container: the activity document took 4040 ms and came
+   * back with no date, no 🔞 note and no [sensitive] marker, and /_api/v1 cached `sensitive: false,
+   * createdAt: null` for 900 s, where main answered in under 40 ms with all three. A cold g18 instance
+   * and a ~5.7 s extraction make that the normal case at deploy. The container here does not answer at
+   * all until released, which is the same race with no clock to tune.
+   */
+  const ref = { p: 'yt', id: 'JARslow0001' }
+  const r2 = fakeR2({ [`mux/${refKey(ref)}/0`]: 'MP4' })
+  const res = heldResolver({ title: 't', timestamp: TS, age_limit: 18, duration: 177, format_selected: true })
+  const env = envWith(res.binding, r2, POOL)
+  const ctx = collectingCtx()
+  innertube = WALLED_INNERTUBE
+  try {
+    // The render's own Innertube call is not what this is about, so the post is built bare, as when
+    // that call was refused, and only youtubeMeta's leg answers.
+    const t0 = Date.now()
+    const j = await (await handle(activity(ref), env, ctx, depsWith(fakeCache(), async () => fetched(ref)))).json()
+    const activityMs = Date.now() - t0
+    assert.ok(activityMs < 2000, `the activity document does not wait for the jar (${activityMs} ms)`)
+    assert.match(j.content, /Sign-in required/, 'the note, from the cookie-free label')
+    assert.match(j.content, /\[sensitive\]/, 'the marker')
+    assert.ok(j.created_at, 'and the date')
+    assert.equal(res.metaCalls().length, 1, 'the jarred extract is running behind it')
+
+    // A SECOND RENDER JOINS THE SAME EXTRACT (metaOnce) and gets the same overlay, not the deadline.
+    const t1 = Date.now()
+    const api = await handle(apiFor(ref.id), env, ctx, depsWith(fakeCache(), async () => fetched(ref)))
+    const aj = await api.json()
+    const apiMs = Date.now() - t1
+    assert.ok(apiMs < 2000, `a joining render takes the overlay too (${apiMs} ms)`)
+    assert.equal(aj.post.sensitive, true)
+    assert.ok(aj.post.createdAt, 'createdAt is known, not null')
+    assert.match(aj.post.text, /Sign-in required/)
+    assert.equal(aj.pending, true, 'and the answer says it is provisional')
+    assert.equal(api.headers.get('cache-control'), 'no-store', 'so nothing caches the provisional wall')
+    assert.equal(res.metaCalls().length, 1, 'joined, not dispatched again')
+    assert.equal(r2.stored(metaCacheKey(ref)), undefined, 'nothing is stored before the jar answers')
+  } finally { innertube = null }
+
+  res.release()
+  await ctx.settle()
+  const rec = r2.stored(metaCacheKey(ref))
+  assert.equal(rec.jarred, true, 'the jar\'s answer is the record that is kept')
+  assert.equal(rec.formatSelected, true)
+})
+
+test('A STORED RECORD WITH AN OPEN GATE IS OVERLAID AT ONCE, and the jar is asked behind the response', async () => {
+  /**
+   * Finding 4 of the review, on the activity seam: the record's date, description and label were good
+   * and only its gate was in doubt, so the render overlays them now instead of waiting on the jar.
+   */
+  const ref = { p: 'yt', id: 'JARslow0002' }
+  const r2 = fakeR2({ [metaCacheKey(ref)]: JSON.stringify({ ...REC, jarred: true }), [`mux/${refKey(ref)}/0`]: 'MP4' })
+  const res = heldResolver({ title: 't', timestamp: TS, age_limit: 18, duration: 177, format_selected: true })
+  const ctx = collectingCtx()
+  const t0 = Date.now()
+  const j = await (await handle(activity(ref), envWith(res.binding, r2, POOL), ctx, depsWith(fakeCache(), async () => fetched(ref)))).json()
+  assert.ok(Date.now() - t0 < 2000, 'no wait on the held container')
+  assert.ok(j.created_at, 'the record\'s date')
+  assert.match(j.content, /Sign-in required/, 'and its label, still walled: the gate is unmeasured')
+  assert.equal(res.metaCalls().length, 1, 'the open gate sent the jar')
+  res.release()
+  await ctx.settle()
+  assert.equal(r2.stored(metaCacheKey(ref)).formatSelected, true, 'and its verdict replaced the record')
+})
+
+test('A WALL THE JAR HAS NOT MEASURED IS PROVISIONAL: uncached, so the paste after the verdict plays', async () => {
+  /**
+   * Finding 2 of the review. The first paste is built before the jarred extract answers, from
+   * Innertube's cookie-free label, so it is walled; that much cannot be helped on paste one. What can:
+   * the walled Post went into the post cache and its card into the response cache for 900 s each, so
+   * paste two showed the note too although the record already said the jar plays. The Post here is
+   * built by the real platform arm with Innertube answering the age wall, the case the
+   * container-write test above (built bare) does not cover.
+   */
+  const ref = { p: 'yt', id: 'JARcold0001' }
+  const r2 = fakeR2({ [`mux/${refKey(ref)}/0`]: 'MP4' })
+  const res = fakeResolver({ title: 't', timestamp: TS, age_limit: 18, duration: 177, format_selected: true })
+  const env = envWith(res.binding, r2, POOL)
+  const cache = fakeCache()
+  innertube = WALLED_INNERTUBE
+  try {
+    const ctx1 = collectingCtx()
+    const j1 = await (await handle(activity(ref), env, ctx1, depsWith(cache, liveFetchPost))).json()
+    await ctx1.settle()
+    assert.equal(j1.media_attachments[0].type, 'image', 'paste one: walled, the verdict was not in yet')
+    assert.match(j1.content, /Sign-in required/)
+    assert.equal(await cache.match(cacheUrl(postCacheKey(ref))), undefined, 'and that provisional Post was not cached')
+    assert.equal(r2.stored(metaCacheKey(ref))?.formatSelected, true, 'while the jar\'s verdict landed in R2')
+
+    const ctx2 = collectingCtx()
+    const j2 = await (await handle(activity(ref), env, ctx2, depsWith(cache, liveFetchPost))).json()
+    await ctx2.settle()
+    assert.equal(j2.media_attachments[0].type, 'video', 'paste two plays')
+    assert.doesNotMatch(j2.content, /Sign-in required/)
+
+    // The head and /_api/v1 on cold ids: neither caches the provisional wall.
+    const ref2 = { p: 'yt', id: 'JARcold0002' }
+    const env2 = envWith(fakeResolver({ title: 't', timestamp: TS, age_limit: 18, format_selected: true }).binding,
+      fakeR2({ [`mux/${refKey(ref2)}/0`]: 'MP4' }), POOL)
+    const headCache = fakeCache()
+    const ctx3 = collectingCtx()
+    const html = await (await handle(new Request(`https://mbedfx.app/watch?v=${ref2.id}`, { headers: { 'user-agent': DISCORD } }),
+      env2, ctx3, depsWith(headCache, liveFetchPost))).text()
+    await ctx3.settle()
+    assert.match(html, /Sign-in required/)
+    assert.equal(headCache.size(), 0, 'the head caches neither the Post nor the response')
+    const ref3 = { p: 'yt', id: 'JARcold0003' }
+    const api = await handle(apiFor(ref3.id), envWith(fakeResolver({ title: 't', timestamp: TS, age_limit: 18, format_selected: true }).binding,
+      fakeR2({ [`mux/${refKey(ref3)}/0`]: 'MP4' }), POOL), collectingCtx(), depsWith(fakeCache(), liveFetchPost))
+    assert.equal(api.headers.get('cache-control'), 'no-store', '/_api/v1 does not cache it either')
+    assert.equal((await api.json()).pending, true)
+  } finally { innertube = null }
+
+  // THE CONTROL: a MEASURED wall is a final answer and caches exactly as before.
+  const ref4 = { p: 'yt', id: 'JARcold0004' }
+  const api4 = await handle(apiFor(ref4.id), envWith(fakeResolver({}).binding,
+    fakeR2({ [metaCacheKey(ref4)]: JSON.stringify({ ...REC, jarred: true, formatSelected: false }), [`mux/${refKey(ref4)}/0`]: 'MP4' }), POOL),
+    collectingCtx(), depsWith(fakeCache(), liveFetchPost))
+  assert.match(api4.headers.get('cache-control'), /max-age=/, 'a measured wall caches')
+  assert.equal((await api4.json()).pending, false)
+})
+
+test('A COOKIE-FREE ANSWER THE CONTAINER COULD NOT BEAT IS RETURNED BUT NOT STORED while a jar is configured', async () => {
+  /**
+   * Finding 5 of the review: metaWork stored resolveYouTubeMeta's fallback, an Innertube wall the next
+   * read would reopen anyway, and that write could land after another isolate's jarred one and replace
+   * it. The container here fails outright, so the fallback is the result.
+   */
+  const run = async (id, secrets) => {
+    const ref = { p: 'yt', id }
+    const r2 = fakeR2({ [`mux/${refKey(ref)}/0`]: 'MP4' })
+    const binding = { getByName: () => ({ async fetch(_u, init) {
+      if (JSON.parse(init.body).meta === true) return new Response('{"error":"meta failed"}', { status: 502 })
+      return new Response('MP4', { headers: { 'content-type': 'video/mp4', 'content-length': '3' } })
+    } }) }
+    const ctx = collectingCtx()
+    innertube = WALLED_INNERTUBE
+    let j
+    try {
+      j = await (await handle(activity(ref), envWith(binding, r2, secrets), ctx, depsWith(fakeCache(), async () => fetched(ref)))).json()
+      await ctx.settle()
+    } finally { innertube = null }
+    return { j, rec: r2.stored(metaCacheKey(ref)) }
+  }
+  const jar = await run('JARfall0001', POOL)
+  assert.match(jar.j.content, /Sign-in required/, 'the render still gets the cookie-free facts')
+  assert.equal(jar.rec, undefined, 'but they are not written while a jar could still answer')
+  const none = await run('JARfall0002', {})
+  assert.equal(none.rec?.ageLimit, 18, 'the control: with no pool the answer is stored, as before')
 })
