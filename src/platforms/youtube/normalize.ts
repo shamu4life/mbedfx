@@ -369,9 +369,18 @@ export function withLengthNote(post: Post, duration: unknown, maxSeconds: number
   return { ...base, text: cur ? `${LENGTH_NOTE}\n\n${cur}` : LENGTH_NOTE }
 }
 
-export function withAgeNote(post: Post, ageLimit: unknown): Post {
+/**
+ * `jarPlays` (2026-11-29) IS THE ONE CASE WHERE THE NOTE IS LEFT OFF AN AGE-RESTRICTED VIDEO: the
+ * record says a logged-in extract selected a format and a jar is still configured, so the video plays
+ * and "Sign-in required, so no preview here" would be false. `adult` is still set exactly as the note
+ * branch sets it, because the rating is the platform's statement about the content and a jar does not
+ * change it, and `sensitive` is left alone, as the note branch below leaves it. Only an explicit `true`
+ * counts; anything else is today's note. See ytWalled.
+ */
+export function withAgeNote(post: Post, ageLimit: unknown, jarPlays?: unknown): Post {
   if (!post) return post
   if (typeof ageLimit !== 'number' || !Number.isFinite(ageLimit) || ageLimit <= 0) return post
+  if (jarPlays === true) return post.adult === true ? post : { ...post, adult: true }
   const cur = typeof post.text === 'string' ? post.text : ''
   if (cur.includes(AGE_NOTE)) return post
   // `adult`, not `sensitive`, since 2026-11-29: the note explains the missing player, and the rating no
@@ -469,6 +478,30 @@ export function ytAgeRestricted(got: YouTubeFetch): boolean {
 }
 
 /**
+ * IS THE AGE WALL STILL UP FOR US? Age-restricted, and NOT known to play through the account jar.
+ *
+ * THE DEFECT, measured 2026-11-29 on production: with YT_ACCOUNTS set, yt:G0sORVBL4kM's card said
+ * "Sign-in required, so no preview here" while /_media/yt%3AG0sORVBL4kM/0 served a complete 176.54 s
+ * mp4 that the jarred page mux had stored. The gate was `ytAgeRestricted` alone, and yt-dlp reports
+ * `age_limit: 18` logged in or not (container/server.py, _format_selected), so docs/CREDENTIALS.md's
+ * "a filled secret turns them into ordinary cards" could never come true on YouTube.
+ *
+ * `jarPlays` IS THE CONTAINER'S LOGGED-IN EXTRACT DECIDING, read off the stored record in worker.ts
+ * (ytJarPlays): jarred, `formatSelected: true`, and a jar still configured now. Every other state is
+ * the wall exactly as before: a cookie-free extract (Innertube's verdict, a record written before the
+ * field, a deployment with no YT_ACCOUNTS) and a jar that was sent and still selected nothing. So a
+ * deployment that never fills a pool renders byte-for-byte what it did, and a jar that cannot play
+ * leaves today's card. The direction of the default is the point: unmeasured means walled, because a
+ * play button over a slot that answers 503 forever is the 2026-09-12 report this flag exists to stop.
+ *
+ * NOT `adult`. The post's `adult` rating stays on ytAgeRestricted; a jar changes whether we can play
+ * the video, not what the platform says about it.
+ */
+export function ytWalled(got: YouTubeFetch): boolean {
+  return ytAgeRestricted(got) && got?.jarPlays !== true
+}
+
+/**
  * ONLY AN EXPLICIT `true`. The field is three-valued on the fetch (see fetch.ts) and it crosses R2 on
  * the warm-record overlay, so anything else — false, absent, a corrupt record's string — means "not
  * known to be a broadcast", which is the answer that changes nothing.
@@ -496,7 +529,13 @@ export function normalizeYouTube(got: YouTubeFetch, ref: PostRef): Post | null {
   // mux and the promise, and the post-level `adult` flag (`sensitive` until 2026-11-29). This used to
   // be spelled only at the post-level flag below, so the post could say "adult content" while its media
   // entry still advertised a playable video — the two halves of the same fact disagreeing.
+  //
+  // SINCE 2026-11-29 THE ENTRY READS `walled`, A NARROWER FACT, and the disagreement above stays
+  // closed because the two now say different true things: `adult` that the platform rates the video
+  // 18+, `walled` that it is rated AND no logged-in extract has selected a format for it. A video the
+  // jar plays is adult and not walled. A walled one is always adult too.
   const gated = ytAgeRestricted(got)
+  const walled = ytWalled(got)
   const o: Any = got.ok && got.oembed && typeof got.oembed === 'object' ? (got.oembed as Any) : {}
 
   const title = typeof o.title === 'string' && o.title ? o.title : 'YouTube video'
@@ -555,7 +594,7 @@ export function normalizeYouTube(got: YouTubeFetch, ref: PostRef): Post | null {
      * and overwriting it would lose the one thing the reader came for — and it now PREFIXES a
      * description instead of standing alone. withAgeNote composes the same way either way.
      */
-    text: ytAgeRestricted(got) ? AGE_NOTE : ytDesc(got),
+    text: walled ? AGE_NOTE : ytDesc(got),
     createdAt: uploadDate(got),
     // A remux video whose source is the watch PAGE (yt-dlp resolves it in the container). w/h are 0 like
     // every other remux platform — Discord reads the muxed mp4's real dimensions, so a Short plays
@@ -572,10 +611,14 @@ export function normalizeYouTube(got: YouTubeFetch, ref: PostRef): Post | null {
     // route's Promise.all, so a flag set there would arrive too late to refuse anything, which is
     // precisely how the play button survived: the post KNEW it was age-gated (the post-level flag below
     // is computed from the same call) and the one seam that had to act on it never saw the fact.
+    //
+    // `walled`, not `gated`, since 2026-11-29: an age-restricted video the jar plays muxes and is
+    // served like any other. See ytWalled for why anything short of a measured logged-in pick stays
+    // walled. The post-level `adult` below still reads `gated`, the platform's rating.
     media: [{
       kind: 'video', url: canonical, w: 0, h: 0, poster: thumb, posterW, posterH,
       remux: { page: canonical }, ...(live ? { live: true as const } : {}),
-      ...(gated ? { gated: true as const } : {}),
+      ...(walled ? { gated: true as const } : {}),
     }],
     /**
      * COUNTS, from the container's extract. This was hardcoded `{}` until 2026-08-01, and unlike the

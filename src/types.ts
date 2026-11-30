@@ -425,6 +425,12 @@ export type Media = {
    * videos whose uploader allows embedding. PO tokens are irrelevant — they address a different
    * error. See AGE_NOTE in platforms/youtube/normalize.ts.
    *
+   * "WITHOUT A CREDENTIAL" IS THE QUALIFIER THAT MATTERS, corrected 2026-11-29. With YT_ACCOUNTS set the
+   * jarred mux DID play the measured video: production held a complete 176.54 s mp4 for it while this
+   * flag kept refusing it. So the flag is now set only for a WALLED video (normalize.ts ytWalled):
+   * age-restricted and not known to play through the jar. One the jar plays carries no flag at all
+   * and muxes like any other video, while the post stays rated `adult`.
+   *
    * PERSISTED and set by the normalizer, exactly like `live`: it rides the post cache, so the very
    * first render refuses the mux with no container call, and a gate that is lifted is re-fetched at
    * POST_TTL. Carried onto the still by stillOf for the same reason `live` is — a later overlay can

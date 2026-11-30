@@ -141,7 +141,8 @@ export interface FetchReport {
    * answered "nothing here". Such a Post is never cached (loadPost), its card is never response-cached, and the
    * JSON surfaces say `pending`, the same terms as a linked post that missed its budget (linkedFor). Without it,
    * one connection reset cached a crosspost with no media for POST_TTL after Reddit recovered (review,
-   * 2026-10-11). Set by the Reddit arm only (normalize.ts redditIncomplete).
+   * 2026-10-11). Set by the Reddit arm (normalize.ts redditIncomplete), and since 2026-11-29 by the
+   * YouTube arm for an age wall the account jar has not measured yet (see the end of that arm).
    */
   incomplete?: true
 }
@@ -1040,7 +1041,7 @@ export async function liveFetchPost(
       // carrying a date.
       const [got, warm] = await Promise.all([
         fetchYouTube(ref),
-        readCachedMeta<YouTubeMeta>(ref, env, ytMetaTtl, ytMetaUsable(env)),
+        readCachedMeta<YouTubeMeta>(ref, env, ytMetaTtl, ytMetaValid),
       ])
       if (!got.ok) count(env, 'yt', 'assert_fail', client)
       // Bounded exactly as assert_fail is — once per post-cache miss, not once per request. The DATE
@@ -1070,12 +1071,19 @@ export async function liveFetchPost(
        * therefore fire on exactly those on the day a pool is first filled — telling an operator their
        * brand-new accounts are dead, on the strength of an answer that was never asked with a credential,
        * and sending them to rotate throwaways that were fine. What actually makes the record trustworthy
-       * is `ytMetaUsable`, which refuses a gated record that carries no `jarred` flag while a jar is
-       * available: by the time `warm` exists here with a positive `ageLimit` and a pool set, the jar WAS
-       * spent and the wall held. Keep those two facts together — this counter's meaning is that
-       * predicate's, and weakening one silently changes the other.
+       * is `ytGateUnmeasured` (it was `ytMetaUsable` until 2026-11-29, which refused such a record
+       * outright): a gated record no logged-in extract measured is not counted, so by the time this
+       * fires with a jar available, the jar WAS spent and the wall held. Keep those two facts together:
+       * this counter's meaning is that predicate's, and weakening one silently changes the other.
+       *
+       * `!ytJarPlays(warm, env)`, 2026-11-29: a gated record now says whether the jarred extract selected
+       * a format, and when it did the pool WORKED. Counting that as `pool_unused` would tell an operator
+       * to rotate the one account that is playing their age-restricted videos. What is left is the
+       * signal this counter was always described as: the jar went out and the extract still found
+       * nothing to download.
        */
-      if (typeof warm?.ageLimit === 'number' && warm.ageLimit > 0 && poolSetButUnused(env, 'yt')) {
+      if (typeof warm?.ageLimit === 'number' && warm.ageLimit > 0 && poolSetButUnused(env, 'yt')
+        && !ytJarPlays(warm, env) && !ytGateUnmeasured(warm, env)) {
         count(env, 'yt', 'pool_unused', client)
       }
       // THE WARM DATE IS OVERLAID WHETHER OR NOT OEMBED ANSWERED. `got.ok && warm` was the first
@@ -1106,6 +1114,10 @@ export async function liveFetchPost(
             ...got,
             uploadedAt: warm.timestamp ?? got.uploadedAt,
             ageLimit: warm.ageLimit ?? got.ageLimit,
+            // THE RECORD'S GATE VERDICT, read with today's pool (ytJarPlays). Only the record can carry
+            // it: Innertube is cookie-free and extracts no formats, so with no warm record the post is
+            // built walled, which is today's card.
+            jarPlays: ytJarPlays(warm, env),
             description: warm.description ?? got.description,
             /**
              * THE ONE FIELD WHERE THE FETCH WINS AND THE RECORD LOSES, and the inversion is the whole
@@ -1164,14 +1176,33 @@ export async function liveFetchPost(
        * `!warm`: a record that exists is never overwritten — it may be the container's, written with a
        * jar spent on it, and this rung carries no jar (the record's `jarred` flag is what the age gate
        * reads). Fire-and-forget in waitUntil, failure ignored: caching is optional, the answer is not.
+       *
+       * AND NOT A RECORD WHOSE GATE IS STILL OPEN (2026-11-29). With a jar configured, a cookie-free
+       * age-restricted answer is one ytGateUnmeasured reopens, so writing it buys nothing, and it costs
+       * something: `!warm` is also true while a jarred extract is in flight, and this write landing
+       * after that one would replace the record that measured the gate with one that cannot.
+       * metaWork applies the same rule to resolveYouTubeMeta's fallback (ytPersistable).
        */
       if (!warm && env.MEDIA_CACHE && got.uploadedAt !== undefined) {
         const rec = innertubeRecord(got)
-        if (rec) {
+        if (rec && ytPersistable(env)(rec)) {
           const cache = env.MEDIA_CACHE
           const put = Promise.resolve().then(() => cache.put(metaCacheKey(ref), JSON.stringify(rec))).then(() => undefined, () => undefined)
           if (ctx) ctx.waitUntil(put)
         }
+      }
+      /**
+       * A WALL NOBODY HAS MEASURED WITH THE JAR IS PROVISIONAL, so this Post is kept out of the post
+       * cache and its card out of the response cache (FetchReport.incomplete; /_api/v1 and /_card then
+       * say `pending`). Found in review 2026-11-29 and reproduced offline: on a first paste the record
+       * is not there yet, so the Post is built walled from Innertube's cookie-free label, the jarred
+       * extract lands a few seconds later saying the jar plays, and without this the walled Post and
+       * its "Sign-in required" card were served from cache for POST_TTL and RESP_TTL (900 s each), and
+       * two pastes in a row showed the note. A measured wall, or any wall with no jar configured, is a
+       * final answer and caches as before.
+       */
+      if (report && ytPost?.media?.[0]?.gated === true && jarAvailable(env, 'yt') && !ytGateMeasured(warm)) {
+        report.incomplete = true
       }
       // The record's duration first for the reason above; Innertube's is what makes this reachable at
       // all on a COLD paste, which is the only paste that matters.
@@ -2029,7 +2060,7 @@ const RESOLVER_SLOTS = 4
 // the wrong one twice over: it makes an operator's `wrangler secret put` depend on somebody merging a
 // deploy the same day, and it throws away 30 days of perfectly good dates, descriptions and counts for
 // every ungated video to correct the gated few. So the invalidation is CONDITIONAL instead, carried in
-// the record itself — see the `jarred` field and ytMetaUsable. The properties that make that safe: a
+// the record itself — see the `jarred` field and ytGateUnmeasured. The properties that make that safe: a
 // deployment with no pool invalidates NOTHING (so this change is free to merge, and free for every fork
 // that will never set a secret), an absent `jarred` on an older record reads as "not logged in", which
 // is exactly what it was, and a gated record that DID carry a jar is kept. Rotating a dead pool is the
@@ -2128,6 +2159,18 @@ const RESOLVER_SLOTS = 4
 // Discord crawls in that window keeps the label for good, because Discord never re-crawls a message.
 // Adding a generation to postCacheKey to close that window would cold-start every post on every
 // platform at once, an upstream fetch per post, to fix a label that clears itself in half an hour.
+//
+// (no bump, 2026-11-29): META_GENERATION stays g13 although _meta_page's dict gained `format_selected`
+// and the yt record gained `formatSelected`, and the comment above that dict says a dict change bumps
+// both. The test at the head of this log decides instead. What does an old record say? A gated one
+// that is `jarred` used to be read as "logged in, still walled". It never meant that, since yt-dlp
+// reports `age_limit: 18` logged in or not, and under the new reading it means "unknown". That is the
+// case the conditional already handles (ytGateUnmeasured): a gated record with no `formatSelected` keeps
+// its date and description, its gate counts as unmeasured while a jar is available, and one logged-in
+// extract rewrites it. Ungated records say nothing that changed. With no pool configured no gate is
+// reopened, so self-hosts keep their cache and their behaviour. A bump would
+// discard a month of good records on five platforms to re-ask a handful of gated videos one view
+// sooner. RESOLVER_GENERATION does move (g18), because the convergence needs the new field on every answer.
 /**
  * THE CONTAINER-INSTANCE HALF. It names the Durable Objects (`resolver-{gen}-{slot}`) and nothing
  * else. Bumping it costs one cold boot per slot and invalidates NOTHING that is stored.
@@ -2182,8 +2225,16 @@ const RESOLVER_SLOTS = 4
  * Every record is fine. The marker is the `x-mux-variant` header, read back as `stage_times` blob6.
  * Side effect, intended: give-up marks are keyed by this string (muxFailMarkKey), so every 6-hour
  * verdict written under g16 is retired with it.
+ *
+ * g17 -> g18, 2026-11-29, BUMPED WITH THE CHANGE, g15's order. Every record that was right stays right.
+ * _meta_page now reports `format_selected`, and the YouTube age gate waits for it: ytGateUnmeasured
+ * reopens a jarred gated record that lacks the field. An instance still on the old image answers without
+ * it, so every gated video it extracts would stay unmeasured and be extracted again, one container
+ * call per cold view, until that instance idled out, which the g13 and g14 notes say may not happen on
+ * its own. The marker is `metaGate: "format_selected"` in `/_clients`. Give-up marks written under g17
+ * are retired with it, as g17's note says of g16's.
  */
-const RESOLVER_GENERATION = 'g17'
+const RESOLVER_GENERATION = 'g18'
 /**
  * THE STORED-RECORD HALF, pinned at the value the shared string had when it split, so the split
  * itself invalidates nothing. Read by metaCacheKey and by nothing else.
@@ -3426,11 +3477,16 @@ async function readCachedMeta<T>(
  * told apart from a real negative. Nothing is ever an unhandled rejection: metaAttempt attaches the
  * handler synchronously, in the same expression that creates this promise.
  */
-function metaWork<T>(ref: PostRef, env: Env, work: () => Promise<T | null>): Promise<T | null> {
+function metaWork<T>(
+  ref: PostRef, env: Env, work: () => Promise<T | null>, persist: (fresh: T) => boolean = () => true,
+): Promise<T | null> {
   const cache = env.MEDIA_CACHE
   const key = metaCacheKey(ref)
   return work().then(async fresh => {
-    if (fresh && cache) {
+    // `persist` (2026-11-29) lets a caller return an answer without storing it. YouTube's is the one
+    // that uses it: a cookie-free age wall is a fine answer for this render and a bad record to keep
+    // while a jar is configured (ytPersistable). Everyone else stores everything, as before.
+    if (fresh && cache && persist(fresh)) {
       try {
         await cache.put(key, JSON.stringify(fresh))
       } catch { /* cached or not, it is the same answer — see the docstring */ }
@@ -3631,10 +3687,10 @@ function metaDispatchable(key: string): boolean {
  * that would have fixed it was refused.
  */
 function metaAttempt<T>(
-  ref: PostRef, env: Env, failTtlMs: number, work: () => Promise<T | null>,
+  ref: PostRef, env: Env, failTtlMs: number, work: () => Promise<T | null>, persist?: (fresh: T) => boolean,
 ): Promise<T | null> {
   const key = metaCacheKey(ref)
-  return metaOnce(key, () => metaWork(ref, env, work).then(
+  return metaOnce(key, () => metaWork(ref, env, work, persist).then(
     // THE WORK ANSWERED, and a null answer is the extract's own verdict — the page is gone, blocked or
     // unextractable. The only thing that may mark.
     got => {
@@ -3986,10 +4042,24 @@ type YouTubeMeta = {
    *
    * It exists because `ageLimit` is the ONE field here whose correct value depends on the CALLER and
    * not on the video, and the record outlives the deployment that produced it by up to 30 days. See
-   * ytMetaUsable for what is done with it, and the g10 note in the generation log for why this is not
+   * ytGateUnmeasured for what is done with it, and the g10 note in the generation log for why this is not
    * itself a generation bump.
    */
   jarred?: true
+  /**
+   * DID THE CONTAINER EXTRACT THAT WROTE THIS RECORD SELECT A FORMAT? container/server.py's
+   * `format_selected`, added 2026-11-29. Beside `jarred` it is the age gate's verdict: an age-restricted
+   * video plays only when both are true (ytJarPlays). `ageLimit` cannot say it, because yt-dlp reports
+   * 18 logged in or not.
+   *
+   * STORED AS BOTH VALUES, the one field here that breaks the only-when-true rule `jarred` and `isLive`
+   * keep, and on purpose. Absent has to keep meaning "written before this field existed, or by an image
+   * that lacks it", because ytGateUnmeasured reopens a jarred gated record in that state and asks again.
+   * If `false` were stored as absence, every walled video would be re-extracted on every view,
+   * forever, which is the cost the "measured answer" rule in ytGateUnmeasured exists to avoid. The Innertube rung
+   * never sets it: it extracts no formats, so it has no answer to give.
+   */
+  formatSelected?: boolean
   description?: string
   /** Counts, each ABSENT rather than zero when the platform withholds it — see ytCount. */
   views?: number
@@ -4036,8 +4106,9 @@ const ytMetaValid = (j: unknown): boolean =>
   uploadDateFrom((j as YouTubeMeta).timestamp) !== null
 
 /**
- * THE SAME SHAPE CHECK, PLUS "COULD THIS ANSWER HAVE CHANGED SINCE IT WAS WRITTEN" — and it is the
- * READ side of the credential feature rather than a second validator.
+ * IS THIS RECORD'S AGE GATE STILL AN OPEN QUESTION? Age-restricted, a jar configured now, and no
+ * logged-in extract has measured it. The READ side of the credential feature. Until the review of
+ * 2026-11-29 (last paragraph) this was `ytMetaUsable`, a validator that refused the whole record.
  *
  * THE DEFECT, and it is the one a generation bump could not reach. g10 retired every record written
  * before the cookie CODE shipped. It cannot retire the records written after that deploy and before an
@@ -4051,7 +4122,7 @@ const ytMetaValid = (j: unknown): boolean =>
  * the g10 deploy and fill-day.
  *
  * SO THE GATE VERDICT IS TIED TO WHAT PRODUCED IT, which is the rule this project already states about
- * cache keys, applied one level in: a record is invalidated only when it SAYS GATED, was produced
+ * cache keys, applied one level in: a gate is reopened only when the record SAYS GATED, was produced
  * WITHOUT a jar, and a jar is available NOW. All three, because each drops a cost the others do not:
  *   - ungated records (the overwhelming majority) are never touched, so ordinary traffic is unaffected;
  *   - with NO pool configured — every fork, every self-host, this repo until an operator fills a
@@ -4060,22 +4131,86 @@ const ytMetaValid = (j: unknown): boolean =>
  *     answer ("logged in, still walled") rather than an unanswered question. Re-extracting those would
  *     spend a container call per gated video per cold view, forever, to re-learn the same thing.
  *
- * WHY A PREDICATE FACTORY rather than a check at each call site: `readCachedMeta` takes the validator,
- * and there are THREE reads of this record — the platform arm that builds the Post (so every renderer
- * and the post cache see it), `youtubeMeta` on the activity route, and the converter preview's own
- * fallback read. Putting the rule in the validator is what makes all three agree; a check bolted onto
- * one of them is exactly how this codebase got a head fixed and its twin left broken.
+ * THERE ARE THREE READS of this record: the platform arm that builds the Post (so every renderer and
+ * the post cache see it), `youtubeMeta` on the activity route, and the converter preview's own
+ * fallback read. This used to live in the validator so that all three agreed; a check bolted onto one
+ * of them is exactly how this codebase got a head fixed and its twin left broken. They still agree,
+ * now because each reads the gate through ytJarPlays and youtubeMeta is the one that reopens it.
  *
  * ROTATING A DEAD POOL still needs a META_GENERATION bump — a `jarred` record that says gated is
  * trusted, and swapping in working accounts does not make it untrue-looking. That is the documented
  * rotation path and it is unchanged by this. META_GENERATION and not RESOLVER_GENERATION since the
  * 2026-08-29 split: the thing that has to go is the stored verdict, and the instances are innocent.
+ *
+ * A JARRED GATED RECORD WITH NO `formatSelected` IS REFUSED TOO (2026-11-29), and it is the same rule
+ * applied to the next fact the verdict depends on. Until then "jarred and gated" was read as "logged
+ * in, still walled", and it never meant that: yt-dlp reports `age_limit: 18` logged in or not, so a
+ * jar that PLAYS the video wrote the identical record. Measured on production that day: the card for
+ * yt:G0sORVBL4kM said "Sign-in required" while its jarred mux sat complete in R2. Every such record in
+ * R2 was written before the container reported `format_selected`, so none of them can say whether the
+ * jar played. Refusing them while a jar is available sends each one back through one logged-in
+ * extract, which writes the field, and the answer is kept from then on.
+ *
+ * WHY THIS AND NOT A META_GENERATION BUMP, which the generation log's rule ("does a stale record now
+ * say something false?") would otherwise ask for. Under the new reading such a record says "unknown",
+ * and the conditional already turns unknown into a re-extract without touching anything else. The
+ * records it refuses are exactly the gated ones on a deployment with a jar: every ungated record is
+ * kept, and with no pool configured nothing is refused at all, so a self-host with no YT_ACCOUNTS
+ * keeps its whole cache and its exact behaviour. A bump would throw away up to 30 days of good dates,
+ * descriptions and counts on five platforms to re-ask a few videos one view sooner. Same argument as
+ * the `jarred` conditional above, one field further, and the "(no bump)" entry in the generation log
+ * records it.
+ *
+ * IT CONVERGES ONLY IF EVERY CONTAINER ANSWER CARRIES THE FIELD, which is why the container sends
+ * `format_selected: false` rather than omitting it, and why RESOLVER_GENERATION moved to g18 with this
+ * change: an instance still on the old image answers without it, and its record stays unmeasured. That
+ * costs a container call per cold view of a gated video, and it ends when the old instances are gone.
+ *
+ * THE RECORD IS NO LONGER REFUSED, ONLY ITS GATE IS (review of 2026-11-29, reproduced offline). This
+ * was a validator that dropped the whole record, and that was the wrong unit: the date, the
+ * description, the counts and the age label were all good, and only the gate verdict was in doubt.
+ * Refusing them cost the card its date and its 🔞 note every time the jarred re-extract was slower than
+ * the render's budget, which at a deploy (cold g18 instances, ~5.7 s extractions) is most of the time.
+ * So every read now takes the record through ytMetaValid, and this question is asked of it instead:
+ * the gate counts as unmeasured, the card stays walled (ytJarPlays needs a measured `true`), and
+ * youtubeMeta asks the jar in the background while the render overlays what the record already knows.
+ * The three-reads argument above still holds, one level down: all three read the same verdict through
+ * ytJarPlays, so none can trust an unmeasured gate as playable.
  */
-const ytMetaUsable = (env: Env) => (j: unknown): boolean => {
-  if (!ytMetaValid(j)) return false
-  const m = j as YouTubeMeta
-  return !(typeof m.ageLimit === 'number' && m.ageLimit > 0 && !m.jarred && jarAvailable(env, 'yt'))
-}
+const ytGateUnmeasured = (rec: YouTubeMeta | null | undefined, env: Env): boolean =>
+  !!rec && typeof rec.ageLimit === 'number' && rec.ageLimit > 0 && jarAvailable(env, 'yt') && !ytGateMeasured(rec)
+
+/**
+ * WAS THIS RECORD'S AGE GATE MEASURED BY A LOGGED-IN EXTRACT? Jarred, and the extract said either way
+ * whether it selected a format. The Innertube rung never measures it (no cookie, no formats).
+ */
+const ytGateMeasured = (rec: YouTubeMeta | null | undefined): boolean =>
+  rec?.jarred === true && typeof rec.formatSelected === 'boolean'
+
+/**
+ * MAY THIS RECORD BE WRITTEN TO R2? Every record except one whose gate is still open. Such a record
+ * carries nothing the next reader lacks (the open gate sends it back to the jar anyway), and writing it
+ * can land after another isolate's jarred write and replace the one record that measured the gate.
+ * Used by both writers of the yt record: the render path's Innertube persist and metaWork.
+ */
+const ytPersistable = (env: Env) => (rec: YouTubeMeta): boolean => !ytGateUnmeasured(rec, env)
+
+/**
+ * DOES THIS RECORD SAY THE JAR PLAYS THE VIDEO? The value normalizeYouTube reads as `jarPlays`, and the
+ * only way an age-restricted video gets past the gate (normalize.ts, ytWalled).
+ *
+ * ALL THREE, and each guards a different false positive:
+ *   - `jarred`: a cookie-free extract can select a format for an age-restricted video that allows
+ *     embedding (normalize.ts's AGE_NOTE docstring records the `web_embedded` bypass). Playing those
+ *     would change what a deployment with no YT_ACCOUNTS renders, and it must not change.
+ *   - `formatSelected === true`: the logged-in extract found something to download. `false` is a jar
+ *     that was sent and still walled; absent is a record that cannot say (see ytGateUnmeasured).
+ *   - `jarAvailable` NOW: the mux that would serve the video carries a jar only if one is configured.
+ *     A record written by yesterday's pool must not unlock a play button after the pool is emptied,
+ *     because the cookie-free mux behind it would answer 503 forever.
+ */
+const ytJarPlays = (rec: YouTubeMeta | null | undefined, env: Env): boolean =>
+  rec?.jarred === true && rec.formatSelected === true && jarAvailable(env, 'yt')
 
 /**
  * THE UPLOAD INSTANT OUT OF THE CONTAINER'S RAW DICT, in epoch seconds, from EITHER field.
@@ -4422,7 +4557,7 @@ export const YT_MUX_BOT_MS = 4000
  * free: the render path's own Innertube call is refused about half the time from this egress, and
  * without the record that coin is re-flipped on every cold post fetch.
  *
- * NO `jarred`, deliberately, and not an oversight: this rung sends no cookie. ytMetaUsable reads the
+ * NO `jarred`, deliberately, and not an oversight: this rung sends no cookie. ytGateUnmeasured reads the
  * flag's ABSENCE as "the gate verdict on this record is not one a credential has been tried against",
  * which is exactly true here — so an age-gated id still falls through to the container on a
  * deployment that has a pool, and an ungated one is kept. Writing `jarred` here would claim a
@@ -4468,22 +4603,42 @@ function innertubeRecord(q: {
  * container rung is the one that carries a cookie jar, the only thing that can answer an age-gated
  * id, and the one that takes a slot from a pool of four shared by ten platforms.
  */
-async function resolveYouTubeMeta(ref: Extract<PostRef, { p: 'yt' }>, env: Env): Promise<YouTubeMeta | null> {
+async function resolveYouTubeMeta(
+  ref: Extract<PostRef, { p: 'yt' }>, env: Env, early?: (rec: YouTubeMeta) => void,
+): Promise<YouTubeMeta | null> {
   const quick = fetchInnertube(ref.id).then(q => (q ? innertubeRecord(q) : null), () => null)
   const slow = resolveYouTubeMetaFromContainer(ref, env)
   // The container leg's REJECTION is kept, not swallowed: MetaUnusable ("the extract answered with
   // no usable date") is thrown so that metaAttempt does not negatively cache our own rejection as
   // the video's verdict. When no leg produces a record, that rejection is what this function ends
   // with; a plain null is only ever "both legs said no".
+  //
+  // AN INNERTUBE RECORD WITH AN OPEN GATE DOES NOT WIN THE RACE (2026-11-29). On a deployment with a
+  // jar, a cookie-free answer that says age-restricted cannot say whether the jar plays the video, and
+  // it is the fast leg, so it used to land first on every race it entered and the jarred `-J` beside
+  // it, the one answer that can say, was discarded each time. So the race waits for the container,
+  // and this function's result is the record worth KEEPING.
+  //
+  // THE RENDER DOES NOT WAIT WITH IT: `early` hands the Innertube record to youtubeMeta the moment it
+  // lands, and that is what the card overlays. Review of 2026-11-29, reproduced offline with a 5 s
+  // container: without it the activity document took 4040 ms and lost its date, its 🔞 note and its
+  // 18+ rating (then spelled as the [sensitive] marker) to the 4000 ms budget, and /_api/v1 cached
+  // `sensitive: false, createdAt: null` for 900 s, where main answered in 38 ms with all three. A pending jar verdict must not drop facts
+  // the cookie-free answer already has. If the container gives nothing, the Innertube record is the
+  // result after all, and ytPersistable keeps metaWork from storing it. With no jar configured no gate
+  // is open, and the race is exactly what it was.
   return new Promise<YouTubeMeta | null>((resolve, reject) => {
     let left = 2
     let failure: unknown
     let failed = false
+    let fallback: YouTubeMeta | null = null
     const settle = (rec: YouTubeMeta | null) => {
       if (rec) resolve(rec)
-      else if (--left === 0) (failed ? reject(failure) : resolve(null))
+      else if (--left === 0) (fallback ? resolve(fallback) : failed ? reject(failure) : resolve(null))
     }
-    quick.then(settle)
+    quick.then(rec => {
+      if (rec && ytGateUnmeasured(rec, env)) { fallback = rec; early?.(rec); settle(null) } else settle(rec)
+    })
     slow.then(settle, (e: unknown) => { failed = true; failure = e; settle(null) })
   })
 }
@@ -4503,7 +4658,7 @@ async function resolveYouTubeMetaFromContainer(ref: Extract<PostRef, { p: 'yt' }
     // credential crosses the wire and it picks from the pool at RANDOM, so "is a pool set" is not the
     // same question as "did THIS call carry a jar". Reading it back off the body keeps the record's
     // provenance honest without a second copy of the picking logic — and without a second place a
-    // cookie could be handled. See ytMetaUsable for what the flag is for.
+    // cookie could be handled. See ytGateUnmeasured for what the flag is for.
     const body = withCookieJar({ page: ytPageUrl(ref), meta: true }, env, 'yt')
     const jarred = 'cookies' in body
     const r = await resolverStub(resolver, refKey(ref)).fetch('http://media-resolver/resolve', {
@@ -4542,6 +4697,9 @@ async function resolveYouTubeMetaFromContainer(ref: Extract<PostRef, { p: 'yt' }
     // reach the renderer long after the response that produced it is gone.
     const age = j.age_limit
     const ageLimit = typeof age === 'number' && Number.isFinite(age) ? age : undefined
+    // A BOOLEAN OR NOTHING. An image older than the field omits it, and that absence is kept as an
+    // absence so ytGateUnmeasured can tell "this extract could not say" from "it selected nothing".
+    const formatSelected = typeof j.format_selected === 'boolean' ? j.format_selected : undefined
     // The description rides along on the SAME record, and the container has been sending it all
     // along — container/server.py's _meta_page has carried `description` since Facebook needed it.
     // Nothing consumed it here, so every YouTube card has rendered with an empty body since the
@@ -4574,6 +4732,8 @@ async function resolveYouTubeMetaFromContainer(ref: Extract<PostRef, { p: 'yt' }
       // R2 for 30 days to say what its absence says — and would make the two spellings of one state
       // something every reader has to tell apart.
       ...(jarred ? { jarred: true as const } : {}),
+      // BOTH VALUES, unlike `jarred` just above. See the field's docstring on YouTubeMeta.
+      ...(formatSelected === undefined ? {} : { formatSelected }),
       ...(description === undefined ? {} : { description }),
       ...(views === undefined ? {} : { views }),
       ...(likes === undefined ? {} : { likes }),
@@ -4620,17 +4780,50 @@ async function youtubeMeta(
   // call would fetch" test, and a post with a real date was built from a warm record that carried the
   // age flag too — so there is nothing further to overlay. Widening it to also test the note would
   // dispatch a container call on every ordinary video, which is what this gate exists to prevent.
-  if (post?.createdAt instanceof Date && post.createdAt.getTime() !== 0) return null
-  const warm = await readCachedMeta<YouTubeMeta>(ref, env, ytMetaTtl, ytMetaUsable(env))
-  if (warm) return warm
-  if (!youtubeVouched(post) || !metaDispatchable(metaCacheKey(ref))) return null
-  const work = metaAttempt(ref, env, META_FAIL_TTL_MS, () => resolveYouTubeMeta(ref, env))
+  //
+  // ONE EXCEPTION, 2026-11-29: a WALLED post on a deployment with a jar. Its date usually came from
+  // Innertube, which is cookie-free, so "already dated" says nothing about whether the jar plays the
+  // video, and returning here left the jarred `-J` that answers that question unasked for as long as
+  // Innertube kept answering. Measured that day on production: the card for yt:G0sORVBL4kM was dated
+  // and walled while its jarred mux sat complete in R2. Narrow on purpose: ordinary videos never carry
+  // `gated`, and without a jar nothing changes. Once a record has measured the gate the warm read just
+  // below returns it, so a walled video costs one R2 read here and no container call.
+  const walledWithJar = post?.media?.[0]?.gated === true && jarAvailable(env, 'yt')
+  if (post?.createdAt instanceof Date && post.createdAt.getTime() !== 0 && !walledWithJar) return null
+  const warm = await readCachedMeta<YouTubeMeta>(ref, env, ytMetaTtl, ytMetaValid)
+  // A record is the whole answer unless its age gate is still open (ytGateUnmeasured). An open one is
+  // still returned, below, as what this render overlays: its date, label and description are good.
+  if (warm && !ytGateUnmeasured(warm, env)) return warm
+  const key = metaCacheKey(ref)
+  if (!youtubeVouched(post) || !metaDispatchable(key)) return warm
+  const work = metaAttempt(ref, env, META_FAIL_TTL_MS, () => {
+    // THE OVERLAY CHANNEL, published per key so a caller that JOINS this extract (metaOnce hands it
+    // the first caller's promise and never runs this function) can take the Innertube record too.
+    let wake: (rec: YouTubeMeta) => void = () => {}
+    const overlay = new Promise<YouTubeMeta>(r => { wake = r })
+    ytOverlays.set(key, overlay)
+    return resolveYouTubeMeta(ref, env, wake).finally(() => {
+      if (ytOverlays.get(key) === overlay) ytOverlays.delete(key)
+    })
+  }, ytPersistable(env))
   // Kept alive past the response, exactly as settleMux does with a losing mux: a call that misses the
   // deadline still writes, so the next unfurl is free rather than repeating the extract.
   ctx.waitUntil(work)
-  const got = await deadline(work, META_WAIT_API_MS)
+  // WHAT THIS RENDER OVERLAYS IS NOT WHAT GETS KEPT (review, 2026-11-29). An open gate sends the jar
+  // out in `work`, which metaWork persists when it lands; this render takes the facts already known,
+  // the stored record or Innertube's answer, without waiting for that verdict. See resolveYouTubeMeta.
+  if (warm) return warm
+  const overlay = ytOverlays.get(key)
+  const got = await deadline(overlay ? Promise.race([work, overlay]) : work, META_WAIT_API_MS)
   return got ?? null
 }
+
+/**
+ * metaCacheKey -> the cookie-free record a still-running jarred extract has already produced, for the
+ * render that is waiting on it (youtubeMeta). Isolate-local and short-lived like metaInflight: an
+ * entry lives exactly as long as its extract, and the identity check keeps a later extract's entry.
+ */
+const ytOverlays = new Map<string, Promise<YouTubeMeta>>()
 
 /**
  * THE MEMORY CEILING ON THE BUFFERING FALLBACK IN putMuxed. 64 MB, overridable with
@@ -5422,14 +5615,18 @@ async function describeTarget(
    * carries a real date, and there is still a record worth overlaying for the description, the counts
    * and the age note — so dropping it would trade a missing date for missing counts.
    */
+  // AN AGE WALL THE JAR HAS NOT MEASURED YET is a pending answer, the YouTube arm's
+  // FetchReport.incomplete applied to the record this function overlays. That flag covers a Post built
+  // walled; this covers a Post built bare (its Innertube call refused) that the overlay walls, and
+  // without it /_api/v1 cached that provisional "Sign-in required" for RESP_TTL (review, 2026-11-29).
+  let gateOpen = false
   if (post.ref.p === 'yt') {
     const warm = await youtubeMeta(post.ref, post, env, ctx)
-      // ytMetaUsable(env), NOT the bare validator. This read moved into describeTarget when /_card and
-      // /_api/v1 were given one pipeline, and it moved carrying the spelling it had before the
-      // pool-aware validator existed — so on this branch the two changes met and the third seam
-      // silently went back to trusting a pre-jar gate verdict. The sweep test is what caught it,
-      // which is the entire reason that test greps for a fourth spelling rather than testing three.
-      ?? await readCachedMeta<YouTubeMeta>(post.ref, env, ytMetaTtl, ytMetaUsable(env))
+      // THE SAME VALIDATOR AS THE OTHER TWO READS, which the sweep test pins. Until 2026-11-29 that
+      // was the pool-aware ytMetaUsable(env), and this read once silently went back to the bare
+      // spelling when describeTarget took it over. The pool now decides the GATE, not the read: the
+      // overlay below asks ytJarPlays, and an open gate marks this answer pending (`gateOpen`).
+      ?? await readCachedMeta<YouTubeMeta>(post.ref, env, ytMetaTtl, ytMetaValid)
     if (warm) {
       // withDescription BEFORE withLengthNote, and the reverse was a real defect (2026-08-29): the
       // note prepends into `text`, withDescription then refuses to write a body that already exists
@@ -5441,15 +5638,19 @@ async function describeTarget(
       post = withAgeNote(
         withCounts(withLengthNote(withLiveNote(withDescription(withUploadDate(post, warm.timestamp),
           warm.description), warm.isLive), warm.duration, MUX_MAX_SECONDS), warm),
-        warm.ageLimit,
+        // ytJarPlays beside the threshold, at BOTH seams (the activity route below too): a jar that
+        // plays the video takes the "Sign-in required" note off and leaves the `adult` rating as it was.
+        warm.ageLimit, ytJarPlays(warm, env),
       )
+      gateOpen = ytGateUnmeasured(warm, env)
     }
   }
   return {
     // `pending` also when a Reddit link post's linked media did not load in time, or the post itself loaded
     // with a part that may still arrive (FetchReport.incomplete): the answer is missing something still
     // arriving, and the converter's one re-ask a moment later finds it.
-    ok: true, post, muxing: settled.degraded === true, pending: xlate.pending === true || link.pending || got.incomplete,
+    ok: true, post, muxing: settled.degraded === true,
+    pending: xlate.pending === true || link.pending || got.incomplete || gateOpen,
     platform: post.ref.p, canonical: post.canonical,
   }
 }
@@ -6955,7 +7156,7 @@ async function serve(req: Request, env: Env, ctx: ExecutionContext, d: Deps): Pr
                   ),
                   meta,
                 ),
-                meta?.ageLimit,
+                meta?.ageLimit, ytJarPlays(meta, env),
               ),
               xlate?.text, xlate?.source ?? '',
             ),

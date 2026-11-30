@@ -188,7 +188,7 @@ that measures player clients from the container's own egress: every earlier argu
 about `player_client` was settled on a laptop, and a laptop has a residential IP.
 
 ```sh
-curl -s 'https://mbedfx.app/_clients' | jq '{ok, ms, ytdlp, ffmpeg, hlsExtensionPicky, muxCheck, serving, clients}'
+curl -s 'https://mbedfx.app/_clients' | jq '{ok, ms, ytdlp, ffmpeg, hlsExtensionPicky, muxCheck, metaGate, serving, clients}'
 ```
 
 `ffmpeg` and `hlsExtensionPicky` (since 2026-10-04) say which image the probed instance is running:
@@ -196,7 +196,9 @@ the ffmpeg version, and whether its hls demuxer has the extension check that Red
 opened without. If both keys are missing, the instance predates that change, which is the stale-image
 state `RESOLVER_GENERATION` exists to end. `muxCheck: "boxes"` (since 2026-10-05) says the instance
 walks every mux result's boxes and refuses a short file instead of handing it to R2. If that key is
-missing, the image would still store one.
+missing, the image would still store one. `metaGate: "format_selected"` (since 2026-11-29) says the
+instance's meta call reports whether its format selection picked anything, which the YouTube age gate
+waits for. Without it, an old image and a jar that can't play look the same: both keep the 🔞 note.
 
 It takes no input. The video id and the client list are constants in `container/server.py`, which is
 also what makes `/_smoke` comparable from run to run. It rides the existing authenticated `/resolve`,
@@ -575,7 +577,7 @@ Most of these mean nothing as absolute numbers, and several mislead when read al
 | `blob1` | What it means |
 |---|---|
 | `x` | Expected. The secret can be filled today; the Worker-side call that would spend it is a later phase. This counts the staging gap. |
-| `yt` | A real fault (the YouTube arm of `liveFetchPost`, `src/worker.ts`). The jar went with the container extract and the age wall held anyway: the accounts are signed out, rate-limited or flagged, and need rotating. |
+| `yt` | A real fault (the YouTube arm of `liveFetchPost`, `src/worker.ts`). The jar went with the container extract and the extract still selected no format (`formatSelected: false` on the record, since 2026-11-29): the accounts are signed out, rate-limited, flagged or not allowed to see the video, and need rotating. A jar that plays the video isn't counted. |
 | `ig` | A real signal since 2026-11-29 (the Instagram arm of `liveFetchPost`, `src/worker.ts`). It counts a 🔞 card served while `IG_ACCOUNTS` holds an account, on either age wall (`age_restricted` or `reel_age_gated`). A gated post the logged-in read drew doesn't count, so it falls as the pool works. The `login_` outcomes say why a read failed or wasn't made. A `pool_unused` with none beside it is a post already read in the last 15 minutes (by that instance, or in that colo on a custom domain), or a pool whose every account was found dead in the last 15 minutes. Before 2026-11-29 the jar reached only the container, so this row meant the credential was in the wrong place. |
 
 ### Zeros that do not mean health

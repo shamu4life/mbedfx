@@ -517,6 +517,71 @@ class MuxSources(unittest.TestCase):
             )
 
 
+class MetaFormatSelected(unittest.TestCase):
+    """`format_selected` on the meta dict is what the Worker's YouTube age gate is decided on.
+
+    THE DEFECT IT ENDS, measured 2026-11-29 on production: the card for yt:G0sORVBL4kM said "Sign-in
+    required, so no preview here" while /_media served a complete 176.54 s mp4 for it, muxed by the
+    jarred page mux. The Worker gated on `age_limit > 0`, and yt-dlp reports 18 for that video logged in
+    or not, so no jar could ever lift the gate. The Worker now lets the wall stand only when the extract
+    that measured it found nothing to select.
+
+    Driven through the real _meta_page with subprocess.run stubbed to hand back a captured-shape -J
+    dict, so these assert what the Worker receives rather than what the helper returns in isolation.
+    """
+
+    def _meta(self, ytdlp_dict):
+        real = srv.subprocess.run
+        out = json.dumps(ytdlp_dict).encode()
+        srv.subprocess.run = lambda cmd, **kw: type("R", (), {"stdout": out, "returncode": 0})()
+        try:
+            return srv._meta_page(PAGE, None)
+        finally:
+            srv.subprocess.run = real
+
+    # The cookie-free answer for G0sORVBL4kM, recorded in _meta_page's comment (2026-07-30 and
+    # 2026-08-22): title, duration 177, age_limit 18, formats 0, and no selection.
+    WALLED = {"_type": "video", "title": "t", "duration": 177, "timestamp": 1605871096,
+              "age_limit": 18, "formats": []}
+
+    def test_an_extract_with_nothing_selected_says_false(self):
+        self.assertIs(self._meta(self.WALLED)["format_selected"], False)
+
+    def test_a_split_selection_says_true_and_age_limit_is_passed_through_unchanged(self):
+        """The jarred shape: the same 18, with a pick. Both are forwarded; neither overrides the other."""
+        got = self._meta({**self.WALLED, "formats": [{"format_id": "134"}, {"format_id": "140"}],
+                          "requested_formats": [{"url": "https://rr.example/v"}, {"url": "https://rr.example/a"}]})
+        self.assertIs(got["format_selected"], True)
+        self.assertEqual(got["age_limit"], 18, "the Worker still needs the label for `sensitive`")
+
+    def test_a_progressive_selection_says_true(self):
+        self.assertIs(self._meta({**self.WALLED, "url": "https://rr.example/18.mp4"})["format_selected"], True)
+
+    def test_a_storyboard_only_format_list_is_not_a_selection(self):
+        """Why the field reads the SELECTION and not len(formats): a list of storyboard images is
+        non-empty, and none of it is a video the mux can fetch."""
+        board = [{"format_id": "sb0", "vcodec": "none", "acodec": "none", "ext": "mhtml"}]
+        self.assertIs(self._meta({**self.WALLED, "formats": board})["format_selected"], False)
+
+    def test_a_long_or_live_video_still_reports_its_selection(self):
+        """Not _mux_sources: that one declines over-ceiling and live sources on purpose, and borrowing it
+        would turn a 30-minute age-restricted video into a walled one for a reason unrelated to the gate."""
+        long = {**self.WALLED, "duration": srv.MAX_SECONDS + 1, "url": "https://rr.example/18.mp4"}
+        self.assertIs(self._meta(long)["format_selected"], True)
+        self.assertIs(self._meta({**long, "is_live": True})["format_selected"], True)
+
+    def test_the_key_is_present_on_every_answer_including_an_empty_one(self):
+        """The Worker reads an ABSENT key as "an image older than the field" and asks again, so a false
+        that was omitted rather than sent would re-extract every walled video on every view."""
+        for d in ({}, {"title": "t"}, self.WALLED):
+            self.assertIn("format_selected", self._meta(d))
+
+    def test_junk_in_the_selection_fields_is_false_rather_than_a_crash(self):
+        for bad in ({"requested_formats": [None]}, {"requested_formats": [{"url": ""}]},
+                    {"requested_formats": "x"}, {"url": 7}, {"url": ""}):
+            self.assertIs(srv._format_selected(bad), False, f"{bad!r}")
+
+
 REDDIT_MASTER = "https://v.redd.it/muy8yipuynid1/HLSPlaylist.m3u8"
 
 # Lines from `ffmpeg -hide_banner -h demuxer=hls`, trimmed (other options and the long default lists
@@ -1008,6 +1073,20 @@ class DoPostCompleteness(unittest.TestCase):
         srv.subprocess.run = lambda cmd, **kw: type("R", (), {"stdout": b"", "returncode": 0})()
         try:
             self.assertEqual(srv._probe_clients().get("muxCheck"), "boxes")
+        finally:
+            srv._probe_one, srv._probe_tiktok, srv._hls_picky_known, srv._probe_hls = real
+
+    def test_clients_carries_the_marker_that_says_this_instance_reports_format_selected(self):
+        """An instance on the old image omits `format_selected`, and from outside that looks exactly like
+        a jar that cannot play: the age note stays on the card either way. The marker separates them."""
+        real = (srv._probe_one, srv._probe_tiktok, srv._hls_picky_known, srv._probe_hls)
+        srv._probe_one = lambda c: {"client": c, "gvs": "ok"}
+        srv._probe_tiktok = lambda: {}
+        srv._probe_hls = lambda: {}
+        srv._hls_picky_known = True
+        srv.subprocess.run = lambda cmd, **kw: type("R", (), {"stdout": b"", "returncode": 0})()
+        try:
+            self.assertEqual(srv._probe_clients().get("metaGate"), "format_selected")
         finally:
             srv._probe_one, srv._probe_tiktok, srv._hls_picky_known, srv._probe_hls = real
 

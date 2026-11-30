@@ -297,9 +297,11 @@ function spoofVideoTags(post: Post, origin: string, title: string): string[] {
  * exactly as it was: this head exists only where the alternative is a frozen photo.
  *
  * AGE-GATED VIDEOS ARE EXCLUDED (post.adult since 2026-11-29, post.sensitive before it, set by
- * normalizeYouTube from the same signal as AGE_NOTE): YouTube's embed player refuses them with a
- * sign-in wall, so the stock head would trade an honest note for a player that errors on tap. The
- * note card stays.
+ * normalizeYouTube from the age restriction, which AGE_NOTE also requires): YouTube's embed player
+ * refuses them with a sign-in wall, so the stock head would trade an honest note for a player that
+ * errors on tap. The note card stays. That includes a video the account jar plays (2026-11-29): it is
+ * still rated adult, so it gets our mp4 or its still while the mux runs, never YouTube's iframe, which
+ * has no jar.
  *
  * og:image IS DELIBERATE AND NOT A C1 VIOLATION. C1's suppression protects the activity card from
  * an OpenGraph card outranking it; this head has no activity link to protect. The measured v1/v2

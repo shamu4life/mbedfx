@@ -73,8 +73,13 @@ export type YouTubeFetch =
   // broadcast reports lengthSeconds '0', so it has no duration to be over any ceiling, and every paste
   // dispatched a mux the container refuses on `!is_live`. THREE-VALUED ON PURPOSE — true, false and
   // absent are three different things here; see innertube.ts's liveVerdict and worker.ts's yt arm.
-  | { ok: true; oembed: unknown; uploadedAt?: string | number | null; ageLimit?: number | null; description?: string | null; counts?: unknown; duration?: number | null; isLive?: boolean | null }
-  | { ok: false; uploadedAt?: string | number | null; ageLimit?: number | null; description?: string | null; counts?: unknown; duration?: number | null; isLive?: boolean | null }
+  //
+  // `jarPlays` joined them 2026-11-29, and NOTHING IN THIS FILE SETS IT. youtube.com cannot answer it:
+  // it is the Worker's reading of a stored record ("a logged-in extract selected a format, and a jar is
+  // still configured"), overlaid in worker.ts's yt arm the way `ageLimit` from the record is. It lives
+  // on the fetch type because normalizeYouTube must stay free of `env`, and this union is its only input.
+  | { ok: true; oembed: unknown; uploadedAt?: string | number | null; ageLimit?: number | null; description?: string | null; counts?: unknown; duration?: number | null; isLive?: boolean | null; jarPlays?: boolean }
+  | { ok: false; uploadedAt?: string | number | null; ageLimit?: number | null; description?: string | null; counts?: unknown; duration?: number | null; isLive?: boolean | null; jarPlays?: boolean }
 
 /**
  * TWO CALLS TO youtube.com, CONCURRENTLY, AND THE SECOND ONE CANNOT HURT THE FIRST.

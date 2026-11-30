@@ -341,7 +341,7 @@ test('THE YOUTUBE META CALL CARRIES THE JAR TOO — the record it writes lives f
 
 // ── Fill-day: a gate verdict reached WITHOUT a jar must not outlive the day a jar arrives.
 
-test('A GATED RECORD WRITTEN WITH NO JAR IS REFUSED once a pool is filled, and kept when there is none', async () => {
+test('A GATED RECORD WRITTEN WITH NO JAR KEEPS ITS DATE once a pool is filled, and only its gate reopens', async () => {
   /**
    * THE HOLE g10 COULD NOT REACH, found 2026-08-03. The generation bump retired every record written
    * before the cookie CODE shipped. The records written AFTER that deploy and BEFORE an operator fills
@@ -352,35 +352,60 @@ test('A GATED RECORD WRITTEN WITH NO JAR IS REFUSED once a pool is filled, and k
    * re-pasting reads the same record. The operator would see no change, then see `pool_unused` and be
    * told by docs/CREDENTIALS.md that their brand-new accounts are dead.
    *
-   * THE THIRD CASE IS WHAT KEEPS THIS FROM BEING A GENERATION BUMP IN DISGUISE. A record that DID carry
-   * a jar and still says gated is a measured answer — "logged in, still walled" — and re-extracting it
-   * would spend a container call per gated video per cold view, forever, to re-learn one fact.
+   * THE JARRED CASES ARE WHAT KEEP THIS FROM BEING A GENERATION BUMP IN DISGUISE. A record that DID carry
+   * a jar and says whether its extract selected a format (`formatSelected`, since 2026-11-29) is a
+   * measured answer either way, and re-extracting it would spend a container call per gated video per
+   * cold view, forever, to re-learn one fact. A jarred record WITHOUT that field is not one: see the
+   * rewritten note at FILLday0003.
    *
    * Asserted through the REAL platform arm, on the Post it builds, because that read is the one every
-   * renderer and the post cache see — a record refused there is a post with no date rather than a card
-   * with a wrong note.
+   * renderer and the post cache see.
+   *
+   * REWRITTEN 2026-11-29, after review, for the whole test: FILLday0001 and FILLday0003 used to assert
+   * a date of 0, because the record was REFUSED and the post fell back to no date. That refusal threw
+   * away a good date, description and age label to reopen one question, the gate, and when the jarred
+   * re-extract was slower than the render's budget the card lost its date and its 🔞 note. The record
+   * is now kept and only its gate is treated as unmeasured: the post keeps the record's date, stays
+   * walled with the note, is kept out of the post cache as provisional, and youtubeMeta asks the jar
+   * (the test below this one). So every case now keeps its date, and what differs is the gate.
    */
-  const dated = async (id, record, secrets) => {
+  const built = async (id, record, secrets) => {
     const ref = { p: 'yt', id }
     const env = countingEnv(secrets, {
       MEDIA_CACHE: fakeR2([[metaCacheKey(ref), JSON.stringify(record)]]),
     })
+    const report = {}
     const post = await offline(
       { title: 't', author_name: 'a', author_url: 'https://www.youtube.com/@a' },
-      () => import('../src/worker.ts').then(m => m.liveFetchPost(ref, env, 'discord')))
-    return post.createdAt.getTime()
+      () => import('../src/worker.ts').then(m => m.liveFetchPost(ref, env, 'discord', report)))
+    return { date: post.createdAt.getTime(), walled: post.media[0].gated === true, provisional: report.incomplete === true }
   }
+  const dated = async (...a) => (await built(...a)).date
   const YT = { YT_ACCOUNTS: pool({ label: 'yt1', cookies: COOKIE }) }
   const GATED = { timestamp: 1256453853, ageLimit: 18 }
 
-  assert.equal(await dated('FILLday0001', GATED, YT), 0,
-    'a jar-free GATED record is refused once a pool exists — the post falls back to no date, and the '
-    + 'next activity callback re-extracts it WITH the jar')
+  assert.deepEqual(await built('FILLday0001', GATED, YT), { date: 1256453853000, walled: true, provisional: true },
+    'a jar-free GATED record keeps its date once a pool exists; its gate is unmeasured, so the card is '
+    + 'walled and provisional (uncached) until the next activity callback asks the jar')
   assert.equal(await dated('FILLday0002', GATED, {}), 1256453853000,
     'with NO pool configured nothing is invalidated — every fork and every deploy that will never set a '
     + 'secret keeps its whole cache, which is what makes this free to merge')
-  assert.equal(await dated('FILLday0003', { ...GATED, jarred: true }, YT), 1256453853000,
-    'a record that CARRIED a jar and still said gated is a measured answer, not an unanswered question')
+  /**
+   * REWRITTEN 2026-11-29. This line used to assert that `{ ...GATED, jarred: true }` is kept, as "a
+   * measured answer, not an unanswered question". It was never measured: yt-dlp reports `age_limit: 18`
+   * logged in or not, so a jar that PLAYED the video wrote the same record, and on production that day
+   * yt:G0sORVBL4kM's card said "Sign-in required" with its jarred mux complete in R2. The record now
+   * carries `formatSelected`, the container extract's own answer, and the rule moved with it: kept when
+   * it carries the answer either way, refused (and re-asked with the jar) when it predates the field.
+   */
+  assert.deepEqual(await built('FILLday0003', { ...GATED, jarred: true }, YT), { date: 1256453853000, walled: true, provisional: true },
+    'a jarred gated record with NO formatSelected cannot say whether the jar played: date kept, gate unmeasured')
+  assert.deepEqual(await built('FILLday0006', { ...GATED, jarred: true, formatSelected: false }, YT), { date: 1256453853000, walled: true, provisional: false },
+    'jarred and nothing selected is the measured "logged in, still walled" answer: final, so it caches')
+  assert.deepEqual(await built('FILLday0007', { ...GATED, jarred: true, formatSelected: true }, YT), { date: 1256453853000, walled: false, provisional: false },
+    'jarred and a format selected is the record that lets the video play')
+  assert.deepEqual(await built('FILLday0008', { ...GATED, jarred: true }, {}), { date: 1256453853000, walled: true, provisional: false },
+    'and with NO pool nothing is provisional: a deployment without YT_ACCOUNTS caches exactly as before')
   assert.equal(await dated('FILLday0004', { timestamp: 1256453853 }, YT), 1256453853000,
     'an UNGATED record is never touched — ordinary traffic must not pay for this')
 })
@@ -395,9 +420,16 @@ test('THE ACTIVITY ROUTE RE-EXTRACTS a jar-free gated record, and the fresh one 
    * `jarred` IS ASSERTED ON THE STORED OBJECT rather than on a return value, because the flag's whole
    * job is to survive into R2 and be read back in 30 days by a different isolate. A field that is
    * computed correctly and dropped at the JSON.stringify would pass every other check in this file.
+   *
+   * REWRITTEN 2026-11-29: the container answers with `format_selected`, as the current image does, and
+   * the R2 write is awaited through waitUntil. The re-extract now runs BEHIND the response (the render
+   * overlays the stored record's facts at once, see youtubeMeta), and a jarred answer without the
+   * field is not stored at all (ytPersistable), so the old fixture would now leave R2 untouched.
    */
   const ref = { p: 'yt', id: 'FILLday0005' }
-  const { bodies, binding } = fakeResolver({ title: 't', timestamp: 1256453853, age_limit: 18 })
+  const { bodies, binding } = fakeResolver({ title: 't', timestamp: 1256453853, age_limit: 18, format_selected: false })
+  const work = []
+  const collecting = { waitUntil(p) { work.push(Promise.resolve(p).catch(() => null)) } }
   const r2 = fakeR2([
     [`mux/${refKey(ref)}/0`, 'MP4'],
     [metaCacheKey(ref), JSON.stringify({ timestamp: 1256453853, ageLimit: 18 })],
@@ -414,23 +446,25 @@ test('THE ACTIVITY ROUTE RE-EXTRACTS a jar-free gated record, and the fresh one 
     new Request(
       `https://staging.megapenispoopenfarten.sex/users/anyone/statuses/${encodeStatusId(refKey(ref))}`,
       { headers: { 'user-agent': DISCORD } }),
-    envWith(binding, r2, { YT_ACCOUNTS: pool({ label: 'yt1', cookies: COOKIE }) }), ctx,
+    envWith(binding, r2, { YT_ACCOUNTS: pool({ label: 'yt1', cookies: COOKIE }) }), collecting,
     {
       cache: fakeCache(),
       fetchPost: async () => post,
       resolveShortlink: async () => ({ kind: 'unresolved' }),
       resolveRedditShare: async () => null,
     })
+  await Promise.all(work)
   const metaBodies = bodies.filter(b => b.meta === true)
-  assert.equal(metaBodies.length, 1, 'the stale record did NOT satisfy the warm read — the extract ran')
+  assert.equal(metaBodies.length, 1, 'the stale record did NOT settle the gate — the extract ran')
   assert.equal(metaBodies[0].cookies, COOKIE, 'and it went out logged in, or it would write the same record back')
 
   const stored = await r2.get(metaCacheKey(ref)).then(o => o.json())
   assert.equal(stored.jarred, true, 'the fresh record carries its provenance into R2')
   assert.equal(stored.ageLimit, 18, 'and the gate verdict it measured WITH the jar is kept, not discarded')
+  assert.equal(stored.formatSelected, false, 'with the extract\'s own answer, so the gate is now measured')
 })
 
-test('ALL THREE READS OF THE YT META RECORD USE THE POOL-AWARE VALIDATOR — the sweep that stops one seam being fixed alone', () => {
+test('ALL THREE READS OF THE YT META RECORD USE ONE VALIDATOR — the sweep that stops one seam being fixed alone', () => {
   /**
    * THE DEFECT SHAPE THIS PROJECT REPEATS. A yt meta record is read in three places — the platform arm
    * that builds the Post, youtubeMeta on the activity route, and the converter preview's own fallback —
@@ -443,13 +477,18 @@ test('ALL THREE READS OF THE YT META RECORD USE THE POOL-AWARE VALIDATOR — the
    * "there is no fourth spelling": a new read site added later has to opt IN to the bare validator
    * deliberately, and this fails until it does. Same instrument, and the same reason, as the argv-splice
    * pin in test/ytdlp-tier.test.mjs.
+   *
+   * REWRITTEN 2026-11-29: the validator it pins is `ytMetaValid`, not the pool-aware `ytMetaUsable(env)`,
+   * which is gone. That one refused a whole record to reopen its gate, and cost cards their date and
+   * age note. The pool now decides the gate through ytJarPlays and ytGateUnmeasured, which every read
+   * shares, so what must not drift between the reads is that none of them drops a record for its gate.
    */
   const src = readFileSync(new URL('../src/worker.ts', import.meta.url), 'utf8')
   const reads = [...src.matchAll(/readCachedMeta<YouTubeMeta>\([^)]*\)/g)].map(m => m[0])
   assert.ok(reads.length >= 3, `expected every yt meta read to be found, saw ${reads.length}`)
   for (const read of reads) {
-    assert.match(read, /ytMetaUsable\(env\)/,
-      `a yt meta read is using a validator that cannot tell a pre-jar gate verdict from a measured one: ${read}`)
+    assert.match(read, /, ytMetaValid\)$/,
+      `a yt meta read is using a validator other than the shared one, which can drop a record for its gate: ${read}`)
   }
 })
 
@@ -538,8 +577,19 @@ test('YOUTUBE COUNTS pool_unused WHEN THE JAR WAS SENT AND age_limit CAME BACK A
     return outcomes(env, 'yt')
   }
   const YT = { YT_ACCOUNTS: pool({ cookies: COOKIE }) }
-  assert.ok((await run(YT, 'JARyt000004', { ageLimit: 18, jarred: true })).includes('pool_unused'),
-    'the jar was spent and the wall held anyway = the signal')
+  /**
+   * REWRITTEN AGAIN 2026-11-29: the first case seeds `formatSelected: false`. "Jarred and gated" was
+   * the whole signal until then, and that record is also what a jar that PLAYS the video writes (yt-dlp
+   * says 18 either way). Now the record says which. The two cases after it are the ones the old seed
+   * could not tell apart.
+   */
+  assert.ok((await run(YT, 'JARyt000004', { ageLimit: 18, jarred: true, formatSelected: false })).includes('pool_unused'),
+    'the jar was spent and the extract still selected nothing = the signal')
+  assert.ok(!(await run(YT, 'JARyt000008', { ageLimit: 18, jarred: true, formatSelected: true })).includes('pool_unused'),
+    'the jar was spent and the extract SELECTED A FORMAT: the pool works, and counting it would send '
+    + 'an operator to rotate the one account playing their age-restricted videos')
+  assert.ok(!(await run(YT, 'JARyt000009', { ageLimit: 18, jarred: true })).includes('pool_unused'),
+    'a jarred record from before the field is refused unread, so it cannot report the pool dead either')
   assert.ok(!(await run({}, 'JARyt000005', { ageLimit: 18, jarred: true })).includes('pool_unused'),
     'no pool, no signal — an age-gated video with no accounts configured is expected, not a fault')
   assert.ok(!(await run(YT, 'JARyt000006', { ageLimit: 0, jarred: true })).includes('pool_unused'),

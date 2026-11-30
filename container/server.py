@@ -764,6 +764,37 @@ def _mux_sources(d: dict) -> tuple[str | None, str | None]:
     return (url, None) if isinstance(url, str) and url else (None, None)
 
 
+def _format_selected(d: dict) -> bool:
+    """Did this extract's format selection pick something downloadable? The fact the Worker's YouTube
+    age gate is decided on, so it has to be the extract's own answer and not an inference from age_limit.
+
+    WHY age_limit CANNOT ANSWER IT. yt-dlp sets `age_limit` from the video's own labels
+    (`isFamilySafe` in the microformat, the page's `isFamilyFriendly` and `og:restrictions:age` metas;
+    read in the pinned 2026.11.23 source, yt_dlp/extractor/youtube/_video.py), never from whether the
+    call got formats. A logged-in extract that can play the video still says 18. On age_limit alone the
+    Worker refused a video its own jarred mux had already stored: measured 2026-11-29 through
+    production's /_media route, mux/yt:G0sORVBL4kM/0 was a 10,740,562-byte mp4 (mvhd 176.54 s, one
+    video and one sound track) while the card for that id still said "Sign-in required".
+
+    THE SELECTION, NOT len(formats). The selector is what _mux_page downloads, so "it selected a format"
+    is the closest this call can get to "the mux will have something to fetch". A non-empty `formats`
+    list says less: it can hold storyboard images, which no selector arm here can pick. A selected
+    format arrives in the two shapes _mux_sources already reads, `requested_formats` for a split pick
+    and a top-level `url` for a progressive one. With none, --ignore-no-formats-error leaves neither.
+
+    NOT _mux_sources, although it reads the same two fields. That one also answers (None, None) for a
+    livestream, an unknown duration and anything over MAX_SECONDS, because it decides whether the
+    Worker may skip a second extraction. Reusing it here would call a long or live video "no format
+    selected" and put the age note on an ordinary age-restricted card for the wrong reason.
+    """
+    requested = d.get("requested_formats")
+    if isinstance(requested, list) and requested:
+        first = requested[0]
+        return isinstance(first, dict) and isinstance(first.get("url"), str) and bool(first["url"])
+    url = d.get("url")
+    return isinstance(url, str) and bool(url)
+
+
 def _meta_page(page: str, jar=None) -> dict:
     # Metadata ONLY (no download) — the title + thumbnail for the card, for platforms whose crawler/oembed
     # surface is gated from datacenter egress but whose video yt-dlp still resolves (Facebook: Meta decoys
@@ -884,6 +915,14 @@ def _meta_page(page: str, jar=None) -> dict:
         # video even when it can fetch no formats for it, so this is the one signal that separates
         # "gated" from "extraction broke" -- which look identical to the Worker otherwise.
         "age_limit": d.get("age_limit"),
+        # AND WHETHER THIS EXTRACT COULD PLAY IT ANYWAY, which age_limit cannot say (see
+        # _format_selected). The Worker lets a YouTube age wall stand only when the extract that
+        # measured it, logged in, selected no format.
+        #
+        # ALWAYS PRESENT, false included, unlike the passthroughs around it. The Worker reads an ABSENT
+        # key as "this answer came from an image older than the field" and asks again, so an omitted
+        # false would make every walled video re-extract on every view instead of being believed.
+        "format_selected": _format_selected(d),
         # THE COUNTS, added 2026-08-01 because a YouTube card had none and there was nowhere to get
         # them: oEmbed carries no counts and this dict did not either, so `counts: {}` was not a
         # normalizer oversight, it was the whole supply.
@@ -1213,6 +1252,10 @@ def _probe_clients():
         # instead of answering 200 for the Worker to store. The value names the check, so a later,
         # stricter one can say so without a new key.
         "muxCheck": "boxes",
+        # THE SHAPE MARKER for `format_selected` on the meta dict. Without it, an instance still on the
+        # old image looks from outside exactly like a jar that cannot play: both leave the age note on
+        # the card. The value names the field, so a later check can say so without a new key.
+        "metaGate": "format_selected",
         "ms": int((time.monotonic() - started) * 1000),
         "serving": [r["client"] for r in rows if r["gvs"] == "ok"],
         "clients": rows,
