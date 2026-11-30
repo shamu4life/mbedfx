@@ -8,7 +8,7 @@ import { redirect } from './render/fail.ts'
 import { toMastodonStatus, toOEmbed } from './render/mastodon.ts'
 import { galleryCardJson } from './render/componentembed.ts'
 import { pickMedia, pickMediaEntry } from './media.ts'
-import { bytesIndex, byline, isSpoiler, knownDate, mediaOf, mediaUrl, str, themeColor, usable } from './render/embed.ts'
+import { bytesIndex, byline, isAdult, isSpoiler, knownDate, mediaOf, mediaUrl, str, themeColor, usable } from './render/embed.ts'
 import { clampText, statParts } from './render/text.ts'
 import { proxyableVideoUrl, serveDirectVideo } from './mediaproxy.ts'
 import { PIN_ID, parseRefKey, refKey } from './refkey.ts'
@@ -501,7 +501,11 @@ async function igLoginOnce(
   igLoginReads.push(now)
   const jar = live[igLoginTurn++ % live.length]
   const answer = await fetchInstagramLoggedIn(ref.code, jar, Math.min(IG_LOGIN_MS, left))
-  const post = instagramLoggedInCard(answer, ref)
+  // THE 18+ RATING RIDES ON THE CARD (adult, never sensitive): this read only ever runs after Instagram's own age
+  // verdict, so the post it draws is one Instagram rates 18+. `adult` draws no label (the owner's choice, 2026-11-29)
+  // but /_api/v1 publishes it, and leaving it off would report an age-gated post as unrated.
+  const card = instagramLoggedInCard(answer, ref)
+  const post = card ? { ...card, adult: true as const } : null
   remember(ref.code, post, Date.now())
   if (post) {
     count(env, 'ig', 'login_recovered', client)
@@ -2107,6 +2111,23 @@ const RESOLVER_SLOTS = 4
 // date, the same 1970 it rendered before. It is less complete than a new record, not wrong, and
 // FB_META_TTL_MS retires it within 24 hours. A bump would also throw away up to 30 days of correct
 // YouTube, Dailymotion, Streamable and Imgur records to fill that one day sooner.
+//
+// (no bump, 2026-11-29): META_GENERATION stays g13 although Post.sensitive changed meaning that day.
+// Platform 18+ ratings moved to Post.adult so that they stop labelling the card (types.ts), and
+// `sensitive` kept only the author's own warning. No meta record stores either flag. A YouTube record
+// holds `ageLimit` and `jarred`, which are facts about the video and are read the same way after the
+// change. The Reddit archive record (rd-archive/, src/platforms/reddit/fetch.ts) is Arctic Shift's raw
+// JSON, and its `over_18` means what it meant. Only the post cache and the response cache hold a Post
+// or a card built with the old meaning. Both live in the Cache API for 900 s (POST_TTL, RESP_TTL) and
+// carry no generation, so for up to about half an hour after the deploy an adult post can still show
+// the old `[sensitive]` label. That is the label it already had, not a false one, and stockState reads
+// the old spelling too, so a stale age-gated YouTube post still stays off the stock player. /_api/v1
+// reads the post cache as well: for up to POST_TTL a Post cached before the deploy makes it answer
+// `adult: false` with `sensitive: true` for an adult post, and a Reddit post tagged NSFW and spoiler keeps
+// its old reading there and on the card, NSFW only and not a spoiler. A card
+// Discord crawls in that window keeps the label for good, because Discord never re-crawls a message.
+// Adding a generation to postCacheKey to close that window would cold-start every post on every
+// platform at once, an upstream fetch per post, to fix a label that clears itself in half an hour.
 /**
  * THE CONTAINER-INSTANCE HALF. It names the Durable Objects (`resolver-{gen}-{slot}`) and nothing
  * else. Bumping it costs one cold boot per slot and invalidates NOTHING that is stored.
@@ -5551,6 +5572,23 @@ const apiAuthor = (a: Post['author'] | undefined) => ({
 })
 
 /**
+ * THE THREE CONTENT FLAGS, as /_api/v1 publishes them. /_card sends two of them from here too, so the two
+ * cannot disagree about a post (test/api.test.mjs compares them).
+ *
+ * `sensitive` KEEPS THE MEANING IT HAD BEFORE 2026-11-29: the platform rates the post adult, OR its author
+ * put a warning on it. That day Post.sensitive narrowed to the author's warning and the adult rating moved
+ * to Post.adult, so that the cards stop labelling 18+ posts (the owner's call). The API is a published
+ * contract whose consumers filter on `sensitive`, and narrowing it with the internal field would have
+ * handed them every adult post as safe. So it is the union, and `adult` is the new field that tells the
+ * two apart. A post can have both: Bluesky sets `sensitive` for graphic-media and `adult` for porn, sexual
+ * or nudity, and one post can carry either kind of label or both.
+ */
+function contentFlags(post: Post): { sensitive: boolean; adult: boolean; spoiler: boolean } {
+  const adult = isAdult(post)
+  return { sensitive: !!post.sensitive || adult, adult, spoiler: isSpoiler(post) }
+}
+
+/**
  * THE PUBLISHED SHAPE. Every url in it is ours — `/_media/{refKey}/{i}` — never the upstream CDN's,
  * which is the same rule the renderers follow and for the same two reasons: an upstream media url is
  * frequently signed and short-lived, so publishing one hands out a link that dies, and several of
@@ -5582,13 +5620,14 @@ function toApiPost(post: Post, origin: string) {
      * `post.text.length` breaks on a payload we told them was a string.
      */
     text: str(post.text) || '',
-    sensitive: !!post.sensitive,
     /**
-     * THE WHOLE POST IS TAGGED A SPOILER (Reddit's tag, since 2026-10-11). `text` is then `[spoiler]`, and
-     * without this a consumer could not tell that marker from a post that says exactly that. Separate from
-     * `sensitive`, which says the content is adult: a consumer filtering one must not catch the other.
+     * `sensitive`, then `adult`, then `spoiler`, all from contentFlags. `spoiler` says THE WHOLE POST IS
+     * TAGGED A SPOILER (Reddit's tag, since 2026-10-11): `text` is then `[spoiler]`, and without it a
+     * consumer could not tell that marker from a post that says exactly that. It is separate from the
+     * other two, which are about adult content and warnings: a consumer filtering one must not catch
+     * another.
      */
-    spoiler: isSpoiler(post),
+    ...contentFlags(post),
     author: {
       ...apiAuthor(post.author),
       avatar: str(post.author?.avatar) ? mediaUrl(origin, post, 'avatar') : null,
@@ -5724,11 +5763,18 @@ function tagLinked(linked: Post): Post {
 }
 
 /**
- * The Reddit card with the settled linked entries as its media. Sensitive if either post is: a link to
- * an age-gated video is no less gated for having been posted to Reddit.
+ * The Reddit card with the settled linked entries as its media. Adult if either post is, and carrying a
+ * warning if either does: a link to an age-gated video is no less gated for having been posted to Reddit.
+ * Both flags, because the age gate moved from `sensitive` to `adult` on 2026-11-29 and this line used to
+ * carry it under the old name; with `sensitive` alone, a Reddit card for an age-restricted YouTube video
+ * would tell /_api/v1 it was not adult.
  */
 function withLinked(post: Post, settledLinked: Post): Post {
-  return { ...post, media: mediaOf(settledLinked), sensitive: !!post.sensitive || !!settledLinked.sensitive }
+  const adult = isAdult(post) || isAdult(settledLinked)
+  return {
+    ...post, media: mediaOf(settledLinked), sensitive: !!post.sensitive || !!settledLinked.sensitive,
+    ...(adult ? { adult: true as const } : {}),
+  }
 }
 
 async function renderPostRoute(
@@ -7291,8 +7337,12 @@ async function serve(req: Request, env: Env, ctx: ExecutionContext, d: Deps): Pr
             canonical: post.quote.canonical || null,
           }
           : null,
-        sensitive: !!post.sensitive,
-        // The page blurs the preview's media for this, as Discord is asked to blur the card's.
+        // The API's `sensitive`, from the same function, so the two cannot disagree about a post: still true
+        // for an adult-rated one, as before 2026-11-29. NO `adult` KEY HERE, on purpose: the page draws
+        // nothing for either flag, and test/gallery-card.test.mjs holds this answer byte for byte to the one
+        // the owner approved, so a key the page never reads is not worth moving it. The page blurs the
+        // preview's media for `spoiler`, as Discord is asked to blur the card's.
+        sensitive: contentFlags(post).sensitive,
         spoiler: isSpoiler(post),
         /**
          * `null` FOR AN UNKNOWN DATE, because that is what the card now shows: nothing. The page prints

@@ -1151,10 +1151,11 @@ test('THE STOCK GATE: warm keeps the activity card, age-gated keeps the note, no
   assert.ok(warm.includes('activity+json'), 'warm: the activity card stands')
   assert.ok(!warm.includes('youtube.com/embed/'), 'warm: no stock player beside it')
 
-  // Age-gated: same post, sensitive:true — no stock, activity link stays with the note card.
+  // Age-gated: same post, adult:true (sensitive:true until 2026-11-29, when the age gate stopped labelling
+  // the card) — no stock, activity link stays with the note card.
   const gated = {
     cache: fakeCache(),
-    fetchPost: async () => ({ ...ytPost, sensitive: true }),
+    fetchPost: async () => ({ ...ytPost, adult: true }),
     resolveShortlink: async () => ({ kind: 'unresolved' }),
     resolveRedditShare: async () => null,
   }

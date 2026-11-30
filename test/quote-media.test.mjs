@@ -251,11 +251,12 @@ test('a QUOTE-ONLY post: Discord gets the hoisted gallery, every other bot gets 
  * label of its own, quoting one that self-labels `porn` and holds the only picture.
  *
  * Driven through normalizeBluesky rather than hand-written as a Post, because the entire
- * question is whether `parent.sensitive === false, quote.sensitive === true` is a REAL shape
- * rather than a corrupted-cache hypothetical. It is: build() computes `sensitive` per post from
- * THAT post's own `labels` against SENSITIVE_LABELS, and Bluesky attaches moderation labels to
- * the record that HOLDS the media — so `app.bsky.embed.record#viewRecord` carries its own, and
- * unlabelled commentary quoting a self-labelled post is the ordinary case.
+ * question is whether a flagged quote under an unflagged parent is a REAL shape rather than a
+ * corrupted-cache hypothetical. It is: build() computes the flag per post from THAT post's own
+ * `labels` against ADULT_LABELS (SENSITIVE_LABELS, and the `sensitive` flag, until 2026-11-29),
+ * and Bluesky attaches moderation labels to the record that HOLDS the media — so
+ * `app.bsky.embed.record#viewRecord` carries its own, and unlabelled commentary quoting a
+ * self-labelled post is the ordinary case.
  */
 const nsfwQuoteRaw = {
   thread: {
@@ -278,31 +279,47 @@ const nsfwQuoteRaw = {
   },
 }
 
-test('a sensitive QUOTE whose media the hoist surfaced still gets the [sensitive] marker', async () => {
-  // THE DEFECT THIS PINS, proven end to end before the fix: §7 hoists the quoted image into the
-  // parent's gallery, but every sensitivity site read the PARENT's flag alone. So this post
-  // shipped a self-labelled NSFW picture to a Discord viewer with the warning on NO surface —
-  // and it is §7 that creates the exposure, since before the hoist the picture reached nobody
-  // (the plain head drew the avatar and media_attachments was empty).
+/**
+ * REWRITTEN 2026-11-29. This pinned the `[sensitive]` marker on the Bluesky shape above, and that shape
+ * now carries none: Bluesky's `porn` label is an adult RATING, which sets Post.adult and is drawn by no
+ * card, because the owner decided 18+ ratings unfurl unlabelled and unblurred. So the test asserts two
+ * things. The real Bluesky thread: no label anywhere, with the hoist still working. And the rule this
+ * test was written for, which is unchanged: a quote that carries its author's own warning (Post.sensitive)
+ * and contributes the hoisted picture still labels the card on every surface, because mastodon.ts sends no
+ * blur and the label is the only signal there is (commit faab291 was that label going missing).
+ */
+test('a quote RATED adult whose media the hoist surfaced is unlabelled, and one its author WARNED on is labelled', async () => {
+  // THE DEFECT THE SECOND HALF PINS, proven end to end before the fix: §7 hoists the quoted image into the
+  // parent's gallery, but every sensitivity site read the PARENT's flag alone. So the post shipped a
+  // flagged picture to a Discord viewer with the warning on NO surface, and it is §7 that creates the
+  // exposure, since before the hoist the picture reached nobody (the plain head drew the avatar and
+  // media_attachments was empty).
   const post = normalizeBluesky(nsfwQuoteRaw, { p: 'bs', handle: 'alice.bsky.social', rkey: '3k2a' })
-  assert.equal(post.sensitive, false, 'precondition: the parent carries no label of its own')
-  assert.equal(post.quote.sensitive, true, 'precondition: the quote carries its own label')
+  assert.equal(post.adult, undefined, 'precondition: the parent carries no label of its own')
+  assert.equal(post.quote.adult, true, 'precondition: the quote carries its own label, as a rating')
+  assert.equal(post.quote.sensitive, false, 'and a rating is not the author\'s warning')
 
   // The hoist did its job — this is the surface that actually ships the picture.
   const status = toMastodonStatus(post, ORIGIN)
   assert.deepEqual(status.media_attachments.map(a => a.url), [mediaHref(0)], 'precondition: hoisted')
+  assert.ok(!status.content.includes('[sensitive]'), `an adult rating is not labelled: ${status.content}`)
+  assert.ok(!('sensitive' in status), 'nor blurred')
+  const html = await body(render({ kind: 'post', post }, 'discord', ORIGIN))
+  assert.ok(!html.includes('[sensitive]'), 'nor labelled on the spoof head')
 
+  // The same thread with the quoted post carrying its author's warning instead.
+  const warned = { ...post, quote: { ...post.quote, sensitive: true } }
+  const ws = toMastodonStatus(warned, ORIGIN)
+  assert.deepEqual(ws.media_attachments.map(a => a.url), [mediaHref(0)], 'precondition: hoisted')
   // `content` is the ONLY place the warning can live on this path: mastodon.ts deliberately
   // emits spoiler_text:'' and no `sensitive` field ("label without blur"), so there is no
-  // client-side blur to fall back on when the label goes missing. The repo has regressed here
-  // once already (commit faab291, "restore the sensitivity signal").
-  assert.ok(status.content.startsWith('[sensitive] '), `no marker on content: ${status.content}`)
-
+  // client-side blur to fall back on when the label goes missing.
+  assert.ok(ws.content.startsWith('[sensitive] '), `no marker on content: ${ws.content}`)
   // The head has to agree with the payload it advertises. og:description is the spoof head's
   // documented fallback insurance, so the two disagreeing would put the warning on whichever
   // surface Discord happened not to read.
-  const html = await body(render({ kind: 'post', post }, 'discord', ORIGIN))
-  assert.ok(html.includes('[sensitive] '), 'the spoof head lost the marker')
+  const wh = await body(render({ kind: 'post', post: warned }, 'discord', ORIGIN))
+  assert.ok(wh.includes('[sensitive] '), 'the spoof head lost the marker')
 })
 
 test('the marker follows the HOIST, not the mere presence of a sensitive quote', async () => {

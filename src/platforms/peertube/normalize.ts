@@ -173,7 +173,9 @@ export function normalizePeerTube(
       views: num(video.views) || undefined,
     },
     // PeerTube's own adult flag. Instances set it per video and it is the platform telling us
-    // directly, so it needs no inference.
-    sensitive: video.nsfw === true,
+    // directly, so it needs no inference. `adult`, not `sensitive`, since 2026-11-29 (types.ts
+    // Post.adult): an 18+ rating unfurls with no label.
+    sensitive: false,
+    ...(video.nsfw === true ? { adult: true as const } : {}),
   }
 }

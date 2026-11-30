@@ -77,12 +77,20 @@ test('AN ORDINARY VIDEO IS COMPLETELY UNTOUCHED', () => {
   const plain = normalizeYouTube(gated({}), REF)
   assert.equal(plain.text, '', 'no note')
   assert.equal(plain.sensitive, false, 'not flagged')
+  assert.equal(plain.adult, undefined, 'not rated either')
   assert.equal(plain.title, 'E-rotic - Help me Dr. Dick (original music video)')
   assert.equal(normalizeYouTube(gated({ ageLimit: 0 }), REF).text, '', 'age_limit 0 is the normal case')
 })
 
-test('AN AGE-GATED POST IS MARKED SENSITIVE — the platform said so', () => {
-  assert.equal(normalizeYouTube(gated({ ageLimit: 18 }), REF).sensitive, true)
+/**
+ * REWRITTEN 2026-11-29. This pinned `sensitive: true`, which labelled the card `[sensitive]`. The owner
+ * decided an 18+ rating unfurls unlabelled and unblurred, so the age gate sets `adult` (types.ts
+ * Post.adult) and `sensitive` stays false. The age NOTE and the media `gated` flag are untouched.
+ */
+test('AN AGE-GATED POST IS MARKED ADULT, NOT SENSITIVE — the platform said so', () => {
+  const post = normalizeYouTube(gated({ ageLimit: 18 }), REF)
+  assert.equal(post.adult, true)
+  assert.equal(post.sensitive, false, 'a rating, so no [sensitive] label')
 })
 
 test('THE NOTE REACHES A RENDERED CARD, and promises no retry', async () => {
@@ -180,6 +188,7 @@ test('normalizeYouTube stays TOTAL when the meta call gave nothing at all', () =
   const bare = normalizeYouTube({ ok: false }, REF)
   assert.equal(bare.text, '')
   assert.equal(bare.sensitive, false)
+  assert.equal(bare.adult, undefined)
   assert.equal(bare.createdAt.getTime(), 0)
   assert.doesNotThrow(() => bare.createdAt.toISOString())
 })
@@ -199,7 +208,9 @@ test('withAgeNote: prepends, keeps existing body, and never double-marks', () =>
   const base = { text: '', sensitive: false }
   const marked = withAgeNote(base, 18)
   assert.match(marked.text, /^🔞 Age-restricted on YouTube/)
-  assert.equal(marked.sensitive, true)
+  // `adult` since 2026-11-29 (it was `sensitive`, the [sensitive] label): the same spelling as normalizeYouTube.
+  assert.equal(marked.adult, true)
+  assert.equal(marked.sensitive, false)
 
   // The owner's requirement was KEEP THE CARD AND ADD TO IT — an existing body survives, below the note.
   const withBody = withAgeNote({ text: 'a real caption', sensitive: false }, 18)

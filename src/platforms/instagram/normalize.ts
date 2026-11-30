@@ -865,8 +865,9 @@ export function instagramCopyrightBlocked(html: unknown): boolean {
  * "signed-in viewers only" would be a guess on the second. What is true in both is what the card says.
  *
  * THE CAUSE IS NAMED ONLY WHEN INSTAGRAM NAMES IT. Passed `'age_restricted'` (instagramAudienceGate, which reads
- * Instagram's own gate answer), the card carries IG_AGE_NOTE instead, and is marked sensitive the way YouTube's
- * age note marks it. Anything else keeps the neutral note above.
+ * Instagram's own gate answer), the card carries IG_AGE_NOTE instead, and is marked `adult` the way YouTube's
+ * age note marks it (`sensitive` until 2026-11-29, when the owner decided an 18+ rating carries no label).
+ * Anything else keeps the neutral note above.
  *
  * REELS ONLY, read off the canonical, which is `/reel/` only when the page itself said so (canonicalFor). A /p/
  * post with one picture is a photo as often as not, and a note on a photo would be the false claim this replaces.
@@ -886,7 +887,7 @@ export function withNoVideoNote<T extends Post | null>(post: T, gate?: 'age_rest
   if (!post || !reelLacksVideo(post)) return post
   const cur = typeof post.text === 'string' ? post.text : ''
   if (cur.includes(IG_NO_VIDEO_NOTE) || cur.includes(IG_AGE_NOTE)) return post
-  if (gate === 'age_restricted') return { ...post, text: cur ? `${IG_AGE_NOTE}\n\n${cur}` : IG_AGE_NOTE, sensitive: true }
+  if (gate === 'age_restricted') return { ...post, text: cur ? `${IG_AGE_NOTE}\n\n${cur}` : IG_AGE_NOTE, adult: true }
   return { ...post, text: cur ? `${IG_NO_VIDEO_NOTE}\n\n${cur}` : IG_NO_VIDEO_NOTE }
 }
 

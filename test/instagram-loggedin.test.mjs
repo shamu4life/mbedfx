@@ -258,6 +258,7 @@ test('the MA wall with an account in the pool: one logged-in read in yt-dlp\'s s
     assert.ok(post, 'a card, not the 🔞 wall')
     assert.ok(post.media.some(m => m.kind === 'video' && m.url.startsWith('https://')), JSON.stringify(post.media))
     assert.equal(post.sensitive, false)
+    assert.equal(post.adult, true, 'drawn only after an age verdict, so it carries the 18+ rating, which no card labels')
     assert.equal(report.reason, undefined, 'no gate rides out on the report: the post rendered')
     const [read, ...more] = restore.logins()
     assert.equal(more.length, 0, 'ONE read')
@@ -289,6 +290,7 @@ test('the reel wall with an account in the pool: the cover-with-🔞-note become
     assert.ok(post.media.some(m => m.kind === 'video'), JSON.stringify(post.media))
     assert.ok(!post.text.includes(IG_AGE_NOTE), 'the note says sign-in is required; it was supplied')
     assert.equal(post.sensitive, false)
+    assert.equal(post.adult, true)
     assert.equal(restore.logins().length, 1)
     const got = igOutcomes(env)
     assert.ok(got.includes('login_recovered') && got.includes('fullpage_recovered'), JSON.stringify(got))
@@ -362,7 +364,10 @@ test('A DEAD SESSION FALLS BACK TO TODAY\'S 🔞 CARD and counts login_dead besi
   } finally { restore() }
 })
 
-test('a read that draws no card for any other reason is login_miss, and the reel keeps its 🔞 note and its sensitive flag', async () => {
+// REWRITTEN 2026-11-29 after merging feat/no-adult-blur (#166): withNoVideoNote now marks an age-gated reel `adult`, not
+// `sensitive`, so the unchanged cover card is asserted in the new spelling. The rule held here is the same: a miss
+// leaves today's card exactly as main draws it.
+test('a read that draws no card for any other reason is login_miss, and the reel keeps its 🔞 note and its 18+ rating', async () => {
   resetIgLoginForTests()
   const code = 'DLgdMissRLA'
   const env = envWith({ IG_ACCOUNTS: pool('SESSION-CANARY-Y') })
@@ -371,7 +376,8 @@ test('a read that draws no card for any other reason is login_miss, and the reel
   try {
     const post = await liveFetchPost({ p: 'ig', kind: 'p', code }, env, 'discord')
     assert.ok(post.text.startsWith(IG_AGE_NOTE), 'today\'s cover card, unchanged')
-    assert.equal(post.sensitive, true, 'withNoVideoNote\'s semantics are left as they are (feat/no-adult-blur owns that)')
+    assert.equal(post.adult, true, 'withNoVideoNote rates the cover 18+, as main does')
+    assert.equal(post.sensitive, false, 'and draws no [sensitive] label for it')
     const got = igOutcomes(env)
     for (const o of ['reel_age_gated', 'pool_unused', 'login_miss']) assert.ok(got.includes(o), `${o}: ${JSON.stringify(got)}`)
     assert.ok(!got.includes('login_dead'), 'nothing in the answer blames the account')

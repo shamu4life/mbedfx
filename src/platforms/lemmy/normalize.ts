@@ -172,6 +172,9 @@ export function normalizeLemmy(
       likes: num(counts?.score),
       replies: num(counts?.comments),
     },
-    sensitive: post.nsfw === true,
+    // Lemmy's NSFW flag is an 18+ rating, the same field as Reddit's, so it is `adult` and draws no label
+    // (types.ts Post.adult, 2026-11-29). This normalizer reads no content-warning text, so `sensitive` stays false.
+    sensitive: false,
+    ...(post.nsfw === true ? { adult: true as const } : {}),
   }
 }

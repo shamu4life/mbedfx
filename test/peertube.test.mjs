@@ -181,6 +181,11 @@ test('the real videos normalize end to end', () => {
   assert.equal(p1.media[0].duration, 215)
   assert.equal(p1.createdAt.getUTCFullYear(), 2026)
   assert.equal(p1.sensitive, false)
+  assert.equal(p1.adult, undefined)
+  // PeerTube's NSFW flag is its 18+ rating: `adult` since 2026-11-29, never `sensitive`, so no card label.
+  const nsfw = normalizePeerTube({ ...VIDEO, nsfw: true }, REF)
+  assert.equal(nsfw.adult, true)
+  assert.equal(nsfw.sensitive, false)
   assert.match(p1.canonical, /^https:\/\/framatube\.org\/w\//, 'the PASTED instance, not the origin')
 
   const p2 = normalizePeerTube(BLENDER, { p: 'pt', host: 'video.blender.org', id: '8wqZmey8w3MAWcbK5kSTMV' })

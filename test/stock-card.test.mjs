@@ -61,7 +61,11 @@ test('stockState(): yt, no playable video, not sensitive, no promise pending', (
   const ref = ytRef('stockst0001')
   assert.equal(stockState({ ...ytPost(ref), media: [{ kind: 'image', url: 'x', w: 1, h: 1, posterOnly: true }] }), true)
   assert.equal(stockState({ ...ytPost(ref), media: [{ kind: 'image', url: 'x', w: 1, h: 1, posterOnly: true, pendingMux: true }] }), false, 'a promise is coming: no stock')
-  assert.equal(stockState({ ...ytPost(ref), sensitive: true, media: [{ kind: 'image', url: 'x', w: 1, h: 1 }] }), false, 'age-gated: the embed would demand a sign-in')
+  // `adult` since 2026-11-29, when the age gate moved off `sensitive` so it stops labelling the card. The stock
+  // player still stays away from it. The `sensitive` row is a post cached before that deploy, which still
+  // carries the old spelling for up to POST_TTL.
+  assert.equal(stockState({ ...ytPost(ref), adult: true, media: [{ kind: 'image', url: 'x', w: 1, h: 1 }] }), false, 'age-gated: the embed would demand a sign-in')
+  assert.equal(stockState({ ...ytPost(ref), sensitive: true, media: [{ kind: 'image', url: 'x', w: 1, h: 1 }] }), false, 'age-gated, cached before the rename')
   assert.equal(stockState(ytPost(ref)), false, 'a playable video is not a stock state')
   assert.equal(stockState({ ...ytPost(ref), ref: { p: 'x', kind: 'status', id: '1' }, media: [{ kind: 'image', url: 'x', w: 1, h: 1 }] }), false, 'yt only')
 })

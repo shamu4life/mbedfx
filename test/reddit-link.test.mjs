@@ -281,13 +281,24 @@ test('A LINKED POST THAT NEVER LOADS ENDS THE DOCUMENT ON TIME, counted pending'
   assert.equal(rowsOf(ae, 'link_pending').length, 1)
 })
 
-test('AN AGE-GATED LINKED VIDEO MAKES THE REDDIT CARD SENSITIVE', async () => {
-  // The `[sensitive]` prefix is the only signal on the spoof path (embed.ts isSensitive), and this repo has
-  // regressed on it before. A Reddit post linking a gated video carries the gated video's thumbnail.
+/**
+ * REWRITTEN 2026-11-29. This pinned the `[sensitive]` prefix on a Reddit card linking an age-gated video,
+ * which is what the gate's `sensitive: true` drew. The owner decided an 18+ rating unfurls unlabelled and
+ * unblurred, so the gate is `adult` now (types.ts Post.adult), and the card carries no label. What the
+ * test still pins is the carry itself (worker.ts withLinked): a Reddit post linking a gated video is no
+ * less gated, so /_api/v1 says `adult` and `sensitive` for it, the same as for the video pasted directly.
+ */
+test('AN AGE-GATED LINKED VIDEO MAKES THE REDDIT CARD ADULT, and labels nothing', async () => {
   const rd = rdRef('lnk0020')
-  const yt = { p: 'yt', id: 'lnkNNNNNN20', post: (ref) => ({ ...ytPost(ref, { gated: true }), sensitive: true }) }
+  const yt = { p: 'yt', id: 'lnkNNNNNN20', post: (ref) => ({ ...ytPost(ref, { gated: true }), adult: true }) }
   const j = await (await handle(bot(activity(rd)), envWith({ resolver: failingResolver() }), retainingCtx(), depsFor(rd, yt))).json()
-  assert.match(j.content, /^\[sensitive\]/)
+  assert.doesNotMatch(j.content, /\[sensitive\]/, 'an adult rating is not labelled')
+  assert.equal('sensitive' in j, false, 'nor blurred')
+  const target = encodeURIComponent(`https://www.reddit.com/r/${rd.sub}/comments/${rd.id}/x/`)
+  const api = await (await handle(human(`https://mbedfx.app/_api/v1?url=${target}`), envWith({ resolver: failingResolver() }), retainingCtx(), depsFor(rd, yt))).json()
+  assert.equal(api.post.platform, 'rd', 'precondition: the Reddit card')
+  assert.equal(api.post.adult, true, 'the linked video\'s rating is carried onto the Reddit card')
+  assert.equal(api.post.sensitive, true, 'and the API\'s `sensitive` keeps the meaning it had')
 })
 
 test('A LINK TO A VIDEO THAT CAN NEVER MUX COSTS NO CONTAINER CALL on the document, the preview or the API', async () => {

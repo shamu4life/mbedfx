@@ -134,10 +134,18 @@ export function redditFullRender(html: string): boolean {
 const BLUR_BUTTON = /<shreddit-embed-spoiler-button\b/
 
 /**
- * THE POST IS SPOILER-TAGGED: blurred, and not for being adult. A post that is both reads as NSFW only (its
- * overlay names the adult content), so it keeps the `[sensitive]` label and its body, the same as before.
- * Arctic Shift's `spoiler` flag disagreed with the live page twice in that sample (one tag added and one
- * removed after the archive read the post), which is why the page decides.
+ * THE POST IS SPOILER-TAGGED: blurred, and not for being adult. Arctic Shift's `spoiler` flag disagreed with
+ * the live page twice in that sample (one tag added and one removed after the archive read the post), which
+ * is why the page decides.
+ *
+ * AN NSFW POST IS NEVER A SPOILER ON THIS PATH, because this page cannot say whether it is one. The overlay
+ * button is the same for both, and the screenview JSON carries `nsfw` and no spoiler field at all (checked on
+ * reddit-embed-nsfw-video.html: id, url, translation_state, nsfw, created_timestamp, type). So a post tagged
+ * both reads as NSFW only here and keeps its body, as it always did. Guessing the spoiler from the button
+ * would turn every NSFW post into one. The archive and OAuth paths below can read the tag, and since
+ * 2026-11-29 they honour it on an NSFW post too, so the paths differ for this one pair: until that day the
+ * NSFW label was still there to warn, and once NSFW stopped drawing anything (Post.adult) the author's spoiler
+ * tag was the only mark left to keep.
  */
 function spoilerTagged(html: string, post: Any | null): boolean {
   return BLUR_BUTTON.test(html) && post?.nsfw !== true
@@ -639,7 +647,10 @@ function buildFromEmbed(
       likes: Number.isFinite(score) ? score : undefined,
       replies: Number.isFinite(comments) ? comments : undefined,
     },
-    sensitive: post.nsfw === true,
+    // Reddit's NSFW tag is its 18+ rating: `adult`, never `sensitive`, so the card carries no label
+    // (types.ts Post.adult, 2026-11-29). The same on the archive and feed paths below.
+    sensitive: false,
+    ...(post.nsfw === true ? { adult: true as const } : {}),
   }
 }
 
@@ -796,10 +807,16 @@ function archiveFacts(r: Any): ArchiveFacts | null {
   const sub = typeof rec.subreddit === 'string' && REDDIT_SUB.test(rec.subreddit) ? rec.subreddit : null
   if (!sub) return null
   const nsfw = rec.over_18 === true || live.nsfw
-  // NSFW wins, as on the embed path (spoilerTagged): a post that is both reads as NSFW and keeps its body.
   // The archive's flag can be stale (caption.ts measured two disagreements with the live page), and the blur
   // is the only live sign; neither sees a tag added later to a post with no picture.
-  return { rec, live, sub, nsfw, spoiler: !nsfw && (rec.spoiler === true || live.blurred) }
+  //
+  // A POST TAGGED BOTH IS A SPOILER HERE SINCE 2026-11-29, and adult as well. Until then NSFW won, as it still
+  // does on the embed path (spoilerTagged), because the NSFW label warned for both; NSFW now draws nothing
+  // (Post.adult), so the author's spoiler tag is honoured where it can be read. ON AN NSFW POST ONLY THE
+  // RECORD'S TAG COUNTS, never the blurred og:image: Reddit's blur on an NSFW picture has not been measured,
+  // and reading it as a spoiler would be a guess. The record's tag can be stale in either direction.
+  const spoiler = nsfw ? rec.spoiler === true : rec.spoiler === true || live.blurred
+  return { rec, live, sub, nsfw, spoiler }
 }
 
 /**
@@ -925,7 +942,8 @@ function buildFromArchive(r: Any, ref: Extract<PostRef, { p: 'rd' }>): Post | nu
     createdAt: created,
     media: archiveMedia(rec, type, r.gifHead),
     counts: { likes: live.likes, replies: live.replies },
-    sensitive: nsfw,
+    sensitive: false,
+    ...(nsfw ? { adult: true as const } : {}),
   }
 }
 
@@ -1003,18 +1021,23 @@ function buildFromOAuth(raw: unknown, ref: Extract<PostRef, { p: 'rd' }>, gifHea
     author: { name: `u/${d.author}`, handle: d.author, url: `https://www.reddit.com/user/${d.author}` },
     // Title/body split so the renderer can bold the headline (same as the embed path). selftext is
     // MARKDOWN here, which the cards showed raw (asterisks, `[text](url)`) until 2026-10-11. A
-    // spoiler-tagged post is `[spoiler]`, as on the embed path, and on the same terms: an NSFW post is
-    // read as NSFW only, because the embed page cannot see its spoiler tag and both renders share a key.
+    // spoiler-tagged post is `[spoiler]`, as on the embed path.
+    //
+    // AN NSFW POST TAGGED A SPOILER IS ONE, SINCE 2026-11-29, and adult as well. Until then it was read as
+    // NSFW only, to match the embed page, which cannot see the tag on an NSFW post (spoilerTagged), and
+    // because the NSFW label still warned. NSFW draws nothing now (Post.adult), so this listing, which names
+    // the tag outright, keeps it. The embed page still cannot, so the two renders differ for this one pair.
     title: d.title,
-    text: d.spoiler === true && d.over_18 !== true
+    text: d.spoiler === true
       ? SPOILER_MARK
       : capBody(typeof d.selftext === 'string' ? redditMarkdownToText(d.selftext) : ''),
     ...(d.is_self !== true ? (l => (l ? { link: l } : {}))(linkOf('link', d.url)) : {}),
-    ...(d.spoiler === true && d.over_18 !== true ? { spoiler: true as const } : {}),
+    ...(d.spoiler === true ? { spoiler: true as const } : {}),
     createdAt: created,
     media: redditOAuthMedia(d, gifHead),
     counts: { likes: Number(d.score) || 0, replies: Number(d.num_comments) || 0 },
-    sensitive: d.over_18 === true,
+    sensitive: false,
+    ...(d.over_18 === true ? { adult: true as const } : {}),
   }
 }
 

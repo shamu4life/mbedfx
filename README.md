@@ -68,6 +68,7 @@ A bare `dai.ly`, `redd.it` or `pin.it` code doesn't say which site it came from 
 - The first paste of a video nobody has shared yet can show the cover image while the video is still being prepared. Discord keeps that first card in the message and caches the link for about half an hour, so a repost after that plays the video.
 - Videos over 25 minutes come through as a thumbnail.
 - Age-gated Instagram posts need a logged-in account to read. On an instance with a throwaway Instagram account in `IG_ACCOUNTS` they should get a normal card that plays (not yet tried against Instagram, see [docs/CREDENTIALS.md](docs/CREDENTIALS.md)); without one they get the 🔞 card.
+- A post marked 18+ on its site (age-restricted, NSFW, sensitive media) shows like any other, with no blur and no label. A content warning, such as one written on Mastodon or Misskey or Bluesky's graphic-media label, still gets a `[sensitive]` label, and a Reddit spoiler is still blurred.
 - Every site here is read through endpoints nobody documents, and they change without warning. When one breaks, the card tells you the post couldn't be loaded.
 - Translations come from a machine. Check the original underneath.
 - There's no uptime guarantee. It's a hobby project on Cloudflare Workers. It will probably be fine.
