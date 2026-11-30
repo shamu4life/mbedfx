@@ -233,33 +233,35 @@ what a wrong-typed `width` or `height` becomes.
 
 ### `sensitive` and `adult`
 
-`adult` is `true` when the platform itself rates the post 18+. That means YouTube's age restriction,
-Instagram's age gate, Reddit's and Lemmy's NSFW flag, X's `possibly_sensitive`, Bluesky's `porn`,
-`sexual`, `nudity` and `graphic-media` labels, Imgur's mature flag, PeerTube's NSFW flag, and Twitch's
-`SexualThemes` and `DrugsIntoxication` labels. The other sites publish no such rating, so `adult` is
-always `false` for them.
+`adult` is `true` when the post carries an 18+ rating, set by the platform or by the poster through one
+of the platform's flags. That means YouTube's age restriction, Instagram's age gate, Reddit's and
+Lemmy's NSFW flag, X's `possibly_sensitive`, Bluesky's `porn`, `sexual` and `nudity` labels, Imgur's
+mature flag, PeerTube's NSFW flag, and Twitch's `SexualThemes` and `DrugsIntoxication` labels. The
+other sites publish no such rating, so `adult` is always `false` for them.
 
-`sensitive` is `true` for every `adult` post. It is also `true` when the author put a content warning
-on the post or marked its media sensitive, which only Mastodon and Misskey let an author do. That is
-what it meant before `adult` existed (added 2026-11-29), so a consumer that hides `sensitive` posts
-still hides the same ones. A post that is `sensitive` and not `adult` carries its author's warning.
-Both fields describe the post's own flags. A quoted post's flags aren't published, and neither is its
-media ([`quote`](#quote)). `contentFlags` (`src/worker.ts`) computes them.
+`sensitive` is `true` for every `adult` post, and for a post with a content warning: one written on
+Mastodon or Misskey, media its author marked sensitive there, or Bluesky's `graphic-media` label. That
+is what it meant before `adult` was added on 2026-11-29, so a consumer that hides `sensitive` posts
+still hides the same ones. A post that is `sensitive` and not `adult` carries a content warning only.
+A Bluesky post can carry both kinds. The two fields describe only the post's own flags. A quoted post's flags
+aren't published, and neither is its media ([`quote`](#quote)). `contentFlags` (`src/worker.ts`)
+computes them.
 
 Since 2026-11-29 the cards treat them differently, on the owner's decision, and neither is blurred. An
-`adult` post unfurls like any other post, with no label. An author's warning puts `[sensitive]` at
-the start of the card's body and of `og:description`, though never in `text`. A quoted post with its
-author's warning gets the label too, when it adds a picture to the card (`isSensitive`,
-`src/render/embed.ts`).
+`adult` post unfurls like any other post, with no label. A content warning puts `[sensitive]` at the
+start of the card's body and of `og:description`, though never in `text`, even on a post that is also
+`adult`. A quoted post with a content warning gets the label as well, when it adds a picture to the
+card (`isSensitive`, `src/render/embed.ts`).
 
 ### `spoiler`
 
 `true` when the whole post is tagged a spoiler, which only Reddit's tag sets today. `text` is then
 exactly `[spoiler]`, whatever the post says, and `media` is unchanged: the cards ask Discord to blur
-it rather than leave it out. `spoiler` is separate from `sensitive` and `adult`. A Reddit post that is
-both NSFW and a spoiler is published as `adult` only, with its text, because Reddit's page names the
-adult content and not the spoiler. Since 2026-11-29 that post's card has no label and no blur, so
-nothing on it says it holds a spoiler.
+it rather than leave it out. `spoiler` is separate from `sensitive` and `adult`, and a post can be a
+spoiler and `adult` at once. Since 2026-11-29 a Reddit post tagged both NSFW and spoiler is both when it
+was read from Reddit's API or from the Arctic Shift archive, which name the tag (the archive's copy can
+be out of date). Reddit's embed page can't show the tag on an NSFW post, so a post read from there is
+`adult` only and keeps its text. Which source answered is not published.
 
 ### `width` and `height`
 

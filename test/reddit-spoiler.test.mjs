@@ -79,9 +79,15 @@ test('THE OAUTH LISTING NAMES THE TAG OUTRIGHT, on the same terms as the page', 
   const tagged = normalizeReddit({ source: 'json', data: listing({ spoiler: true }) }, ref)
   assert.equal(tagged.spoiler, true)
   assert.equal(tagged.text, '[spoiler]')
+  // REWRITTEN 2026-11-29. This pinned "NSFW wins": a post tagged both was not a spoiler, to match the embed
+  // page, which cannot see the tag on an NSFW post. The NSFW label warned for both then. NSFW draws nothing
+  // since that day (Post.adult), so this listing, which names the tag outright, keeps the spoiler, and the
+  // post is adult as well. The embed page still reads such a post as NSFW only (the test above).
   const both = normalizeReddit({ source: 'json', data: listing({ spoiler: true, over_18: true }) }, ref)
-  assert.equal('spoiler' in both, false, 'NSFW wins, as on the page, because both renders share a cache key')
-  assert.equal(both.text, 'the reveal')
+  assert.equal(both.spoiler, true, 'the author\'s tag is kept')
+  assert.equal(both.text, '[spoiler]')
+  assert.equal(both.adult, true, 'and the rating with it')
+  assert.equal(both.sensitive, false)
 })
 
 /** Global fetch answered per host; every request recorded. */

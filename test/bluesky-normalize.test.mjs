@@ -213,12 +213,13 @@ test('gallery#view embeds are extracted as images', () => {
 })
 
 /**
- * REWRITTEN 2026-11-29. This pinned `sensitive: true` for the adult labels, which drew the `[sensitive]`
- * label on the card. The owner decided an 18+ rating unfurls unlabelled, so the labels now set `adult`
- * (types.ts Post.adult) and `sensitive` stays false. The rule the test was written for is unchanged:
- * the label's VALUE decides, and a third-party labeler's tag does not.
+ * REWRITTEN 2026-11-29. This pinned `sensitive: true` for all four content labels, which drew the
+ * `[sensitive]` label on the card. The owner decided an 18+ rating unfurls unlabelled and an author's
+ * warning keeps its label, so the set splits by value: `porn`, `sexual` and `nudity` set `adult` (types.ts
+ * Post.adult), and `graphic-media`, a content warning the author adds, stays `sensitive`. The rule the
+ * test was written for is unchanged: the label's VALUE decides, and a third-party labeler's tag does not.
  */
-test('the adult labels set adult, by label VALUE, and never sensitive', () => {
+test('the adult labels set adult and the graphic-media warning sets sensitive, by label VALUE', () => {
   const withLabel = (val) => ({
     thread: {
       post: {
@@ -230,11 +231,14 @@ test('the adult labels set adult, by label VALUE, and never sensitive', () => {
     },
   })
 
-  for (const val of ['porn', 'sexual', 'nudity', 'graphic-media']) {
+  for (const val of ['porn', 'sexual', 'nudity']) {
     const post = normalizeBluesky(withLabel(val), ref)
     assert.equal(post.adult, true, `${val} is in the adult vocabulary`)
     assert.equal(post.sensitive, false, `${val} is a rating, not the author's warning, so the card draws no label`)
   }
+  const gore = normalizeBluesky(withLabel('graphic-media'), ref)
+  assert.equal(gore.sensitive, true, 'graphic-media is a content warning, so the card keeps the label')
+  assert.equal(gore.adult, undefined, 'and it is not an 18+ rating')
 
   const spam = normalizeBluesky(withLabel('spam'), ref)
   assert.equal(spam.adult, undefined, 'a benign third-party label must NOT mark the post adult')

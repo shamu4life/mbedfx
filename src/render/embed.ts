@@ -302,22 +302,21 @@ export const mediaOf = (post: Post | undefined): Media[] => {
  * a picture to the gallery — because §7's hoist made the second case reachable and nothing else
  * followed it.
  *
- * THE AUTHOR'S WARNING ONLY, SINCE 2026-11-29, AND THE ADULT LABEL IS GONE ON PURPOSE. Post.sensitive
- * is now a content warning or media the author marked (Mastodon, Misskey). A platform's 18+ rating
- * moved to Post.adult, and this predicate does not read it: the owner decided that an adult-rated post
- * unfurls with no `[sensitive]` label and no blur. Adding `isAdult(post)` here would undo that
- * decision on every head at once, so test/adult-rating.test.mjs pins the absence on each surface. The
- * faab291 regression mentioned below was a CW-shaped post losing its label, and that still cannot
- * happen.
+ * CONTENT WARNINGS ONLY, SINCE 2026-11-29, AND THE ADULT LABEL IS GONE ON PURPOSE. Post.sensitive is now
+ * a content warning: one the author wrote or media they marked (Mastodon, Misskey), or Bluesky's
+ * graphic-media label. An 18+ rating moved to Post.adult, and this predicate does not read it: the owner
+ * decided that an adult-rated post unfurls with no `[sensitive]` label and no blur. Adding `isAdult(post)`
+ * here would undo that decision on every head at once, so test/adult-rating.test.mjs pins the absence on
+ * each surface. The faab291 regression mentioned below was a CW-shaped post losing its label, and that
+ * still cannot happen.
  *
  * WHY A QUOTE COUNTS. This was written for Bluesky, whose normalizer computes the flag PER post from
  * that post's own labels and attaches them to the record that HOLDS the media, so `parent` unflagged
- * with `quote` flagged is the ordinary shape: unlabelled commentary quoting a self-labelled post. Those
- * labels are adult ratings now, so a Bluesky quote no longer reaches this branch, and the rule stays
- * for a quoted post that carries an author's warning. Before it, the hoist shipped a flagged quote's
- * image to a Discord viewer with the warning on no surface at all, and §7 is what created the
- * exposure: pre-hoist the picture reached nobody, because the plain head drew the avatar and
- * media_attachments was empty.
+ * with `quote` flagged is the ordinary shape: unlabelled commentary quoting a self-labelled post. Of
+ * those labels only graphic-media reaches this branch now; porn, sexual and nudity are adult ratings and
+ * label nothing. Before this rule, the hoist shipped a flagged quote's image to a Discord viewer with the
+ * warning on no surface at all, and §7 is what created the exposure: pre-hoist the picture reached
+ * nobody, because the plain head drew the avatar and media_attachments was empty.
  *
  * That matters more here than the usual "nice to have a label", because mastodon.ts deliberately
  * emits `spoiler_text: ''` and no `sensitive` field — Mastodon's blur mechanism would hide

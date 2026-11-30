@@ -122,8 +122,8 @@ test('the fields that can change are Reddit\'s or left out; the archive\'s froze
 })
 
 // `.adult` since 2026-11-29, when Reddit's NSFW moved off `sensitive` so that it stops labelling the card
-// (types.ts Post.adult). Every assertion below is otherwise the one it was.
-test('NSFW is either source\'s, and a spoiler hides the body, with NSFW winning when a post is both', () => {
+// (types.ts Post.adult). The last block, a post tagged both, is rewritten that day: see its note.
+test('NSFW is either source\'s, a spoiler hides the body, and a post tagged both is both on this path', () => {
   const nsfw = (got, sub) => normalizeReddit(got, { p: 'rd', sub, id: got.id }).adult === true
   assert.equal(nsfw(archived('1x2fqyu', 'nsfw-video'), 'HonkaiStarRail'), true)
   // Reddit's "[Mature Content]" alone, as for a post marked NSFW after the archive read it.
@@ -139,10 +139,24 @@ test('NSFW is either source\'s, and a spoiler hides the body, with NSFW winning 
   // 1x34r8f: Reddit blurs a spoiler's og:image (`blur=40`), which marks it even when the archive's flag is stale.
   const image = normalizeReddit(archived('1x34r8f', 'spoiler-image', r => ({ ...r, spoiler: false })), { p: 'rd', sub: 'OnePiece', id: '1x34r8f' })
   assert.equal(image.spoiler, true)
+  /**
+   * REWRITTEN 2026-11-29. This asserted that a post tagged both reads as NSFW only, "as on the embed path",
+   * so the two renders of one post agreed. They now differ for this pair, on purpose. The embed page cannot
+   * see a spoiler tag on an NSFW post (its overlay is shared and its screenview JSON has no spoiler field), so
+   * it still reads NSFW only. The archive record names the tag, and since NSFW stopped drawing a label that
+   * day (Post.adult), the tag is the only mark left to keep, so this path honours it.
+   */
   const both = normalizeReddit(archived('1x2tkke', 'spoiler-text', r => ({ ...r, over_18: true })), { p: 'rd', sub: 'OnePiece', id: '1x2tkke' })
-  assert.equal(both.spoiler, undefined, 'an NSFW post reads as NSFW only, as on the embed path')
-  assert.equal(both.adult, true)
+  assert.equal(both.spoiler, true, 'the archive names the tag, so the post is a spoiler')
+  assert.equal(both.text, '[spoiler]')
+  assert.equal(both.adult, true, 'and adult')
   assert.equal(both.sensitive, false)
+  assert.equal(redditCaptionSource(archived('1x2tkke', 'spoiler-text', r => ({ ...r, over_18: true }))), null, 'no body is counted for it either')
+  // ON AN NSFW POST ONLY THE RECORD'S TAG COUNTS. A blurred og:image is not read as a spoiler there, because
+  // Reddit's blur on an NSFW picture has not been measured: 1x34r8f with the archive's tag removed and NSFW set.
+  const blurredOnly = normalizeReddit(archived('1x34r8f', 'spoiler-image', r => ({ ...r, spoiler: false, over_18: true })), { p: 'rd', sub: 'OnePiece', id: '1x34r8f' })
+  assert.equal(blurredOnly.spoiler, undefined)
+  assert.equal(blurredOnly.adult, true)
 })
 
 test('a link under the wrong subreddit still renders the post, and that subreddit\'s tagline is not taken for its body', () => {

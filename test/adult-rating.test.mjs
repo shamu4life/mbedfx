@@ -7,7 +7,7 @@ import { refKey } from '../src/refkey.ts'
 import { encodeStatusId } from '../src/statusid.ts'
 import { render } from '../src/render/index.ts'
 import { toMastodonStatus } from '../src/render/mastodon.ts'
-import { galleryCardJson } from '../src/render/componentembed.ts'
+import { galleryCardJson, takesGalleryCard } from '../src/render/componentembed.ts'
 import { isAdult, isSensitive } from '../src/render/embed.ts'
 import { normalizeYouTube, withAgeNote } from '../src/platforms/youtube/normalize.ts'
 import { withNoVideoNote } from '../src/platforms/instagram/normalize.ts'
@@ -25,9 +25,11 @@ import { normalizeMisskey } from '../src/platforms/misskey/normalize.ts'
  * AN ADULT RATING IS NOT A WARNING, AND THE CARDS STOPPED TREATING IT AS ONE ON 2026-11-29.
  *
  * The owner's decision: a post that a PLATFORM rates 18+ unfurls in Discord like any other post, with no
- * blur and no `[sensitive]` label. A warning the AUTHOR chose (a
- * Mastodon or Misskey content warning, media they marked sensitive) keeps exactly what it had: the
- * label, and no blur. A Reddit spoiler keeps its blur and its `[spoiler]` body (test/reddit-spoiler.test.mjs).
+ * blur and no `[sensitive]` label. A content warning the AUTHOR chose (a Mastodon or Misskey content
+ * warning, media they marked sensitive, Bluesky's graphic-media label) keeps exactly what it had: the
+ * label, and no blur. A Reddit spoiler keeps its blur and its `[spoiler]` body (test/reddit-spoiler.test.mjs),
+ * and since the same day a Reddit post tagged both NSFW and spoiler is a spoiler too, where the tag can be
+ * read (the last test here).
  *
  * Until then both meanings rode one flag, Post.sensitive, and every renderer labelled it. The ratings now
  * set Post.adult, which no card draws, and Post.sensitive is the author's warning alone (types.ts). So
@@ -75,17 +77,22 @@ const redditListing = over => ({ source: 'json', data: [{ data: { children: [{ d
 const guest = load('twitter-guest-tweet.json')
 const guestRated = structuredClone(guest)
 guestRated.data.tweetResult.result.legacy.possibly_sensitive = true
-const bskyLabelled = val => ({
+// `src` is the author's own DID for a self-label, and a moderation service's DID otherwise. The split is by
+// value whatever the source (bluesky/normalize.ts ADULT_LABELS), so each kind is tried from both.
+const SELF = 'did:plc:root'
+const LABELER = 'did:plc:ar7c4by46qjdydhdevvrndac'
+const bskyLabelled = (vals, src = SELF) => ({
   thread: {
     post: {
       uri: 'at://did:plc:root/app.bsky.feed.post/adultkey',
       author: { handle: 'root.bsky.social' },
       record: { text: 'labelled', createdAt: '2026-07-01T00:00:00Z' },
-      labels: [{ val, src: 'did:plc:root', uri: 'at://did:plc:root/app.bsky.feed.post/adultkey' }],
+      labels: [vals].flat().map(val => ({ val, src, uri: 'at://did:plc:root/app.bsky.feed.post/adultkey' })),
       embed: { $type: 'app.bsky.embed.images#view', images: [{ fullsize: 'https://cdn.bsky.app/a.jpg', aspectRatio: { width: 4, height: 3 } }] },
     },
   },
 })
+const BS_REF = { p: 'bs', handle: 'root.bsky.social', rkey: 'adultkey' }
 const LEMMY = load('lemmy-post-federated.json').post_view
 const PEERTUBE = load('peertube-video.json')
 const clip = load('twitch-clip-maturegame.json').data.clip
@@ -108,8 +115,8 @@ const ADULT = [
   ['Reddit NSFW, the feed', () => normalizeReddit(redditListing({ over_18: true }), { p: 'rd', sub: 'pics', id: 'ad1' })],
   ['X possibly_sensitive, syndication', () => fromSyndication({ ...load('twitter-text.json'), possibly_sensitive: true }, { p: 'x', id: '20' })],
   ['X possibly_sensitive, GraphQL', () => fromGuest(guestRated, { p: 'x', id: '20' })],
-  ['Bluesky porn label', () => normalizeBluesky(bskyLabelled('porn'), { p: 'bs', handle: 'root.bsky.social', rkey: 'adultkey' })],
-  ['Bluesky graphic-media label', () => normalizeBluesky(bskyLabelled('graphic-media'), { p: 'bs', handle: 'root.bsky.social', rkey: 'adultkey' })],
+  ['Bluesky porn self-label', () => normalizeBluesky(bskyLabelled('porn'), BS_REF)],
+  ['Bluesky nudity label from a moderation service', () => normalizeBluesky(bskyLabelled('nudity', LABELER), BS_REF)],
   ['Lemmy NSFW', () => normalizeLemmy({ ...LEMMY, post: { ...LEMMY.post, nsfw: true } }, { p: 'lm', host: 'sopuli.xyz', kind: 'post', id: '49387259' })],
   ['PeerTube NSFW', () => normalizePeerTube({ ...PEERTUBE, nsfw: true }, { p: 'pt', host: 'framatube.org', id: 'vZNcho9kCoVzc8wZwacPtc' })],
   ['Imgur mature', () => normalizeImgurApi({ id: 'adltalb', mature: true, total: 6, items: imgurItems(6) }, { p: 'im', kind: 'album', id: 'adltalb' })],
@@ -130,6 +137,8 @@ const WARNED = [
   ['Mastodon media marked sensitive, no warning text', () => normalizeMasto({ ...MASTO_IMAGES, spoiler_text: '', sensitive: true }, MS_REF)],
   ['Misskey content warning', () => normalizeMisskey(load('misskey-note-cw.json'), MK_REF)],
   ['Misskey file marked sensitive', () => normalizeMisskey({ ...MK_IMAGES, cw: null, files: mkFiles(1) }, MK_REF)],
+  ['Bluesky graphic-media self-label', () => normalizeBluesky(bskyLabelled('graphic-media'), BS_REF)],
+  ['Bluesky graphic-media label from a moderation service', () => normalizeBluesky(bskyLabelled('graphic-media', LABELER), BS_REF)],
 ]
 
 /* ===================== the surfaces ===================== */
@@ -215,10 +224,10 @@ test('EVERY SURFACE STILL LABELS AN AUTHOR\'S WARNING, AND NONE BLURS IT', async
 })
 
 test('A POST BOTH RATED AND WARNED IS LABELLED: the warning decides, not the rating', async () => {
-  // No platform sets both today: only Mastodon and Misskey have the author's warning, and neither
-  // normalizer reads a separate rating. The rule is still worth pinning, because "no label when adult" is
-  // the obvious wrong spelling.
-  const post = { ...WARNED[0][1](), adult: true }
+  // Bluesky is the platform that can set both: one post can carry `porn` and `graphic-media`. "No label
+  // when adult" is the obvious wrong spelling of the rule, and this is the post it would get wrong.
+  const post = normalizeBluesky(bskyLabelled(['porn', 'graphic-media']), BS_REF)
+  assert.deepEqual([post.adult, post.sensitive], [true, true], 'precondition: rated and warned')
   const { status, heads } = await surfaces(post)
   assert.ok(String(status.content).startsWith('[sensitive]'), status.content)
   assert.match(heads.discord[0], /^\[sensitive\]/)
@@ -258,6 +267,9 @@ const documentOf = async ({ post }) =>
 // Each its own id, so no module-level in-flight map can hand one case's answer to another.
 const xRated = () => at('/adultx/status/2000000000000001101', ref => fromSyndication({ ...load('twitter-photo.json'), possibly_sensitive: true }, ref))
 const bsRated = () => at('/profile/root.bsky.social/post/adultbs1', ref => normalizeBluesky(bskyLabelled('sexual'), ref))
+const rdBoth = () => at('/r/OnePiece/comments/adbth1/t/', ref => normalizeReddit(redditListing({
+  subreddit: 'OnePiece', permalink: '/r/OnePiece/comments/adbth1/t/', selftext: 'the reveal', over_18: true, spoiler: true,
+}), ref))
 const xPlain = () => at('/adultx/status/2000000000000001102', ref => fromSyndication(load('twitter-photo.json'), ref))
 const msWarned = () => at('/mstdn.social/@stux/116995943988954901', ref => normalizeMasto({ ...MASTO_IMAGES, spoiler_text: 'eye contact', sensitive: true }, ref))
 
@@ -312,4 +324,29 @@ test('THE DISCORD HEAD, SERVED: og:description carries no label for an adult pos
   const { path, post } = msWarned()
   const html = await (await handle(bot(ORIGIN + path), env(), ctx(), depsOf(post))).text()
   assert.match(tagsOf(html, 'og:description')[0], /^\[sensitive\]/, 'an author\'s warning keeps it')
+})
+
+/**
+ * A REDDIT POST TAGGED BOTH NSFW AND SPOILER IS A SPOILER, AND ADULT, where the tag can be read (2026-11-29).
+ * Until then NSFW won on every path, because the embed page cannot see the tag on an NSFW post and the NSFW
+ * label warned for both. Once NSFW drew nothing, the author's spoiler tag was the only mark left, so the OAuth
+ * listing and the archive, which name it, keep it. The embed page still reads NSFW only (reddit-spoiler.test.mjs).
+ * It gets the whole spoiler treatment and no adult label: the activity document's blur, the `[spoiler]` body,
+ * a head with no media of its own, and no gallery card.
+ */
+test('A REDDIT POST TAGGED NSFW AND SPOILER GETS THE SPOILER TREATMENT, and the API says both', async () => {
+  const c = rdBoth()
+  assert.deepEqual([c.post.spoiler, c.post.adult, c.post.text], [true, true, '[spoiler]'], 'precondition: the OAuth listing reads both')
+  const j = await documentOf(c)
+  assert.equal(j.sensitive, true, 'Discord is asked to blur it, as for any spoiler')
+  assert.match(j.content, /\[spoiler\]/)
+  assert.doesNotMatch(j.content, /\[sensitive\]|the reveal/, 'no adult label, and none of the body')
+  const a = await apiOf(c)
+  assert.deepEqual([a.spoiler, a.adult, a.sensitive, a.text], [true, true, true, '[spoiler]'])
+  const pictures = Array.from({ length: 6 }, (_, i) => ({ kind: 'image', url: `https://i.redd.it/adbth${i}.jpeg`, w: 10, h: 10 }))
+  assert.equal(takesGalleryCard({ ...c.post, media: pictures }, false), false, 'a spoiler never takes the gallery card')
+  assert.equal(takesGalleryCard({ ...c.post, spoiler: undefined, media: pictures }, false), true, 'not vacuous: the same post untagged does')
+  const shown = { ...c.post, media: pictures }
+  const html = await (await handle(bot(ORIGIN + c.path), env(), ctx(), depsOf(shown))).text()
+  assert.doesNotMatch(html, /og:image|og:video|_media\//, 'the head names no picture it could show unblurred')
 })

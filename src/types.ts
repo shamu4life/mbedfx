@@ -592,10 +592,11 @@ export type Post = {
   /** Depth-limited to exactly 1: post.replyTo.replyTo is always undefined. */
   replyTo?: Post
   /**
-   * THE AUTHOR PUT A WARNING ON THIS POST: a content warning they wrote, or media they marked sensitive.
-   * Set by the Mastodon-API and Misskey normalizers, the only platforms whose authors have that switch,
-   * and false everywhere else. The cards label it `[sensitive]` (render/embed.ts isSensitive), and do not
-   * blur it: the activity document asks for Discord's blur on a spoiler only.
+   * THE POST CARRIES A CONTENT WARNING: one the author wrote, media they marked sensitive, or Bluesky's
+   * `graphic-media` label. Set by the Mastodon-API and Misskey normalizers (a CW, sensitive media) and by
+   * Bluesky's (graphic-media, whoever applied it; bluesky/normalize.ts says why), and false everywhere
+   * else. The cards label it `[sensitive]` (render/embed.ts isSensitive), and do not blur it: the activity
+   * document asks for Discord's blur on a spoiler only.
    *
    * NARROWED 2026-11-29, ON THE OWNER'S DECISION. Until then it also carried every platform's adult rating,
    * and every such post was labelled. Those ratings moved to `adult`, which no card draws. A content
@@ -604,15 +605,15 @@ export type Post = {
    */
   sensitive: boolean
   /**
-   * THE PLATFORM RATES THIS POST ADULT (18+), in its own field: YouTube's age restriction, Instagram's
-   * age gate, Reddit's and Lemmy's NSFW flag, X's possibly_sensitive, Bluesky's adult labels, Imgur's
-   * mature flag, PeerTube's NSFW flag, Twitch's sexual-themes and drugs labels. Each normalizer that
-   * reads one sets this and leaves `sensitive` false.
+   * THE POST CARRIES AN 18+ RATING, set by the platform or by the poster through the platform's own flag:
+   * YouTube's age restriction, Instagram's age gate, Reddit's and Lemmy's NSFW flag, X's
+   * possibly_sensitive, Bluesky's porn, sexual and nudity labels, Imgur's mature flag, PeerTube's NSFW
+   * flag, Twitch's sexual-themes and drugs labels. Each normalizer that reads one sets this. Only Bluesky
+   * can set `sensitive` beside it, for a post that also carries graphic-media.
    *
    * NO CARD DRAWS IT, the owner's call of 2026-11-29: an 18+ post unfurls in Discord like any other post,
-   * with no blur and no `[sensitive]` label. /_api/v1 still publishes it,
-   * as `adult` and folded into its `sensitive`, so a consumer that filters adult content keeps working
-   * (worker.ts toApiPost).
+   * with no blur and no `[sensitive]` label. /_api/v1 still publishes it, as `adult` and folded into its
+   * `sensitive`, so a consumer that filters adult content keeps working (worker.ts contentFlags).
    *
    * IT STILL STEERS ONE CHOICE THAT IS NOT A LABEL: the stock YouTube player is never offered for an
    * age-restricted video, because YouTube's embed answers it with a sign-in wall (render/embed.ts

@@ -1914,7 +1914,10 @@ const RESOLVER_SLOTS = 4
 // or a card built with the old meaning. Both live in the Cache API for 900 s (POST_TTL, RESP_TTL) and
 // carry no generation, so for up to about half an hour after the deploy an adult post can still show
 // the old `[sensitive]` label. That is the label it already had, not a false one, and stockState reads
-// the old spelling too, so a stale age-gated YouTube post still stays off the stock player. A card
+// the old spelling too, so a stale age-gated YouTube post still stays off the stock player. /_api/v1
+// reads the post cache as well: for up to POST_TTL a Post cached before the deploy makes it answer
+// `adult: false` with `sensitive: true` for an adult post, and a Reddit post tagged NSFW and spoiler keeps
+// its old reading there and on the card, NSFW only and not a spoiler. A card
 // Discord crawls in that window keeps the label for good, because Discord never re-crawls a message.
 // Adding a generation to postCacheKey to close that window would cold-start every post on every
 // platform at once, an upstream fetch per post, to fix a label that clears itself in half an hour.
@@ -5370,9 +5373,8 @@ const apiAuthor = (a: Post['author'] | undefined) => ({
  * to Post.adult, so that the cards stop labelling 18+ posts (the owner's call). The API is a published
  * contract whose consumers filter on `sensitive`, and narrowing it with the internal field would have
  * handed them every adult post as safe. So it is the union, and `adult` is the new field that tells the
- * two apart. A post with both an adult rating and a warning is possible in principle; no platform here
- * sets both, because only Mastodon and Misskey have the author's warning, and neither normalizer reads
- * a separate rating.
+ * two apart. A post can have both: Bluesky sets `sensitive` for graphic-media and `adult` for porn, sexual
+ * or nudity, and one post can carry either kind of label or both.
  */
 function contentFlags(post: Post): { sensitive: boolean; adult: boolean; spoiler: boolean } {
   const adult = isAdult(post)
