@@ -113,7 +113,12 @@ What a Free deployment does without the container (`wrangler.free.jsonc` explain
 
 - A video that needs muxing shows its cover image, YouTube cards use YouTube's own player, and
   `/_clients` answers 503.
-- `YT_ACCOUNTS` and `IG_ACCOUNTS` do nothing, because both are spent inside the container.
+- `YT_ACCOUNTS` does nothing, because it's spent inside the container. `IG_ACCOUNTS` still works
+  on age-gated Instagram posts, because the Worker reads those itself. On `*.workers.dev`, where
+  this file deploys, count on Cloudflare's Cache API storing nothing (its docs promise working cache
+  operations only on custom domains), so the post cache and the marker that keep a gated post from
+  being read twice in a colo don't hold. What still holds is each Worker instance's own limit: one
+  read per post every 15 minutes, and 3 reads a minute and 20 an hour across posts.
 
 What nobody has checked:
 
@@ -518,7 +523,7 @@ and an empty value counts as unset.
 | `REDDIT_CLIENT_ID`, `REDDIT_CLIENT_SECRET` | secret | unset | Reddit's OAuth fallback. It needs both (`fetchReddit` in `src/platforms/reddit/fetch.ts`), and runs only after the credential-free read comes back empty |
 | `REDDIT_RELAY_URL`, `REDDIT_RELAY_KEY` | secret | unset | Sends Reddit and archive reads through `relay/` ([relay/README.md](../relay/README.md)). With either missing, Reddit is read directly |
 | `YT_ACCOUNTS`, `YT_ACCOUNTS_2`, `YT_ACCOUNTS_3` | secret | unset | Cookie jars that turn an age-gated YouTube video into an ordinary card. Spent inside the container, so they need one |
-| `IG_ACCOUNTS`, `IG_ACCOUNTS_2`, `IG_ACCOUNTS_3` | secret | unset | Cookie jars spent only inside the container's Instagram mux |
+| `IG_ACCOUNTS`, `IG_ACCOUNTS_2`, `IG_ACCOUNTS_3` | secret | unset | Cookie jars of throwaway Instagram accounts. The Worker spends one on an age-gated post, one read per post, and needs no container for it. The container's Instagram mux gets one too |
 | `X_ACCOUNTS`, `X_ACCOUNTS_2`, `X_ACCOUNTS_3` | secret | unset | Changes nothing today: the call that would spend it isn't built |
 
 [docs/CREDENTIALS.md](CREDENTIALS.md) covers the three pools: the JSON each takes, how to export a
