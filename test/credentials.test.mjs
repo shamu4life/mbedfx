@@ -518,36 +518,61 @@ async function offline(body, run) {
   try { return await run() } finally { globalThis.fetch = real }
 }
 
-test('TWITTER COUNTS pool_unused WHEN X_ACCOUNTS IS SET AND THE WALL STILL HELD', async () => {
+test('TWITTER COUNTS pool_unused WHEN X CALLED THE TWEET AGE-RESTRICTED, A USABLE POOL WAS SET, AND THE WALL STILL HELD', async () => {
   /**
-   * THE DEFECT THIS PREVENTS IS A SILENT STAGING GAP. X_ACCOUNTS can be filled today and the Worker-side
-   * GraphQL call that would spend it is a later phase, so the gated tweet stays a 🔞 card — and without
-   * a counter an operator has no way to tell "my accounts are dead" from "the code does not read them
-   * yet". The predicate this replaced (`credentialSeamArmed`) was written for exactly this and was
-   * called from nowhere, which made it visible to nobody.
+   * THE DEFECT THIS PREVENTS IS A POOL THAT LOOKS FILLED AND CHANGES NOTHING, with no number saying so.
+   * The predicate this replaced (`credentialSeamArmed`) was written for exactly this and was called from
+   * nowhere, which made it visible to nobody.
    *
-   * A bare TweetTombstone on the syndication path is the MEASURED age-wall shape (recon 2026-07-19);
-   * the guest path is stubbed to the same body, which it cannot read, so the gate defaults to age —
-   * the documented behaviour, and the state a real gated tweet arrives in.
+   * REWRITTEN 2026-11-29, when the logged-in read was built (xLoggedIn in src/worker.ts). This test
+   * stubbed every url with a bare TweetTombstone, which the guest path cannot read, so the gate DEFAULTED
+   * to age, and it pinned `pool_unused` on that: the count of a staging gap, true of every 🔞 card while
+   * nothing spent the pool. Now the pool is spent only on X's own age verdict (its "Age-restricted adult
+   * content" tombstone, the captured guest fixture below), so `pool_unused` means "the read was due and
+   * the wall held". A bare tombstone, which a deleted tweet answers too, spends nothing and counts no
+   * pool_unused. The other two rows keep their rule: no pool, no count; half an account, no count.
    */
-  const { liveFetchPost } = await import('../src/worker.ts')
-  const gated = { __typename: 'TweetTombstone' }
+  const { liveFetchPost, resetXLoginForTests } = await import('../src/worker.ts')
+  const BLURRED = readFileSync(new URL('./fixtures/twitter-guest-blurred-tombstone.json', import.meta.url), 'utf8')
+  resetXLoginForTests()
+  const run = async (env, id, guestBody) => {
+    const real = globalThis.fetch
+    const asked = []
+    globalThis.fetch = async (u) => {
+      const url = String(u)
+      asked.push(url)
+      if (url.includes('cdn.syndication.twimg.com')) return Response.json({ __typename: 'TweetTombstone', tombstone: {} })
+      if (url.includes('guest/activate.json')) return Response.json({ guest_token: 'GT-FIXTURE' })
+      // The logged-in read: an empty 403, which names nothing, so a miss and not a death.
+      if (url.startsWith('https://x.com/i/api/graphql/')) return new Response('', { status: 403 })
+      if (url.includes('TweetResultByRestId')) return new Response(guestBody, { status: 200 })
+      throw new Error('unexpected url ' + url)
+    }
+    try { await liveFetchPost({ p: 'x', id }, env, 'discord') } finally { globalThis.fetch = real }
+    return asked.filter(u => u.startsWith('https://x.com/i/api/graphql/')).length
+  }
+  const usable = () => countingEnv({ X_ACCOUNTS: pool({ label: 'x1', auth_token: 'AUTH-FIXTURE', ct0: 'CT0-FIXTURE' }) })
 
-  const withPool = countingEnv({ X_ACCOUNTS: pool({ label: 'x1', auth_token: 'AUTH-FIXTURE', ct0: 'CT0-FIXTURE' }) })
-  await offline(gated, () => liveFetchPost({ p: 'x', id: '1000000000000000001' }, withPool, 'discord'))
-  assert.deepEqual(outcomes(withPool, 'x').sort(), ['age_restricted', 'pool_unused'],
-    'the gate AND the unused pool, as two distinct points — folding them would blunt the age rate')
+  const withPool = usable()
+  assert.equal(await run(withPool, '1000000000000000001', BLURRED), 1, 'X named the age gate, so the read was made')
+  assert.deepEqual(outcomes(withPool, 'x').sort(), ['age_restricted', 'login_miss', 'pool_unused'],
+    'the gate, the unused pool and why, as distinct points — folding them would blunt the age rate')
+
+  const bare = usable()
+  assert.equal(await run(bare, '1000000000000000004', JSON.stringify({ data: { tweetResult: { result: { __typename: 'TweetTombstone' } } } })), 0,
+    'a bare tombstone is the age DEFAULT, not X\'s verdict, so no read')
+  assert.deepEqual(outcomes(bare, 'x'), ['age_restricted'], 'and no pool_unused: no account could have been spent on it')
 
   const noPool = countingEnv()
-  await offline(gated, () => liveFetchPost({ p: 'x', id: '1000000000000000002' }, noPool, 'discord'))
+  assert.equal(await run(noPool, '1000000000000000002', BLURRED), 0)
   assert.deepEqual(outcomes(noPool, 'x'), ['age_restricted'],
     'no pool, no pool_unused — the counter means "configured and still walled", not "walled"')
 
-  // A pool of the WRONG SHAPE is not a configured pool. auth_token without ct0 cannot make the
-  // logged-in call, so reporting a staging gap for it would send an operator looking for the wrong bug.
+  // A pool of the WRONG SHAPE is not a configured pool. auth_token without ct0 cannot make the logged-in
+  // call, so the read says what is wrong (login_nojar) and pool_unused stays out of it.
   const halfPool = countingEnv({ X_ACCOUNTS: pool({ label: 'half', auth_token: 'AUTH-FIXTURE' }) })
-  await offline(gated, () => liveFetchPost({ p: 'x', id: '1000000000000000003' }, halfPool, 'discord'))
-  assert.deepEqual(outcomes(halfPool, 'x'), ['age_restricted'], 'half an account is not an account')
+  assert.equal(await run(halfPool, '1000000000000000003', BLURRED), 0)
+  assert.deepEqual(outcomes(halfPool, 'x').sort(), ['age_restricted', 'login_nojar'], 'half an account is not an account')
 })
 
 test('YOUTUBE COUNTS pool_unused WHEN THE JAR WAS SENT AND age_limit CAME BACK ANYWAY', async () => {
