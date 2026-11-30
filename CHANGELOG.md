@@ -35,16 +35,19 @@ Nobody else has anything to do.
   yt-dlp 2026.11.23, gallery-dl and twscrape. When X's own guest answer calls a tweet "Age-restricted
   adult content" and `X_ACCOUNTS` holds an account, the Worker reads the tweet once with that
   account's `auth_token` and `ct0`, the way yt-dlp does when it has X cookies. The card that comes
-  back is an ordinary one, with the video, no blur and no label, and `/_api/v1` marks it `adult`.
-  An ordinary, deleted, protected or suspended tweet never spends an account, and neither does a
-  padded id. The limits are Instagram's: at most one read of a tweet every 15 minutes per Worker
-  instance (and per colo on a custom domain), 3 reads a minute and 20 an hour per instance, and only
-  what's left of the request's time. A 429 or an exhausted `x-rate-limit-remaining` rests that
-  account until X's reset, for 15 minutes at most. `login_dead` goes up when X says an account is
-  logged out, suspended or locked. `login_withheld` is new: X answered a working account and kept
-  the media back, which usually means the account's age or sensitive-media setting. `pool_unused` on
-  `x` now counts only the 🔞 cards served after X's own age verdict with a usable account in the
-  pool. `docs/CREDENTIALS.md` covers exporting `auth_token` and `ct0`, and the checks to run after.
+  back is an ordinary one, with the video if the tweet has one, no blur and no label, and
+  `/_api/v1` marks it `adult`. An ordinary, deleted, protected or suspended tweet never spends an
+  account, and neither does a padded id. The limits are Instagram's: at most one read of a tweet
+  every 15 minutes per Worker instance (and per colo on a custom domain), 3 reads a minute and 20 an
+  hour per instance, and only what's left of the request's time. A 429 or an exhausted
+  `x-rate-limit-remaining` rests that account until X's reset, for 15 minutes at most. `login_dead`
+  goes up when X says an account is logged out, suspended or locked. Two counters are new on `x`.
+  `login_withheld` means X gave a working account the age gate anyway, which usually comes down to
+  the account's age or sensitive-media setting. `login_benched` means every account was being
+  skipped when a read came due. `pool_unused` on `x` now counts only the 🔞 cards served after X's
+  own age verdict while `X_ACCOUNTS` holds an entry with both `auth_token` and `ct0`, whether or not
+  those values could go in a header. `docs/CREDENTIALS.md` covers exporting `auth_token` and `ct0`,
+  and the checks to run after.
 
 - **Age-gated Instagram posts can play, with a throwaway account.** Once Instagram itself says a
   post is age-restricted (the full page's `failure_reason` MA, or oEmbed's answer for a reel with no
@@ -208,6 +211,13 @@ Nobody else has anything to do.
 
 ### Fixed
 
+- **An X answer with its author only under `legacy` now names the author.** The reader is shared, so
+  this applies to every tweet on the guest path as well as to the logged-in read. yt-dlp's query id
+  answers that way (checked with a guest token on 2026-11-29): the handle, name and avatar under
+  `user.legacy`, and no
+  `user.core` or `user.avatar`. A guest answer in that shape used to draw a card with no author,
+  linked to `x.com/i/status/…`. The query id the guest path sends still puts the author under
+  `user.core`, and those answers read exactly as before.
 - **Age-restricted YouTube videos play when the account pool can open them.** With `YT_ACCOUNTS`
   set, an age-restricted video still got the "Sign-in required, so no preview here" note and no
   player, though the signed-in download worked. On 2026-11-29 mbedfx.app held a complete 177-second

@@ -134,10 +134,11 @@ reason `NsfwLoggedOut` counts too). Only after X says that does the Worker spend
 request: `GET https://x.com/i/api/graphql/2ICDjqPd81tulZcYrtpTuQ/TweetResultByRestId`, with the
 account's `auth_token` and `ct0` as cookies and `ct0` again as the `x-csrf-token` header
 (`fetchTwitterLoggedIn`, `src/platforms/twitter/fetch.ts`). yt-dlp 2026.11.23 sends the same request
-when it has X cookies. If the answer is the tweet with its media, the card is an ordinary one. It
-isn't blurred or labeled, and `/_api/v1` gives it `"adult": true`. The video plays from
-`video.twimg.com` through `/_media/` like any other X video. The cookies go to x.com and nowhere
-else.
+when it has X cookies. If the answer is the tweet, the card is an ordinary one, with whatever media
+X showed the account: a tweet with no media of its own, such as a text post or a quote, is drawn as
+just that. It isn't blurred or labeled, and `/_api/v1` gives it `"adult": true`. The video plays
+from `video.twimg.com` through `/_media/` like any other X video. The cookies go to x.com and
+nowhere else.
 
 No account is spent on an ordinary tweet, a deleted or suspended account, a protected tweet, or an
 empty tombstone with no text in it. That last one still gets the 🔞 card, as it always has, but a
@@ -167,9 +168,10 @@ couldn't be made, counts as one of these:
 | Outcome | What X said | What to do |
 |---|---|---|
 | `x`/`login_dead` | Error code 32 ("Could not authenticate you"), 64 (suspended) or 326 (locked), or a redirect to the login page | Replace the account. That Worker instance skips it for 15 minutes |
-| `x`/`login_withheld` | The account works, but X kept the media back anyway: a reason starting `Nsfw` (yt-dlp knows `NsfwViewerHasNoStatedAge`), the age tombstone again, or the tweet without its media | Fix the account's settings (step 2 below), not the secret. It's skipped for 15 minutes too, so the rest of the pool takes the next tweet |
-| `x`/`login_miss` | Anything else: a rate limit, an empty 403, an HTML page, a 404, an answer about another tweet | Nothing about the account. A run of these with no `login_recovered` points at the request (below) |
+| `x`/`login_withheld` | The account works, but X gave it the age gate anyway: a reason starting `Nsfw` (yt-dlp knows `NsfwViewerHasNoStatedAge`), or the same age tombstone a guest gets | Fix the account's settings (step 2 below), not the secret. It's skipped for 15 minutes too, so the rest of the pool takes the next tweet |
+| `x`/`login_miss` | Anything else: a rate limit, an empty 403, an HTML page, a 404, an answer about another tweet, a video with no playable file, any tombstone other than the age one | Nothing about the account, so nobody is skipped. A run of these with no `login_recovered` points at the request (below) |
 | `x`/`login_nojar` | No read was made: no entry holds both `auth_token` and `ct0` in a form a header can carry | Fix the secret. A pasted newline or space is enough to cause it |
+| `x`/`login_benched` | No read was made: that Worker instance had skipped every account, as dead, withheld or resting after a rate limit | Read the `login_dead` and `login_withheld` beside it. With one account, a single death does this for 15 minutes |
 
 The error codes come from twscrape and gallery-dl, which treat them as a lost account. twscrape also
 calls an empty 403 a lost session, and this doesn't: an empty answer names nothing, and X's refusal
@@ -189,6 +191,11 @@ dead or withheld account from yt-dlp's, gallery-dl's and twscrape's. Not yet mea
   logged-in calls, while yt-dlp and this request don't. The symptom would be the same as above.
 - What X tells an account whose age or settings don't allow adult media. `login_withheld` is read
   from yt-dlp's source, not from an answer anyone has seen.
+- Whether X says "Age-restricted adult content" in English to Cloudflare's addresses. That text was
+  read from a laptop, and the guest request asks for no language. A tombstone in another language
+  would fail safe: no read, and the 🔞 card as before. If `login_recovered` stays at zero while
+  `age_restricted` holds steady and `pool_unused` stays at zero too, this is the likely reason, and
+  the text needs measuring again from a Worker.
 - Whether the video URLs in a logged-in answer play without cookies. Discord fetches them with none.
   Public tweets' videos did on 2026-07-19.
 - How soon X locks a session used from datacenter addresses in many cities.
@@ -227,13 +234,16 @@ name and the value in the sixth and seventh fields.
    push it answers `"code": "age_restricted"`. After it, the answer should be a post with
    `"adult": true`. Allow 15 minutes after the push, or use a gated tweet nobody has asked about in
    that time.
-4. Check that the video plays without the account. Get the card's video link with
-   `curl -s -A 'Discordbot/2.0' https://mbedfx.app/i/status/1884695849596576004 | grep og:video`,
-   run `curl -sI` on it, then `curl -sI` on the `location` it answers with. That one should answer
-   200 with `content-type: video/mp4`. If it doesn't, the video needs the account's cookies after
-   all, which is a code change. The `location` should be a plain `video.twimg.com` path. If any part
-   of it matches your `auth_token` or `ct0` (compare on your own machine, and paste neither
-   anywhere), stop and take the secret down.
+4. Check that the video plays without the account. In July 2026 that tweet was captured as a quote
+   with no media of its own, so any video it shows belongs to the quoted tweet, and the page head
+   shows only a tweet's own media. Ask for the file itself:
+   `curl -sI https://mbedfx.app/_media/x%3A1884695849596576004/0` should answer 302 to a
+   `video.twimg.com` URL. A 404 there means the account got the tweet but not the quoted one's
+   video, so repeat this step with a gated tweet that carries its own video. Run `curl -sI` on the
+   `location`. It should answer 200 with `content-type: video/mp4`. If it doesn't, the video needs the
+   account's cookies after all, which is a code change. If any part of the `location` matches your
+   `auth_token` or `ct0` (compare on your own machine, and paste neither anywhere), stop and take the
+   secret down.
 5. A day later, run "Are the account pools working" in `docs/METRICS.md`. `login_recovered` above
    zero on `x` means it works.
 
