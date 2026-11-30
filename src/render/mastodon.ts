@@ -770,6 +770,10 @@ export function toMastodonStatus(post: Post, origin: string, mode: GalleryMode, 
      * of this exact shape (sensitive, no warning text) is the test, pasted into Discord. Every other
      * post keeps the byte-identical document it had. `spoiler_text` stays empty: the body already
      * says `[spoiler]`, and a second, untested field would make the paste unreadable.
+     *
+     * NOT ON AN ADULT-RATED POST (Post.adult). The owner's call of 2026-11-29 is that an 18+ rating
+     * shows unblurred and unlabelled, so isAdult is read nowhere in this document. An author's
+     * content warning gets the `[sensitive]` label in `content` and no blur, as before.
      */
     ...(isSpoiler(post) ? { sensitive: true } : {}),
     visibility: 'public',

@@ -128,9 +128,13 @@ export function normalizeMasto(
    *
    * `spoiler_text` is the author's own summary of what follows, so it is the single most useful line
    * on the card and always shown. The text it guards is shown too: the flag below marks the post
-   * sensitive, which is what drives the renderer's existing `[sensitive]` marker and Discord's blur —
-   * hiding the body as well would leave a card that says nothing, and this project already treats a
-   * blank card as worse than a warned one.
+   * sensitive, which is what drives the renderer's existing `[sensitive]` marker (a label; Discord is
+   * not asked to blur it) — hiding the body as well would leave a card that says nothing, and this
+   * project already treats a blank card as worse than a warned one.
+   *
+   * THIS IS THE AUTHOR'S OWN WARNING, so it stays `sensitive` and keeps the label. On 2026-11-29 the
+   * owner had platform 18+ ratings stop labelling cards (types.ts Post.adult). A content warning is
+   * not one of those: it can fold away a spoiler or anything else the author chose to hide.
    */
   const cw = str(inner.spoiler_text).trim()
   const body = capBody(htmlToText(str(inner.content)))

@@ -260,7 +260,9 @@ test('A DESCRIPTION SURVIVES AN OEMBED MISS — the two facts are independent', 
 test('THE AGE NOTE KEEPS THE TOP, and does not lose the description', () => {
   const post = normalizeYouTube({ ok: true, oembed: OE, ageLimit: 18, description: 'Ignore me.' }, REF)
   assert.match(post.text, /^🔞 Age-restricted/, 'the note leads')
-  assert.equal(post.sensitive, true)
+  // `adult`, and not `sensitive`, since 2026-11-29: the rating no longer labels the card.
+  assert.equal(post.adult, true)
+  assert.equal(post.sensitive, false)
 })
 
 // ---- the live note, and the flag that goes with it ---------------------------------

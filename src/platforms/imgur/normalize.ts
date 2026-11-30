@@ -146,6 +146,8 @@ export function normalizeImgurApi(p: ImgurPost | null, ref: PostRef): Post | nul
     createdAt: created && Number.isFinite(created.getTime()) ? created : new Date(),
     media,
     counts: {},
-    sensitive: p.mature === true,
+    // Imgur's `is_mature`, its 18+ rating: `adult` since 2026-11-29, so no label (types.ts Post.adult).
+    sensitive: false,
+    ...(p.mature === true ? { adult: true as const } : {}),
   }
 }
