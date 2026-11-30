@@ -91,7 +91,10 @@ plays inline.
   exactly that on 2026-08-28 with every record perfectly fine, because a pooled instance keeps
   running the image it booted with until it idles out, `sleepAfter` is five minutes that ANY request
   resets, and under live traffic the broken instances were being held open by the very requests they
-  were failing. The last two were one string until 2026-08-29; splitting them made
+  were failing. Bump it in a deploy AFTER the image change, not with it: the Worker goes live
+  about two minutes before the container rollout finishes (measured 2026-11-30, g18 -> g19 in
+  `src/worker.ts`), and an instance that boots under the new name in that window keeps the old
+  image. The last two were one string until 2026-08-29; splitting them made
   UNDER-invalidation possible for the first time, and that is the worse direction, so when it is
   unclear, bump `META_GENERATION`.
 - And a TTL has to match how long the answer stays true, not how long it is convenient to keep.

@@ -2233,8 +2233,23 @@ const RESOLVER_SLOTS = 4
  * call per cold view, until that instance idled out, which the g13 and g14 notes say may not happen on
  * its own. The marker is `metaGate: "format_selected"` in `/_clients`. Give-up marks written under g17
  * are retired with it, as g17's note says of g16's.
+ *
+ * g18 -> g19, 2026-11-30, AFTER A STALE IMAGE WAS FOUND, and this time the cause was measured, so read
+ * it before bumping WITH a change again. #168 shipped `format_selected` with the g18 bump in the same
+ * deploy. Workers Builds reported 43cc5fb deployed at about 00:53 UTC. The container application
+ * (fxeverything-mediaresolver) started its rollout to version 201, the new image, at 00:53:49 and
+ * finished at 00:55:51 (the containers API's rollouts list). The Worker named the g18 objects from the
+ * moment it went live, so every g18 instance that booted in those two minutes booted on version 200,
+ * the old image, and live traffic held it open. Twelve minutes after the deploy, and again at
+ * seventeen, `/_clients` answered `muxCheck` without `metaGate`: the old image on a g18 name. That is
+ * why "bumped with the change" (g15, g16, g18) is not enough on its own: the Worker's half of a deploy
+ * lands before the container's. Bump in a SECOND deploy, after the rollouts list says the new
+ * version's rollout is `completed`, or bump again as here. This deploy changes nothing in container/,
+ * so whether a g19 instance boots on version 201 or on this deploy's rebuild of the same files (every
+ * deploy starts a rollout, #166 and #167 included), it has the field. The marker is still `metaGate` in
+ * `/_clients`. Give-up marks written under g18 are retired with it.
  */
-const RESOLVER_GENERATION = 'g18'
+const RESOLVER_GENERATION = 'g19'
 /**
  * THE STORED-RECORD HALF, pinned at the value the shared string had when it split, so the split
  * itself invalidates nothing. Read by metaCacheKey and by nothing else.
