@@ -124,8 +124,9 @@ test('twitterAccounts requires BOTH halves of the session pair, and poolSetButUn
   /**
    * The two predicates answer different questions and the difference is what the `pool_unused`
    * counter means. A TweetResultByRestId call needs auth_token AND ct0; an entry with one of them is
-   * not an account that arm could ever have spent, so counting it would report a staging gap where
-   * the honest answer is "that secret is the wrong shape".
+   * not an account that arm could ever have spent, so counting it would report a pool that failed
+   * where the honest answer is "that secret is the wrong shape" (since 2026-11-29 the logged-in read
+   * says so itself, as `x`/`login_nojar`).
    */
   const env = {
     X_ACCOUNTS: pool(
