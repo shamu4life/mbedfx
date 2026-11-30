@@ -159,9 +159,9 @@ mbedfx.app's Reddit app and account, and it names no account at all. Nobody else
   signed in or not, so the label couldn't tell the two cases apart. The container now also reports
   whether the signed-in lookup found a format to download, and the card plays the video when it did.
   The post is still marked sensitive. Without `YT_ACCOUNTS`, or when the account can't open the
-  video, the card hasn't changed, and `yt`/`pool_unused` now counts only that second case. Right
-  after this release the old card can stay up for about half an hour per video while caches expire.
-  If you build the `container/` image yourself, rebuild it: an older image doesn't send the new
+  video, the card hasn't changed, and `yt`/`pool_unused` now counts only that second case. The
+  first paste of such a video is built before the signed-in lookup answers, so it can still show
+  the note. mbedfx doesn't cache that card, and the next paste plays. If you build the `container/` image yourself, rebuild it: an older image doesn't send the new
   field, so the note stays.
 - **Instagram photo cards now show the author's picture when the account has a story up or the post
   is a collaboration.** Two of ten posts checked on 2026-11-26 had no avatar for one of those reasons.

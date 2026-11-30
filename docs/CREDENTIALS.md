@@ -76,9 +76,14 @@ keeps the note and the still picture: an answer fetched without cookies, a recor
 field, a pool that has since been emptied, or a jar that went out and found nothing. The post stays
 `sensitive` either way.
 
-The first card for such a video is built before the signed-in lookup answers, so it shows the note.
-The lookup's record lands in R2 a few seconds later, and the card plays once the post and response
-caches expire, within about half an hour.
+The first card for such a video is built before the signed-in lookup answers, so it can show the
+note. While that lookup is outstanding, mbedfx keeps the card out of its caches (`/_api/v1` and
+`/_card` say `pending`), so the next paste reads the lookup's record and plays. A message already
+posted in Discord keeps the card Discord drew for it.
+
+Emptying the pool walls these videos again on their next build. A post built while the jar was
+configured can still be served from the post cache for up to 15 minutes, and in that window its
+card can carry the note above a video that still plays from R2.
 
 ## Getting a cookies.txt
 
@@ -127,7 +132,7 @@ refuted it.
 cookies, never from whether they work, and this service records the same thing. `jarred` is set from
 `'cookies' in body` (`youtubeMeta`, `src/worker.ts`), so it says a credential was sent, not that it
 was accepted. A dead jar's extract selects no format, so it writes `formatSelected: false`, the same
-record a live account that can't open the video writes, and `ytMetaUsable` trusts it for the full 30
+record a live account that can't open the video writes, and that record is believed for the full 30
 days. Putting working accounts in the pool afterwards heals nothing. Only a `META_GENERATION` bump
 does, per "Rotating" below. This warning used to make a client-coverage argument as well; the pinned
 `YT_PLAYER_CLIENTS` list above superseded it, because that list chooses the clients whatever the jar
@@ -135,6 +140,13 @@ says. Watch `pool_unused` after filling a pool. Since 2026-11-29 it counts only 
 `formatSelected: false` record, so a rise means the jar went out and found nothing to download. A
 dead jar is one cause. An account YouTube won't show the video to is another; whether a throwaway
 needs its age confirmed for that hasn't been measured here. Rotate the jar out either way.
+
+A jar that dies after it played a video leaves a different trace. The record still says
+`formatSelected: true` for 30 days, and `jarAvailable` only checks that a jar is configured, not that
+it works. So the card drops the note and offers the video, every mux fails, and the card shows the
+cover picture until the retries give up and it says "The video couldn't be loaded here".
+`pool_unused` doesn't count that; `yt`/`mux_gate` does. A pool that mixes live and dead accounts
+does the same some of the time, because the lookup and the mux each pick an account at random.
 
 ## Building the JSON
 
@@ -186,16 +198,18 @@ recipe "Are the account pools working", which reads the analytics counters.
 ### Cached gate verdicts
 
 Filling a pool needs no deploy, no TTL wait and no cache flush, and `wrangler secret put` does not
-have to be timed against a merge. `ytMetaUsable` (`src/worker.ts`) refuses a gated record carrying no
-`jarred` flag while `jarAvailable(env, 'yt')` holds, and the next view re-extracts with the jar. That
-conditional shipped in 1.9.0 on 2026-08-04 (its entry in `CHANGELOG.md`) and adds no second bump.
+have to be timed against a merge. A gated record carrying no `jarred` flag counts as unmeasured
+while `jarAvailable(env, 'yt')` holds (`ytGateUnmeasured`, `src/worker.ts`), and the next activity
+callback asks the jar. The conditional shipped in 1.9.0 on 2026-08-04 (its entry in `CHANGELOG.md`)
+as a refusal of the whole record. Since 2026-11-29 the record keeps its date and description and
+only its gate is reopened. It adds no second bump.
 Without it, filling a secret heals none of the gated records written while the pool was empty, and
 `pool_unused` reports the fresh accounts as dead.
 
-A gated record that is `jarred` but has no `formatSelected` is refused the same way while a jar is
-available. Every record written before 2026-11-29 is like that, and until then one was read as
-"signed in, still walled", which yt-dlp's label never said. Refusing it costs one signed-in lookup
-per video, and the lookup writes the field. With no pool nothing is refused, so this isn't a
+A gated record that is `jarred` but has no `formatSelected` counts as unmeasured the same way. Every
+record written before 2026-11-29 is like that, and until then one was read as "signed in, still
+walled", which yt-dlp's label never said. Reopening it costs one signed-in lookup per video, run
+behind the response, and the lookup writes the field. With no pool no gate is reopened, so this isn't a
 `META_GENERATION` bump either. It does need every container answer to carry the field, which is why
 `RESOLVER_GENERATION` moved to `g18` with it: an instance on the old image answers without one.
 

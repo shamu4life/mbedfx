@@ -188,7 +188,7 @@ that measures player clients from the container's own egress: every earlier argu
 about `player_client` was settled on a laptop, and a laptop has a residential IP.
 
 ```sh
-curl -s 'https://mbedfx.app/_clients' | jq '{ok, ms, ytdlp, ffmpeg, hlsExtensionPicky, muxCheck, serving, clients}'
+curl -s 'https://mbedfx.app/_clients' | jq '{ok, ms, ytdlp, ffmpeg, hlsExtensionPicky, muxCheck, metaGate, serving, clients}'
 ```
 
 `ffmpeg` and `hlsExtensionPicky` (since 2026-10-04) say which image the probed instance is running:
@@ -196,7 +196,9 @@ the ffmpeg version, and whether its hls demuxer has the extension check that Red
 opened without. If both keys are missing, the instance predates that change, which is the stale-image
 state `RESOLVER_GENERATION` exists to end. `muxCheck: "boxes"` (since 2026-10-05) says the instance
 walks every mux result's boxes and refuses a short file instead of handing it to R2. If that key is
-missing, the image would still store one.
+missing, the image would still store one. `metaGate: "format_selected"` (since 2026-11-29) says the
+instance's meta call reports whether its format selection picked anything, which the YouTube age gate
+waits for. Without it, an old image and a jar that can't play look the same: both keep the 🔞 note.
 
 It takes no input. The video id and the client list are constants in `container/server.py`, which is
 also what makes `/_smoke` comparable from run to run. It rides the existing authenticated `/resolve`,
