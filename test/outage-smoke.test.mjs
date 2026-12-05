@@ -5,6 +5,7 @@ import {
   cardVerdict, runSmoke, smokeOutcome, SMOKE_CHECKS, SMOKE_UNCHECKED,
   SMOKE_BUDGET_MS, CRON_WALL_LIMIT_MS, smokeRunCeilingMs,
 } from '../src/smoke.ts'
+import { POOL_PROBE_BUDGET_MS } from '../src/poolprobe.ts'
 
 /**
  * THE OUTAGE NOBODY NOTICED, which is what this detector is for.
@@ -426,6 +427,11 @@ test('THE WORST-CASE RUN FITS INSIDE ONE SCHEDULED INVOCATION, with the whole li
     `${SMOKE_CHECKS.length} checks x ${SMOKE_BUDGET_MS}ms = ${smokeRunCeilingMs()}ms, which leaves no `
     + `margin under the ${CRON_WALL_LIMIT_MS}ms ceiling. Shorten the budget, split the list across `
     + 'ticks, or measure again and say why this is still safe.')
+  // AND THE ACCOUNT-POOL PROBES AFTER IT (2026-12-05, src/poolprobe.ts): they run side by side once the
+  // checks are done, so the run grows by one POOL_PROBE_BUDGET_MS at most, on the ticks a pool is due.
+  assert.ok(smokeRunCeilingMs() + POOL_PROBE_BUDGET_MS <= CRON_WALL_LIMIT_MS / 2,
+    `${smokeRunCeilingMs()}ms of checks + ${POOL_PROBE_BUDGET_MS}ms of pool probes leaves no margin under `
+    + `the ${CRON_WALL_LIMIT_MS}ms ceiling`)
   assert.ok(SMOKE_BUDGET_MS >= 10_000,
     'the budget is meant to catch a hung upstream, not a slow one — the slowest cold render measured '
     + 'through production on 2026-08-12 was Facebook at 4.0s, and a budget close to that would turn '

@@ -7,9 +7,9 @@ import worker, {
 import { foldSmoke, healthSummary, lastProbes, recordSmoke, HEALTH_KEY } from '../src/health.ts'
 import {
   conclusive, loginVerdict, poolsDue, poolsSet, ytVerdict,
-  POOL_PROBE_BUDGET_MS, POOL_PROBE_EVERY_MS, POOL_PROBE_MARK, POOL_PROBES,
+  POOL_PROBE_EVERY_MS, POOL_PROBE_MARK, POOL_PROBES,
 } from '../src/poolprobe.ts'
-import { SMOKE_CHECKS, smokeRunCeilingMs, CRON_WALL_LIMIT_MS } from '../src/smoke.ts'
+import { SMOKE_CHECKS } from '../src/smoke.ts'
 import { route } from '../src/router.ts'
 import { canonicalTweetId, resetGuestToken } from '../src/platforms/twitter/fetch.ts'
 import { readableByPk } from '../src/platforms/instagram/fetch.ts'
@@ -380,9 +380,29 @@ test('A PROBE THAT HANGS IS BOUNDED, and is unknown rather than a dead account',
   } finally {
     resolver.release()
   }
-  // And the budget fits: the probes run side by side after the smoke checks, inside the cron's wall.
-  assert.ok(smokeRunCeilingMs() + POOL_PROBE_BUDGET_MS <= CRON_WALL_LIMIT_MS / 2,
-    `${smokeRunCeilingMs()} + ${POOL_PROBE_BUDGET_MS} ms leaves no margin under ${CRON_WALL_LIMIT_MS} ms`)
+  // That the budget fits the cron's wall beside the checks is asserted with the checks' own ceiling, in
+  // test/outage-smoke.test.mjs.
+})
+
+test('THE YOUTUBE PROBE MEETS THE CONTAINER\'S SHARED CAP: with it full the probe is capped, and nothing is sent', async () => {
+  // SPECULATIVE_META_CAP is the limit every meta consumer meets, because four container slots are shared by
+  // ten platforms. Two Dailymotion extracts held open by the container fill it; a probe that ignored it
+  // would take a slot a reader's card was waiting for.
+  const resolver = fakeResolver(ytMeta({ format_selected: true }), { hang: true })
+  const pending = []
+  const holdCtx = { waitUntil(p) { pending.push(Promise.resolve(p).catch(() => null)) }, passThroughOnException() {} }
+  const net = stubNet()
+  try {
+    const env = envWith({ YT_ACCOUNTS: YT_POOL, MEDIA_RESOLVER: resolver.binding, MEDIA_CACHE: fakeR2() })
+    for (const id of ['xpoolcap1', 'xpoolcap2']) assert.equal(await liveFetchPost({ p: 'dm', id }, env, 'discord', undefined, holdCtx, 20), null)
+    assert.equal(resolver.bodies.length, 2, 'precondition: two extracts are in flight')
+    assert.equal(await probe(env, YT), 'capped')
+    assert.equal(resolver.bodies.some(b => /G0sORVBL4kM/.test(b.page ?? '')), false, 'the container was not asked')
+  } finally {
+    resolver.release()
+    await Promise.all(pending)
+    net()
+  }
 })
 
 // ── The bench, the ceiling, and what the probe skips.

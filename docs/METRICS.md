@@ -1,9 +1,11 @@
 # Reading the counters
 
-`src/worker.ts` calls `count()` from 62 sites and `countMux()` from 3 more, writing into the
+`src/worker.ts` calls `count()` from 85 sites and `countMux()` from 3 more, writing into the
 `mbedfx_counters` Analytics Engine dataset. Nothing in the Worker reads it back. The queries below
 do that, run by hand from a laptop or a cron box against Cloudflare's account-level SQL API. (This
-file said 49 for some time, until 2026-08-29; `grep -c 'count(env' src/worker.ts` checks the number.)
+file said 49 until 2026-08-29, and 62 until 2026-12-05, when the grep below already returned 96;
+`grep -c 'count(env' src/worker.ts` checks the number. Since 2026-12-05 the Instagram and X logged-in
+reads count through one `tally` helper each, which the grep sees once.)
 
 The queries were written from this repo's source and from Cloudflare's documentation (fetched
 2026-08-03, its pages reading `Last updated Apr 23, 2026`), and first run against the live account on
@@ -90,8 +92,8 @@ stricter, and it stays strict if Cloudflare changes which fields the record carr
 ## What the Worker writes
 
 ```ts
-// count(), src/analytics.ts
-env.AE?.writeDataPoint({ blobs: [platform, outcome, client], doubles: [1] })
+// count(), src/analytics.ts. `mark` is set only by the account-pool probe's own reads.
+env.AE?.writeDataPoint({ blobs: mark ? [platform, outcome, client, mark] : [platform, outcome, client], doubles: [1] })
 ```
 
 | Column | Holds | Values |
@@ -106,7 +108,8 @@ env.AE?.writeDataPoint({ blobs: [platform, outcome, client], doubles: [1] })
 
 Columns are 1-based: the first `blobs` element is `blob1`, and there is no `blob0`. `writeDataPoint`
 passes no `indexes` array, so there is no `index1` to filter or group on, and `blob1`/`blob2`/`blob3`
-are the only dimensions. The dataset holds no urls, post ids, IPs or verbatim user agents (`count()`,
+are the only dimensions on almost every row. `stage_times` adds three more, and a pool probe's read
+adds `blob4`. The dataset holds no urls, post ids, IPs or verbatim user agents (`count()`,
 `src/analytics.ts`), and adding a url column would undo what that rule protects.
 
 `double1` is always 1. `double2` is the one exception to "there are no durations here". It was added
@@ -1008,6 +1011,10 @@ WHERE timestamp > NOW() - INTERVAL '7' DAY
   AND blob1 IN ('x', 'ig', 'yt')
 GROUP BY platform, probe
 ```
+
+Not yet run against the live dataset: the `probe` column and its `GROUP BY` were added on 2026-12-05
+with the probe, before it had written a point. If Analytics Engine refuses a comparison as a grouped
+column, group by `blob4` instead and read `pool_probe` against the empty string.
 
 `probe` = 1 is the account-pool probe's own reads, at most four a day per pool, and `probe` = 0 is
 readers. Read the readers' rows for how the pool is doing in use, and `/_health` for whether each
