@@ -545,7 +545,10 @@ test('THE ISSUE SAYS WHAT TO DO: two dead probes in a row name the secret to rel
   assert.match(wh.body, /birth date/)
   const [nj] = evaluate({ health: week([dead('ig-pool', 'ig', 'nojar', 2)]), ...quiet })
   assert.match(nj.body, /sessionid/)
-  assert.deepEqual(evaluate({ health: week([dead('x-pool', 'x', 'dead', POOL_STREAK - 1)]), ...quiet }), [], 'one dead probe is not yet a pattern')
+  // ONE is not enough, as a number and not relative to the constant: YouTube's `walled` cannot tell a dead jar
+  // from one refused extract, and twelve hours is still well inside the twice-weekly report's cadence.
+  assert.equal(POOL_STREAK, 2)
+  assert.deepEqual(evaluate({ health: week([dead('x-pool', 'x', 'dead', 1)]), ...quiet }), [], 'one dead probe is not yet a pattern')
 })
 
 test('INCONCLUSIVE PROBES OPEN NOTHING about the account, and a whole blind week opens an issue that says it cannot tell', () => {

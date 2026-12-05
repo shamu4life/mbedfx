@@ -99,6 +99,7 @@ env.AE?.writeDataPoint({ blobs: [platform, outcome, client], doubles: [1] })
 | `blob1` | platform | `x` `tt` `ig` `th` `rd` `bs` `yt` `fb` `dm` `st` `im` `tw` `lm` `pn` `ms` `mk` `pt`, or `none` |
 | `blob2` | outcome | one of the values in the `Outcome2` union (`src/analytics.ts`) |
 | `blob3` | client class | `discord` `telegram` `other-bot` `human`, or `none` on a `mux_*` row (`card_degraded` carries a real one; see below) |
+| `blob4` | the account-pool probe's mark | `pool_probe` on a `login_*` row the probe made (since 2026-12-05, `src/poolprobe.ts`); empty on a reader's. The `stage_times` row uses it for its route ([below](#stage_times)) |
 | `double1` | the literal `1` | always |
 | `double2` | elapsed milliseconds, a code, or a duration | `mux_*` rows carry milliseconds; `wait_users`/`wait_api` rows carry the digits between the wait id's `9` and the real id (`105` = a/5, `50406` = p/4/6; `600`/`601` were d's control and variant, used once on 2026-11-25 for issue #49 and retired that day; `700`/`701` were e's control and component-embed variant, used once on 2026-11-26 and retired that day, [below](#the-component-embed-paste-_waite-2026-11-26)); `wait_media` rows carry the slot digit × 100 + n (`206` = media/6, `506` = mediap/6); since 1.15.0 `card_promised` carries the video's duration in seconds, `video_wait` a join code (3 warm, 0 held here, 1 polling another isolate), `video_ok`/`video_fail` the milliseconds the client waited; `0` on every other row |
 | `timestamp` | set by the runtime | `DateTime`, always UTC |
@@ -794,6 +795,15 @@ public. Like the counters, it holds no url a reader sent, no ip and no user agen
 `lastVerdict`, `colos`, `perDay`). It takes no input, answers JSON, is not cached, and is declined on
 the guest domains like every other diagnostic.
 
+Since 2026-12-05 it also has a row for each account pool whose secret holds an account: `x-pool`,
+`yt-pool` and `ig-pool`, marked `kind: "pool"` and listed after the checks. Every six hours the
+scheduled run reads one fixed age-gated item with one account from each, and the row says whether the
+account still works (`src/poolprobe.ts`). These rows count only conclusive probes in `runs`, `fail`,
+`perDay` and `streak`, so `lastVerdict` is what the account last showed. `inconclusive` counts the
+probes that said nothing about it (a timeout, a rate limit, a full ceiling), and `probedAt` and
+`probedVerdict` are the latest probe of any kind. A deployment with no pools has none of these rows.
+`docs/CREDENTIALS.md` ("How you know an account died") has the verdicts and what to do about each.
+
 `.github/workflows/health-check.yml` reads it every Monday and Thursday at 13:23 UTC. It also runs
 `/_smoke` twice, a minute apart, from GitHub's network, which catches DNS, routes and a failed deploy
 that a check running inside the Worker cannot see. It asks `/_clients` about the container, and
@@ -815,6 +825,9 @@ What counts as broken lives in `.github/scripts/health-lib.mjs`:
 - six failures in a row;
 - a failure that held across both live runs;
 - the cron not having recorded a run for two hours;
+- an account pool with two conclusive failures in a row, over a fifth of the last two days' conclusive
+  probes failing, or a whole week without a conclusive probe. The live run never repeats a pool probe,
+  because each one spends the account;
 - `/_clients` not serving;
 - a guest domain answering wrong.
 
@@ -977,6 +990,7 @@ Run after filling a secret.
 
 ```sql
 SELECT blob1 AS platform,
+       blob4 = 'pool_probe' AS probe,
        SUM(_sample_interval * (blob2 = 'pool_unused')) AS pool_unused,
        SUM(_sample_interval * (blob2 = 'age_restricted')) AS age_restricted,
        SUM(_sample_interval * (blob2 = 'private')) AS private,
@@ -992,8 +1006,15 @@ SELECT blob1 AS platform,
 FROM mbedfx_counters
 WHERE timestamp > NOW() - INTERVAL '7' DAY
   AND blob1 IN ('x', 'ig', 'yt')
-GROUP BY platform
+GROUP BY platform, probe
 ```
+
+`probe` = 1 is the account-pool probe's own reads, at most four a day per pool, and `probe` = 0 is
+readers. Read the readers' rows for how the pool is doing in use, and `/_health` for whether each
+account still works. The probe's `login_` points are real reads that spent the account and met the
+same ceilings, so leave them in when you add up how hard an account is worked. The YouTube probe writes
+no point at all: the signed-in `-J` has no counter of its own, and its row in `/_health` is the
+record.
 
 Read `pool_unused` on all three as a real fault, per
 [`pool_unused` by platform](#pool_unused-by-platform). The `login_` columns are the logged-in

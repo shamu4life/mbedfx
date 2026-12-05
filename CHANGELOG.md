@@ -26,9 +26,23 @@ mbedfx.app's Reddit app and account, and it names no account at all. If your for
 `IG_ACCOUNTS`, the Worker now spends those accounts on age-gated Instagram posts too (see Added).
 If it sets `X_ACCOUNTS`, the Worker now spends those on age-gated tweets, so before you deploy give
 each X account a birth date and turn on its sensitive-media setting, or X may keep the media from it.
+If it sets any of `X_ACCOUNTS`, `IG_ACCOUNTS` or `YT_ACCOUNTS`, the half-hourly check now spends one
+account from each about four times a day to see whether it still works (see Added).
 Nobody else has anything to do.
 
 ### Added
+
+- **`/_health` says when a logged-in account dies.** Every six hours the half-hourly check reads one
+  fixed age-gated item with an account from each pool that has one: a tweet with a video for
+  `X_ACCOUNTS`, an 18+ video for `YT_ACCOUNTS` and a gated reel for `IG_ACCOUNTS`. The result goes
+  into a new `x-pool`, `yt-pool` or `ig-pool` row as `ok`, `dead`, `withheld`, `walled` (YouTube's
+  jar selected nothing) or `nojar` (the secret holds nothing usable). After two failures in a row the
+  twice-weekly health check opens an issue that names the secret to reload and how. Timeouts, rate
+  limits and HTML pages come out as `unknown`, which counts neither for the account nor against it.
+  The probe keeps to the same per-minute and per-hour limits as a reader's read, its reads show up in
+  the `login_` counters with `pool_probe` in `blob4`, and it never touches the cached YouTube record.
+  A deployment with no accounts gets no rows and no reads. `docs/CREDENTIALS.md` has each verdict and
+  its fix, under "How you know an account died".
 
 - **Age-gated tweets can play, with a throwaway account.** Untested against X so far: nobody has
   run it with a real account, and the request and the answers it expects come from the source of
