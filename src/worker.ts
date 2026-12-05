@@ -12,10 +12,16 @@ import { bytesIndex, byline, isAdult, isSpoiler, knownDate, mediaOf, mediaUrl, s
 import { clampText, statParts } from './render/text.ts'
 import { proxyableVideoUrl, serveDirectVideo } from './mediaproxy.ts'
 import { PIN_ID, parseRefKey, refKey } from './refkey.ts'
-import { count, countWait, countMux, countStage, type Env, type GateReason, type MuxOutcome, type MuxStage } from './analytics.ts'
+import {
+  count, countWait, countMux, countStage, type Env, type GateReason, type MuxOutcome, type MuxStage, type Outcome2,
+} from './analytics.ts'
 import { MUX_GAVE_UP_NOTE, gaveUpIsFresh, muxFailKey, promisable, ytPromiseOn } from './muxpolicy.ts'
 import { runSmoke, smokeOutcome, SMOKE_CHECKS, SMOKE_CLIENT, type SmokeResult } from './smoke.ts'
-import { cronColo, healthSummary, readHealth, recordSmoke } from './health.ts'
+import { cronColo, healthSummary, lastProbes, readHealth, recordSmoke } from './health.ts'
+import {
+  loginVerdict, POOL_PROBE_BUDGET_MS, POOL_PROBE_MARK, poolsDue, poolsSet, ytVerdict,
+  type LoginKind, type PoolProbe, type PoolResult, type PoolVerdict,
+} from './poolprobe.ts'
 import { primaryOrigin, siteName } from './instance.ts'
 import {
   accountPool, cookieHeaderFor, cookiesFor, jarAvailable, poolSetButUnused, twitterAccounts, twitterSession,
@@ -38,7 +44,7 @@ import {
 import { probeInstagramGraphQL } from './platforms/instagram/probe.ts'
 import {
   instagramAgeGate, instagramAudienceGate, instagramCopyrightBlocked, instagramFullPageCard, instagramGraphQLCard,
-  instagramLoggedInCard, instagramPrivateGate, instagramSessionDead, normalizeInstagram, reelLacksVideo,
+  instagramLoggedInCard, instagramLoggedInWithheld, instagramPrivateGate, instagramSessionDead, normalizeInstagram, reelLacksVideo,
   recoveredMediaFrom, withCopyrightRemux, withNoVideoNote, withRecoveredVideo,
 } from './platforms/instagram/normalize.ts'
 import { canonicalTweetId, fetchTwitter, fetchTwitterLoggedIn, X_LOGIN_MS } from './platforms/twitter/fetch.ts'
@@ -464,7 +470,7 @@ async function igLoggedIn(
   if (memo && Date.now() - memo.at < IG_LOGIN_MEMO_MS) return memoCopy(memo.post)
   const running = igLoginInflight.get(ref.code)
   if (running) return running.then(memoCopy)
-  const read = igLoginOnce(ref, env, client, cache, byMs)
+  const read = igLoginOnce(ref, env, client, cache, byMs).then(r => r.post)
   igLoginInflight.set(ref.code, read)
   try {
     return memoCopy(await read)
@@ -473,32 +479,50 @@ async function igLoggedIn(
   }
 }
 
+/**
+ * WHAT ONE LOGGED-IN READ CAME TO: the card (or null) and why, as the account-pool probe needs it
+ * (src/poolprobe.ts, loginVerdict). igLoggedIn and xLoggedIn keep only the card, so a reader's paste is
+ * answered and counted exactly as before.
+ */
+type LoginRead = { post: Post | null; kind: LoginKind }
+
+/**
+ * `fresh` IS THE ACCOUNT-POOL PROBE (scheduledSmoke, src/poolprobe.ts), the one caller that sets it. It
+ * reaches this function directly, so igLoggedIn's memo and in-flight join are never consulted, and here it
+ * skips the marker read, the memo write and the marker write as well: a probe must actually read, and must
+ * leave nothing behind that would stop a reader's paste of the same post from reading. THE BENCH AND THE
+ * CEILING ARE NOT SKIPPED, deliberately. They exist to stop an account being shown to Instagram faster than
+ * the owner chose, and a probe is one more read of the same account; it takes its turn in the ceiling's
+ * count and benches a dead jar like any other read. Its counts carry POOL_PROBE_MARK in blob4, so
+ * docs/METRICS.md can tell its reads from a reader's.
+ */
 async function igLoginOnce(
   ref: Extract<PostRef, { p: 'ig'; kind: 'p' | 'reel' | 'tv' }>, env: Env, client: ClientClass,
-  cache: CacheLike | undefined, byMs: number,
-): Promise<Post | null> {
+  cache: CacheLike | undefined, byMs: number, fresh = false,
+): Promise<LoginRead> {
+  const tally = (o: Outcome2) => count(env, 'ig', o, client, undefined, fresh ? POOL_PROBE_MARK : undefined)
   const marker = igLoginMarker(ref.code)
-  if (cache && await cache.match(marker).catch(() => undefined)) return null
+  if (!fresh && cache && await cache.match(marker).catch(() => undefined)) return { post: null, kind: 'marker' }
   const now = Date.now()
   const jars = accountPool(env, 'ig')
     .map(a => cookieHeaderFor(a.cookies, IG_LOGIN_URL, Math.floor(now / 1000)))
     .filter(h => /(?:^|; )sessionid=[^;]/.test(h))
   if (!jars.length) {
-    count(env, 'ig', 'login_nojar', client)
-    return null
+    tally('login_nojar')
+    return { post: null, kind: 'nojar' }
   }
   const live = jars.filter(h => (igLoginBench.get(jarTag(h)) ?? 0) <= now)
-  if (!live.length) return null
+  if (!live.length) return { post: null, kind: 'benched' }
   const left = byMs - now
   if (!(left >= IG_LOGIN_MIN_MS)) {
-    count(env, 'ig', 'login_late', client)
-    return null
+    tally('login_late')
+    return { post: null, kind: 'late' }
   }
   while (igLoginReads.length && now - igLoginReads[0] >= 3_600_000) igLoginReads.shift()
   const lastMinute = igLoginReads.filter(t => now - t < 60_000).length
   if (lastMinute >= IG_LOGIN_PER_MINUTE || igLoginReads.length >= IG_LOGIN_PER_HOUR) {
-    count(env, 'ig', 'login_capped', client)
-    return null
+    tally('login_capped')
+    return { post: null, kind: 'capped' }
   }
   igLoginReads.push(now)
   const jar = live[igLoginTurn++ % live.length]
@@ -508,22 +532,27 @@ async function igLoginOnce(
   // but /_api/v1 publishes it, and leaving it off would report an age-gated post as unrated.
   const card = instagramLoggedInCard(answer, ref)
   const post = card ? { ...card, adult: true as const } : null
-  remember(ref.code, post, Date.now())
+  if (!fresh) remember(ref.code, post, Date.now())
   if (post) {
-    count(env, 'ig', 'login_recovered', client)
-    return post
+    tally('login_recovered')
+    return { post, kind: 'card' }
   }
+  let kind: LoginKind = 'miss'
   if (instagramSessionDead(answer)) {
     igLoginBench.set(jarTag(jar), Date.now() + IG_LOGIN_BENCH_MS)
-    count(env, 'ig', 'login_dead', client)
+    tally('login_dead')
+    kind = 'dead'
   } else {
-    count(env, 'ig', 'login_miss', client)
+    // Still `login_miss` and still not benched, as it always was: on an arbitrary post a missing video may be
+    // that post's. Only the probe, on a reel known to carry one, reads it as the account's (`withheld`).
+    tally('login_miss')
+    if (instagramLoggedInWithheld(answer, ref)) kind = 'withheld'
   }
-  if (cache) {
+  if (!fresh && cache) {
     await cache.put(marker, new Response('', { headers: { 'cache-control': `max-age=${POST_TTL}` } }))
       .catch(() => undefined)
   }
-  return null
+  return { post: null, kind }
 }
 
 /**
@@ -631,7 +660,7 @@ async function xLoggedIn(
   if (memo && Date.now() - memo.at < X_LOGIN_MEMO_MS) return memoCopy(memo.post)
   const running = xLoginInflight.get(ref.id)
   if (running) return running.then(memoCopy)
-  const read = xLoginOnce(ref, env, client, cache, byMs)
+  const read = xLoginOnce(ref, env, client, cache, byMs).then(r => r.post)
   xLoginInflight.set(ref.id, read)
   try {
     return memoCopy(await read)
@@ -640,35 +669,38 @@ async function xLoggedIn(
   }
 }
 
+/** `fresh` is the account-pool probe, exactly as on igLoginOnce: no memo, in-flight or marker, the same bench and ceiling. */
 async function xLoginOnce(
   ref: Extract<PostRef, { p: 'x' }>, env: Env, client: ClientClass, cache: CacheLike | undefined, byMs: number,
-): Promise<Post | null> {
+  fresh = false,
+): Promise<LoginRead> {
+  const tally = (o: Outcome2) => count(env, 'x', o, client, undefined, fresh ? POOL_PROBE_MARK : undefined)
   const marker = xLoginMarker(ref.id)
-  if (cache && await cache.match(marker).catch(() => undefined)) return null
+  if (!fresh && cache && await cache.match(marker).catch(() => undefined)) return { post: null, kind: 'marker' }
   const now = Date.now()
   const sessions = twitterAccounts(env).map(twitterSession).filter((s): s is { cookie: string; csrf: string } => !!s)
   if (!sessions.length) {
-    count(env, 'x', 'login_nojar', client)
-    return null
+    tally('login_nojar')
+    return { post: null, kind: 'nojar' }
   }
   const live = sessions.filter(s => (xLoginBench.get(jarTag(s.cookie)) ?? 0) <= now)
   if (!live.length) {
     // Every account is benched (dead or withheld) or resting after a rate limit, in this isolate. Its own
     // point, so `x`/pool_unused never rises alone with nothing beside it to say why; the ig arm leaves
     // that case to its METRICS.md row instead.
-    count(env, 'x', 'login_benched', client)
-    return null
+    tally('login_benched')
+    return { post: null, kind: 'benched' }
   }
   const left = byMs - now
   if (!(left >= X_LOGIN_MIN_MS)) {
-    count(env, 'x', 'login_late', client)
-    return null
+    tally('login_late')
+    return { post: null, kind: 'late' }
   }
   while (xLoginReads.length && now - xLoginReads[0] >= 3_600_000) xLoginReads.shift()
   const lastMinute = xLoginReads.filter(t => now - t < 60_000).length
   if (lastMinute >= X_LOGIN_PER_MINUTE || xLoginReads.length >= X_LOGIN_PER_HOUR) {
-    count(env, 'x', 'login_capped', client)
-    return null
+    tally('login_capped')
+    return { post: null, kind: 'capped' }
   }
   xLoginReads.push(now)
   const session = live[xLoginTurn++ % live.length]
@@ -679,7 +711,7 @@ async function xLoginOnce(
   // `adult` draws no label (the owner's choice, 2026-11-29), but /_api/v1 publishes it.
   const post = read.kind === 'card' ? { ...read.post, adult: true as const } : null
   const done = Date.now()
-  rememberX(ref.id, post, done)
+  if (!fresh) rememberX(ref.id, post, done)
   const tag = jarTag(session.cookie)
   if (answer && (answer.status === 429 || answer.rateRemaining === 0)) {
     // X's own count, obeyed the twscrape way (see THE CEILING'S BASIS above). A reset in the past, absent,
@@ -689,20 +721,21 @@ async function xLoginOnce(
     xLoginBench.set(tag, Math.max(xLoginBench.get(tag) ?? 0, until))
   }
   if (post) {
-    count(env, 'x', 'login_recovered', client)
-    return post
+    tally('login_recovered')
+    return { post, kind: 'card' }
   }
-  if (read.kind === 'dead' || read.kind === 'withheld') {
+  const kind = read.kind === 'dead' || read.kind === 'withheld' ? read.kind : 'miss'
+  if (kind !== 'miss') {
     xLoginBench.set(tag, Math.max(xLoginBench.get(tag) ?? 0, done + X_LOGIN_BENCH_MS))
-    count(env, 'x', read.kind === 'dead' ? 'login_dead' : 'login_withheld', client)
+    tally(kind === 'dead' ? 'login_dead' : 'login_withheld')
   } else {
-    count(env, 'x', 'login_miss', client)
+    tally('login_miss')
   }
-  if (cache) {
+  if (!fresh && cache) {
     await cache.put(marker, new Response('', { headers: { 'cache-control': `max-age=${POST_TTL}` } }))
       .catch(() => undefined)
   }
-  return null
+  return { post: null, kind }
 }
 
 /** caption.ts's source names, as the analytics outcomes that count them (analytics.ts body_*). */
@@ -7002,7 +7035,8 @@ async function serve(req: Request, env: Env, ctx: ExecutionContext, d: Deps): Pr
       return Response.json({ ok: false, error: 'the week could not be read' },
         { status: 503, headers: { 'cache-control': 'no-store' } })
     }
-    return Response.json(healthSummary(read.raw, new Date()), { headers: { 'cache-control': 'no-store' } })
+    // poolsSet: a pool's row is shown only while its secret holds an account (src/poolprobe.ts).
+    return Response.json(healthSummary(read.raw, new Date(), poolsSet(env)), { headers: { 'cache-control': 'no-store' } })
   }
 
   if (url.pathname === '/_smoke') {
@@ -8346,7 +8380,8 @@ const liveDeps = (cache: CacheLike = caches.default as unknown as CacheLike): De
 const COLD_CACHE: CacheLike = { async match() { return undefined }, async put() {} }
 export const scheduledDeps = (): Deps => liveDeps(COLD_CACHE)
 
-export type ScheduledSmoke = { results: SmokeResult[]; colo: string | null }
+/** One scheduled run: the smoke checks, where they ran, and the account-pool probes that were due (often none). */
+export type ScheduledSmoke = { results: SmokeResult[]; colo: string | null; pools?: PoolResult[] }
 
 /**
  * THE ORIGIN THE SCHEDULED CHECK RENDERS ON when PUBLIC_ORIGIN names none.
@@ -8388,14 +8423,92 @@ export function cronOrigin(env: Pick<Env, 'PUBLIC_ORIGIN'>): string {
   return primaryOrigin(env) ?? CRON_FALLBACK_ORIGIN
 }
 
-/** ONE SCHEDULED RUN, rendered through this Worker's own front door, and where it ran. */
+/**
+ * ONE SCHEDULED RUN, rendered through this Worker's own front door, and where it ran. Then the account-pool
+ * probes that are due (src/poolprobe.ts), from the same place, because Instagram refuses Mumbai on every
+ * request and a probe from there would measure India's network rather than the account.
+ *
+ * WHICH POOLS ARE DUE IS READ FROM THE WEEK'S RECORD, before the run, and a read that fails probes nothing
+ * (lastProbes says why). The probes go after the checks rather than beside them: the run is serial on
+ * purpose (SMOKE_BUDGET_MS), and the three probes run side by side under POOL_PROBE_BUDGET_MS, which is
+ * what outage-smoke's ceiling test adds to the run.
+ */
 export async function scheduledSmoke(env: Env, ctx: ExecutionContext, d: Deps): Promise<ScheduledSmoke> {
   // Asked beside the checks rather than after them, so the colo costs this run no time of its own.
   const colo = cronColo()
+  const set = poolsSet(env)
+  const last = set.length ? await lastProbes(env.MEDIA_CACHE) : null
+  const due = last ? poolsDue(last, Date.now(), set) : []
   const results = await runSmoke(cronOrigin(env), u => handle(new Request(u, {
     headers: { 'user-agent': 'Mozilla/5.0 (compatible; Discordbot/2.0; +https://discordapp.com)' },
   }), env, ctx, d))
-  return { results, colo: await colo }
+  const pools = due.length ? await probePools(env, due) : []
+  return { results, colo: await colo, pools }
+}
+
+/**
+ * THE PROBES THEMSELVES: one read per due pool, side by side, each bounded by `budgetMs` (a test passes a
+ * short one). A probe that overruns, or throws, is `unknown`: it learned nothing about the account.
+ */
+export async function probePools(
+  env: Env, due: readonly PoolProbe[], budgetMs: number = POOL_PROBE_BUDGET_MS,
+): Promise<PoolResult[]> {
+  return Promise.all(due.map(async p => {
+    const started = Date.now()
+    const verdict = (await deadline(probePool(p, env), budgetMs)) ?? 'unknown'
+    return { platform: p.platform, name: p.name, verdict, ms: Date.now() - started }
+  }))
+}
+
+/**
+ * ONE PROBE, through the read a reader's paste would make, called one level below the memo:
+ *   - X and Instagram: xLoginOnce and igLoginOnce with `fresh`, which skip the memo, in-flight join and
+ *     marker but keep the bench and the ceiling. No cache is passed, so the post and response caches are
+ *     not in the path at all. The deadline is a full X_LOGIN_MS / IG_LOGIN_MS, so `late` is not expected.
+ *     The age-verdict precondition the x and ig arms check first is not asked: these items are fixed and
+ *     known gated (POOL_PROBES), and asking would spend a guest read for an answer already known.
+ *   - YouTube: probeYouTubePool.
+ * Counted as SMOKE_CLIENT, like the smoke check, so a monitor's reads never sit in a reader's client class.
+ */
+async function probePool(p: PoolProbe, env: Env): Promise<PoolVerdict> {
+  const ref = p.ref
+  try {
+    if (ref.p === 'x') {
+      return loginVerdict(await xLoginOnce(ref, env, SMOKE_CLIENT, undefined, Date.now() + X_LOGIN_MS, true))
+    }
+    if (ref.p === 'ig' && ref.kind !== 'story') {
+      return loginVerdict(await igLoginOnce(ref, env, SMOKE_CLIENT, undefined, Date.now() + IG_LOGIN_MS, true))
+    }
+    if (ref.p === 'yt') return await probeYouTubePool(ref, env)
+  } catch {
+    // A throw tells us nothing about the account. Not logged: the read's own arguments carry the cookie.
+  }
+  return 'unknown'
+}
+
+/** The probe's own in-flight key, outside metaCacheKey's `meta/` namespace so no reader's extract joins it. */
+const POOL_PROBE_META_KEY = 'pool-probe/yt'
+
+/**
+ * THE YOUTUBE PROBE: one jarred `-J` of the probe video, the extract resolveYouTubeMeta's container leg
+ * makes, read for `format_selected` (ytVerdict).
+ *
+ * resolveYouTubeMetaFromContainer AND NOTHING ABOVE IT, and each layer skipped is skipped for a reason:
+ *   - not resolveYouTubeMeta, which races a cookie-free Innertube read that can say nothing about the jar;
+ *   - not youtubeMeta, metaAttempt or metaWork: those read the 30-day R2 record (a probe must ask, not
+ *     remember) and WRITE it (metaWork), and the probe's answer must not become the video's record. A
+ *     walled probe written there would hold the 🔞 card on that video for 30 days after the account was
+ *     replaced, which docs/CREDENTIALS.md's "Dead jars" describes as the hard way to learn it.
+ *   - no mux is dispatched: `-J` downloads nothing, and nothing here calls settleMux or ensureMuxed.
+ * THE CONTAINER'S SHARED LIMIT STILL APPLIES. metaDispatchable is the cap every meta consumer meets
+ * (SPECULATIVE_META_CAP, four container slots shared by ten platforms), so a full one is `capped` and the
+ * container is not asked; the probe then holds a slot in that count, under its own key, while it runs.
+ */
+async function probeYouTubePool(ref: Extract<PostRef, { p: 'yt' }>, env: Env): Promise<PoolVerdict> {
+  if (!env.MEDIA_RESOLVER) return 'unknown'
+  if (!metaDispatchable(POOL_PROBE_META_KEY)) return 'capped'
+  const rec = await metaOnce(POOL_PROBE_META_KEY, () => resolveYouTubeMetaFromContainer(ref, env)).catch(() => null)
+  return ytVerdict(rec)
 }
 
 /**
@@ -8468,11 +8581,14 @@ export default {
     const ran = await smokeWhereReadersAre(env, ctx)
     if (!ran) return
     const { results, colo } = ran
+    // `?? []` for a runner still on the version before the probes, for the minutes a deploy takes.
+    const pools = ran.pools ?? []
     for (const r of results) count(env, r.platform, smokeOutcome(r.verdict), SMOKE_CLIENT)
     // THE WEEK `/_health` PUBLISHES (src/health.ts), for the twice-weekly report. Only this run records:
-    // `/_smoke` is public, and a public writer could skew the week.
+    // `/_smoke` is public, and a public writer could skew the week. The pool probes ride the same write,
+    // stamped with this tick's scheduled time, which is what the next probe's six hours count from.
     const bucket = env.MEDIA_CACHE
-    if (bucket) ctx.waitUntil(recordSmoke(bucket, results, new Date(event.scheduledTime), colo))
+    if (bucket) ctx.waitUntil(recordSmoke(bucket, results, new Date(event.scheduledTime), colo, pools))
     // One console line per FAILING check and nothing else. It carries the check's name and a
     // verdict — no url, no reader, nothing that identifies anybody — so it stays inside the boundary
     // wrangler.jsonc draws, and it is visible to `wrangler tail` when somebody is watching. The NAME
@@ -8480,6 +8596,10 @@ export default {
     // line is the only place a reader learns which of the two went.
     for (const r of results) {
       if (r.verdict !== 'ok') console.error(`smoke ${r.name} ${r.verdict}`)
+    }
+    // The same line for a pool probe: its row name and a verdict word, never which account was read.
+    for (const p of pools) {
+      if (p.verdict !== 'ok') console.error(`pool ${p.name} ${p.verdict}`)
     }
     if (results.length !== SMOKE_CHECKS.length) console.error('smoke incomplete')
   },

@@ -1,6 +1,7 @@
 import type { ClientClass, MuxJob, Platform } from './types.ts'
 import type { HostResolver } from './netguard.ts'
 import type { SmokeResult } from './smoke.ts'
+import type { PoolResult, ProbeMark } from './poolprobe.ts'
 
 /**
  * `api_hit`/`api_miss` are the Mastodon-spoof routes and are deliberately NOT folded into
@@ -519,7 +520,9 @@ export interface Env {
    */
   SMOKE_RUNNER?: {
     idFromName(name: string): DurableObjectId
-    get(id: DurableObjectId, options?: { locationHint?: string }): { run(): Promise<{ results: SmokeResult[]; colo: string | null }> }
+    get(id: DurableObjectId, options?: { locationHint?: string }): {
+      run(): Promise<{ results: SmokeResult[]; colo: string | null; pools?: PoolResult[] }>
+    }
   }
   /**
    * Workers AI, for translating a foreign-script post. OPTIONAL exactly as MEDIA_RESOLVER is:
@@ -733,10 +736,16 @@ export interface Env {
  * again, so treat the two as one decision: the honest version of "we have nothing to
  * leak" is "nothing here writes one, AND nothing under us is storing one either".
  */
-export function count(env: Env, platform: Platform | 'none', outcome: Outcome2, client: ClientClass, double2?: number): void {
+export function count(
+  env: Env, platform: Platform | 'none', outcome: Outcome2, client: ClientClass, double2?: number, mark?: ProbeMark,
+): void {
   // double2 is optional and documented per outcome (docs/METRICS.md): a duration on card_promised,
   // a join code or a wait on the video_* rows. Every other caller leaves it unset.
-  env.AE?.writeDataPoint({ blobs: [platform, outcome, client], doubles: double2 === undefined ? [1] : [1, double2] })
+  // `mark` is blob4, set only by the account-pool probe's own reads (POOL_PROBE_MARK, src/poolprobe.ts).
+  env.AE?.writeDataPoint({
+    blobs: mark ? [platform, outcome, client, mark] : [platform, outcome, client],
+    doubles: double2 === undefined ? [1] : [1, double2],
+  })
 }
 
 /** The mux outcomes — the subset of Outcome2 that describes a video mux. Derived, so it cannot drift. */

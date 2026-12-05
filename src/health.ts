@@ -1,4 +1,5 @@
 import { SMOKE_CHECKS, type SmokeResult, type SmokeVerdict } from './smoke.ts'
+import { conclusive, POOL_PROBES, type PoolProbe, type PoolResult, type PoolVerdict } from './poolprobe.ts'
 
 /**
  * THE SCHEDULED CHECK'S MEMORY, and the reason it needs one.
@@ -32,7 +33,9 @@ export const HEALTH_KEY = 'health/smoke.json'
 export const HEALTH_DAYS = 8
 
 type Counts = { ok: number; fail: number }
-type CheckDay = Counts & { verdicts: Partial<Record<SmokeVerdict, number>>; colos: Record<string, Counts> }
+/** A smoke check's verdict or an account-pool probe's (src/poolprobe.ts). `ok` is both. */
+export type HealthVerdict = SmokeVerdict | PoolVerdict
+type CheckDay = Counts & { verdicts: Partial<Record<HealthVerdict, number>>; colos: Record<string, Counts> }
 
 export type HealthRecord = {
   v: 1
@@ -42,20 +45,39 @@ export type HealthRecord = {
   colo: string | null
   /** 'YYYY-MM-DD' (UTC) -> check name -> that day's counts. */
   days: Record<string, Record<string, CheckDay>>
-  /** Check name -> its latest verdict and how many runs in a row have failed (0 after a pass). */
-  last: Record<string, { at: string; verdict: SmokeVerdict; streak: number; colo: string | null }>
+  /**
+   * Check name -> its latest verdict and how many runs in a row have failed (0 after a pass). For a pool
+   * row, its latest CONCLUSIVE verdict: an inconclusive probe leaves this entry, streak included, as it was.
+   */
+  last: Record<string, { at: string; verdict: HealthVerdict; streak: number; colo: string | null }>
+  /**
+   * Pool row name -> its latest probe of any verdict, conclusive or not. Its `at` is what the six-hour
+   * cadence counts from (poolsDue), so a probe that keeps answering 429 is still made only every six
+   * hours rather than on every tick. Absent on records written before the pool rows existed.
+   */
+  probed?: Record<string, { at: string; verdict: PoolVerdict }>
 }
 
 /**
- * EVERY SmokeVerdict, and a type error when smoke.ts gains one that is not listed here. readRecord drops
+ * EVERY SmokeVerdict AND PoolVerdict, and a type error when smoke.ts or poolprobe.ts gains one that is not
+ * listed here. readRecord drops
  * a `last` entry whose verdict it does not know, so a missing one would pin that check's streak at 1 on
  * every read and silently disable its streak alarm (review of PR #105, 2026-10-14). The same shape as
  * the parseRefKey allowlist in CLAUDE.md, closed by the compiler this time instead of by memory.
  */
 const VERDICT_SET = {
   ok: true, 'failure-card': true, 'no-card': true, 'no-video': true, threw: true, timeout: true,
-} satisfies Record<SmokeVerdict, true>
-const VERDICTS = Object.keys(VERDICT_SET) as SmokeVerdict[]
+  // The account-pool probe's (src/poolprobe.ts), under the same rule: a pool verdict missing here would
+  // drop its row's `last` on every read, and the pool's streak could never reach the report's line.
+  dead: true, withheld: true, walled: true, nojar: true, unknown: true, capped: true, benched: true,
+} satisfies Record<HealthVerdict, true>
+const VERDICTS = Object.keys(VERDICT_SET) as HealthVerdict[]
+/** The same closure for the verdicts a probe can give, which `probed` and the pool rows are read against. */
+const POOL_VERDICT_SET = {
+  ok: true, dead: true, withheld: true, walled: true, nojar: true, unknown: true, capped: true, benched: true,
+} satisfies Record<PoolVerdict, true>
+const POOL_VERDICTS = new Set<string>(Object.keys(POOL_VERDICT_SET))
+const POOL_NAMES = new Set(POOL_PROBES.map(p => p.name))
 const isObj = (v: unknown): v is Record<string, unknown> => typeof v === 'object' && v !== null && !Array.isArray(v)
 const count = (v: unknown) => (typeof v === 'number' && Number.isFinite(v) && v >= 0 ? Math.floor(v) : 0)
 const COLO = /^[A-Z]{3}$/
@@ -85,29 +107,56 @@ function readRecord(raw: unknown): HealthRecord | null {
   }
   const last: HealthRecord['last'] = {}
   for (const [name, l] of Object.entries(raw.last)) {
-    if (!isObj(l) || typeof l.at !== 'string' || !VERDICTS.includes(l.verdict as SmokeVerdict)) continue
+    if (!isObj(l) || typeof l.at !== 'string' || !VERDICTS.includes(l.verdict as HealthVerdict)) continue
     last[name] = {
-      at: l.at, verdict: l.verdict as SmokeVerdict, streak: count(l.streak),
+      at: l.at, verdict: l.verdict as HealthVerdict, streak: count(l.streak),
       colo: typeof l.colo === 'string' && COLO.test(l.colo) ? l.colo : null,
+    }
+  }
+  // Only the names POOL_PROBES knows, with a verdict a probe can give: this map decides when an account
+  // is next spent, so nothing in it is taken on trust.
+  const probed: NonNullable<HealthRecord['probed']> = {}
+  if (isObj(raw.probed)) {
+    for (const [name, p] of Object.entries(raw.probed)) {
+      if (!POOL_NAMES.has(name) || !isObj(p) || typeof p.at !== 'string' || !POOL_VERDICTS.has(p.verdict as string)) continue
+      probed[name] = { at: p.at, verdict: p.verdict as PoolVerdict }
     }
   }
   return {
     v: 1, updated: typeof raw.updated === 'string' ? raw.updated : '',
     colo: typeof raw.colo === 'string' && COLO.test(raw.colo) ? raw.colo : null, days, last,
+    // Only when there is one, so a deployment without pools stores the record it always stored.
+    ...(Object.keys(probed).length ? { probed } : {}),
   }
 }
 
-/** Fold one scheduled run into the record. Pure: the caller does the R2 read and write. */
-export function foldSmoke(prev: unknown, results: readonly SmokeResult[], at: Date, colo: string | null): HealthRecord {
+/**
+ * Fold one scheduled run into the record. Pure: the caller does the R2 read and write.
+ *
+ * `pools` are the account-pool probes this run made (src/poolprobe.ts), none on most ticks. A CONCLUSIVE
+ * one is folded exactly like a smoke check. An INCONCLUSIVE one (`unknown`, `capped`, `benched`) is a
+ * probe that learned nothing about the account, so it is counted by its verdict and as nothing else: no
+ * ok, no fail, no colo, and the streak and `last` stay as they were. Counted as a failure, a run of 429s
+ * would report a dead account; counted as a pass, it would reset a dead account's streak and close its
+ * issue. Either way `probed` records the attempt, which is what the six-hour cadence counts from.
+ */
+export function foldSmoke(
+  prev: unknown, results: readonly SmokeResult[], at: Date, colo: string | null, pools: readonly PoolResult[] = [],
+): HealthRecord {
   const rec = readRecord(prev) ?? { v: 1, updated: '', colo: null, days: {}, last: {} }
   const where = colo && COLO.test(colo) ? colo : null
   const day = at.toISOString().slice(0, 10)
   const today = (rec.days[day] ??= {})
-  for (const r of results) {
+  const rows: ReadonlyArray<{ name: string; verdict: HealthVerdict; decided: boolean }> = [
+    ...results.map(r => ({ name: r.name, verdict: r.verdict as HealthVerdict, decided: true })),
+    ...pools.map(p => ({ name: p.name, verdict: p.verdict as HealthVerdict, decided: conclusive(p.verdict) })),
+  ]
+  for (const r of rows) {
     const ok = r.verdict === 'ok'
     const c = (today[r.name] ??= { ok: 0, fail: 0, verdicts: {}, colos: {} })
-    c[ok ? 'ok' : 'fail']++
     c.verdicts[r.verdict] = (c.verdicts[r.verdict] ?? 0) + 1
+    if (!r.decided) continue
+    c[ok ? 'ok' : 'fail']++
     if (where) {
       const cc = (c.colos[where] ??= { ok: 0, fail: 0 })
       cc[ok ? 'ok' : 'fail']++
@@ -117,6 +166,10 @@ export function foldSmoke(prev: unknown, results: readonly SmokeResult[], at: Da
       at: at.toISOString(), verdict: r.verdict, colo: where,
       streak: ok ? 0 : (before && before.verdict !== 'ok' ? before.streak : 0) + 1,
     }
+  }
+  if (pools.length) {
+    const probed = (rec.probed ??= {})
+    for (const p of pools) probed[p.name] = { at: at.toISOString(), verdict: p.verdict }
   }
   // Keep the newest HEALTH_DAYS days. ISO dates sort as strings, so no date arithmetic is needed.
   for (const old of Object.keys(rec.days).sort().slice(0, -HEALTH_DAYS)) delete rec.days[old]
@@ -131,14 +184,14 @@ export function foldSmoke(prev: unknown, results: readonly SmokeResult[], at: Da
  * without a deploy. `checks` follows SMOKE_CHECKS' order and names every row, including one with no runs
  * yet, so a check that silently stopped being run is visible as zero runs rather than as absence.
  */
-export function healthSummary(raw: unknown, now: Date) {
+export function healthSummary(raw: unknown, now: Date, pools: readonly PoolProbe[] = []) {
   const rec = readRecord(raw)
   const days: string[] = []
   for (let i = 6; i >= 0; i--) days.push(new Date(now.getTime() - i * 86_400_000).toISOString().slice(0, 10))
-  const checks = SMOKE_CHECKS.map(({ name, platform, path }) => {
+  const row = ({ name, platform, path }: { name: string; platform: string; path: string }) => {
     let ok = 0
     let fail = 0
-    const verdicts: Partial<Record<SmokeVerdict, number>> = {}
+    const verdicts: Partial<Record<HealthVerdict, number>> = {}
     const colos: Record<string, Counts> = {}
     const perDay: Array<{ day: string } & Counts> = []
     for (const day of days) {
@@ -147,7 +200,7 @@ export function healthSummary(raw: unknown, now: Date) {
       if (!c) continue
       ok += c.ok
       fail += c.fail
-      for (const [v, n] of Object.entries(c.verdicts)) verdicts[v as SmokeVerdict] = (verdicts[v as SmokeVerdict] ?? 0) + (n ?? 0)
+      for (const [v, n] of Object.entries(c.verdicts)) verdicts[v as HealthVerdict] = (verdicts[v as HealthVerdict] ?? 0) + (n ?? 0)
       for (const [k, cc] of Object.entries(c.colos)) {
         const t = (colos[k] ??= { ok: 0, fail: 0 })
         t.ok += cc.ok
@@ -161,7 +214,31 @@ export function healthSummary(raw: unknown, now: Date) {
       streak: last?.streak ?? 0, lastVerdict: last?.verdict ?? null, lastAt: last?.at ?? null, lastColo: last?.colo ?? null,
       verdicts, colos, perDay,
     }
-  })
+  }
+  const checks = [
+    ...SMOKE_CHECKS.map(row),
+    /**
+     * THE ACCOUNT-POOL ROWS (src/poolprobe.ts), after the smoke rows and only for the pools whose secret
+     * holds an account, so a deployment without pools publishes exactly what it did before. Same fields,
+     * read the same way, with three more, because a probe can learn nothing:
+     *   - `runs`, `ok`, `fail`, `failRate`, `perDay`, `colos`, `streak`, `lastVerdict` and `lastAt` count
+     *     CONCLUSIVE probes only, so `lastVerdict` is what the account last showed and `streak` how many
+     *     of those in a row failed.
+     *   - `inconclusive` is the week's probes that said nothing about the account (also in `verdicts`).
+     *   - `probedAt` and `probedVerdict` are the latest probe of any kind, and the next is due six hours
+     *     after `probedAt`.
+     * `kind: 'pool'` is what .github/scripts/health-lib.mjs keys on: these rows are never run from
+     * GitHub's network, and their issue names the secret to fix.
+     */
+    ...pools.map(p => {
+      const r = row(p)
+      const probe = rec?.probed?.[p.name]
+      const inconclusive = Object.entries(r.verdicts)
+        .filter(([v]) => POOL_VERDICTS.has(v) && !conclusive(v as PoolVerdict))
+        .reduce((n, [, k]) => n + (k ?? 0), 0)
+      return { ...r, kind: 'pool' as const, inconclusive, probedAt: probe?.at ?? null, probedVerdict: probe?.verdict ?? null }
+    }),
+  ]
   return {
     updated: rec?.updated || null,
     ageMinutes: rec?.updated ? Math.round((now.getTime() - Date.parse(rec.updated)) / 60_000) : null,
@@ -197,7 +274,9 @@ export async function cronColo(fetchImpl: typeof fetch = fetch): Promise<string 
  * one whose bytes are not JSON, starts a fresh week: the first is the first run ever, the second cannot
  * be recovered by waiting.
  */
-export async function recordSmoke(bucket: R2Bucket, results: readonly SmokeResult[], at: Date, colo: string | null): Promise<void> {
+export async function recordSmoke(
+  bucket: R2Bucket, results: readonly SmokeResult[], at: Date, colo: string | null, pools: readonly PoolResult[] = [],
+): Promise<void> {
   let prev: unknown = null
   try {
     const obj = await bucket.get(HEALTH_KEY)
@@ -209,7 +288,7 @@ export async function recordSmoke(bucket: R2Bucket, results: readonly SmokeResul
     return
   }
   try {
-    await bucket.put(HEALTH_KEY, JSON.stringify(foldSmoke(prev, results, at, colo)), {
+    await bucket.put(HEALTH_KEY, JSON.stringify(foldSmoke(prev, results, at, colo, pools)), {
       httpMetadata: { contentType: 'application/json' },
     })
   } catch {
@@ -229,4 +308,23 @@ export async function readHealth(bucket: R2Bucket): Promise<{ raw: unknown } | n
   } catch {
     return null
   }
+}
+
+/**
+ * WHEN EACH POOL WAS LAST PROBED, for poolsDue (src/poolprobe.ts): pool row name -> ISO time, read off the
+ * stored record, or null when the week COULD NOT BE READ.
+ *
+ * NULL MEANS PROBE NOTHING, and that is the direction to fail in. The record is the only memory of when an
+ * account was last spent, so a read that throws, or bytes that are not JSON, must not read as "never
+ * probed": a persistent R2 fault would then spend every account on every tick, 48 times a day instead of
+ * four. An ABSENT record is the first run ever, and an empty map, so every pool is due. A write that is
+ * lost after a good read costs one extra probe on the next tick, which is the price of not locking.
+ */
+export async function lastProbes(bucket: R2Bucket | undefined): Promise<Record<string, string> | null> {
+  if (!bucket) return null
+  const read = await readHealth(bucket)
+  if (!read) return null
+  const out: Record<string, string> = {}
+  for (const [name, p] of Object.entries(readRecord(read.raw)?.probed ?? {})) out[name] = p.at
+  return out
 }
