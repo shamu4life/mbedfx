@@ -22,8 +22,9 @@ import type { Post, PostRef } from './types.ts'
  * platform again, and a full ceiling as `capped`. Those are the two protections that keep a throwaway
  * from being burned faster, and a monitor has no better claim on the account than a reader does.
  *
- * WHAT IT COSTS: one read of one account per pool per probe, so at most four a day per pool, which is one
- * account four times a day when the pool holds one. Against X's 3 a minute and 20 an hour per isolate,
+ * WHAT IT COSTS: one read of one account per pool per probe, so four a day per pool, which is one account
+ * four times a day when the pool holds one. YouTube is the exception on a bad day: it tries up to three
+ * videos and stops at the first that plays (YT_TARGETS), so a healthy probe is still one extract. Against X's 3 a minute and 20 an hour per isolate,
  * and about 50 gated tweets a day of organic traffic, that is noise. One read per probe also means a pool
  * of two accounts has one of them checked per probe (X and Instagram take turns, YouTube picks at
  * random), so one dead account in a pool of two shows as about half the probes failing rather than as an
@@ -44,7 +45,7 @@ import type { Post, PostRef } from './types.ts'
  * (src/health.ts): they leave the failure streak where it was and are counted on their own.
  *
  *   ok        the account drew the gated item: X and Instagram, a card carrying a video; YouTube, a
- *             jarred extract that selected a format for a video still rated 18 (ytVerdict).
+ *             jarred extract that selected a format for one of YT_TARGETS still rated 18 (ytVerdict).
  *   dead      the platform said the session is gone (X: code 32, 64 or 326, or a login redirect;
  *             Instagram: a login, checkpoint or suspension redirect, login_required, challenge_required).
  *             Re-export the cookies, or replace the account.
@@ -52,8 +53,8 @@ import type { Post, PostRef } from './types.ts'
  *             reasons. X: an `Nsfw…` reason other than NsfwLoggedOut, or its age tombstone again (birth
  *             date, sensitive-media setting). Instagram: the reel came back without its video (an account
  *             too young for the wall, most likely; unmeasured, it is yt-dlp's reading of the shape).
- *   walled    YouTube only: the jarred extract selected no format while a cookie-free extract of an
- *             ordinary video, asked straight after, did (ytVerdict). A dead jar and a live account YouTube
+ *   walled    YouTube only: the jarred extract selected no format for any of YT_TARGETS still rated 18,
+ *             while a cookie-free extract of an ordinary video, asked straight after, did (ytVerdict). A dead jar and a live account YouTube
  *             will not show the video to look the same from here (docs/CREDENTIALS.md, "Dead jars"), and
  *             both are fixed by putting a working, age-confirmed account's cookies in YT_ACCOUNTS.
  *   nojar     the secret holds an entry the read cannot use: no X entry with a header-safe auth_token and
@@ -118,11 +119,11 @@ export const POOL_PROBES: readonly PoolProbe[] = [
     measured: 'age-gated with a video; drawn logged in on production since 2026-11-30',
   },
   {
-    platform: 'yt', name: 'yt-pool', secret: 'YT_ACCOUNTS', path: '/G0sORVBL4kM',
-    ref: { p: 'yt', id: 'G0sORVBL4kM' },
-    // The video the age gate was measured on from the start (age_limit 18, embedding disabled, formats:
-    // 0 cookie-free, 2026-07-30). Its jarred record said formatSelected: true on 2026-11-30.
-    measured: 'age_limit 18, formats: 0 cookie-free since 2026-07-30; jarred formatSelected: true on 2026-11-30',
+    // The first of YT_TARGETS, which the probe tries in order; `path` and `ref` name it because a row has one
+    // path. Which target answered is recorded per probe (`probedPath` in /_health).
+    platform: 'yt', name: 'yt-pool', secret: 'YT_ACCOUNTS', path: '/d3rpxWI00w4',
+    ref: { p: 'yt', id: 'd3rpxWI00w4' },
+    measured: 'three 18+ videos the pool\'s jar played on production on 2026-12-05 and 2026-12-06 (YT_TARGETS)',
   },
   {
     platform: 'ig', name: 'ig-pool', secret: 'IG_ACCOUNTS', path: '/reel/DfCz_wfx2zp/',
@@ -137,6 +138,35 @@ export const POOL_PROBES: readonly PoolProbe[] = [
 ]
 
 /**
+ * THE YOUTUBE PROBE'S ITEMS, tried IN ORDER until one selects a format, because one video cannot judge the
+ * account.
+ *
+ * MEASURED ON PRODUCTION, 2026-12-06. The first probe after the deploy (00:30Z) read G0sORVBL4kM, the video
+ * the age gate was first measured on, and its jar selected nothing: `walled`. Minutes later the same pool's
+ * jar opened ZQsK9WzDiuM and p7FCgw_GlWc (organic /_api/v1 extracts at 00:32Z; their R2 meta records say
+ * ageLimit 18, jarred, formatSelected true), and d3rpxWI00w4 at 23:02Z the evening before. G0sORVBL4kM had
+ * been jar-playable on 2026-11-30 and now walls the same account, as 2bJjWLEmvp8, fLBJwGZ8ahA and
+ * Z-GRlWPWRfE do. So YouTube walls SOME 18+ videos for a logged-in account, per video, and which ones changes
+ * over time. One fixed item can wall a working account, and that `walled` was false.
+ *
+ * SO THE ACCOUNT PASSES if any of these selects a format, and is `walled` only when every one that is still
+ * rated 18 selected nothing AND the cookie-free control worked (ytVerdict). Three because a per-video wall
+ * hitting all three at once while the account works is much less likely than one, and because more would
+ * stretch the probe's budget on the failing path. The cost, all sequential in one place under the meta cap:
+ * one jarred `-J` when the first plays, which is the usual case; at most three jarred plus the control when
+ * none does. d3rpxWI00w4 goes first because it has played the longest.
+ *
+ * THEY ROT, like every fixed item here. One that YouTube starts walling for this account only costs an extra
+ * `-J` per probe while another plays; one that loses its rating is skipped. Replace any that does, with the
+ * date it was measured.
+ */
+export const YT_TARGETS: readonly Extract<PostRef, { p: 'yt' }>[] = [
+  { p: 'yt', id: 'd3rpxWI00w4' },
+  { p: 'yt', id: 'ZQsK9WzDiuM' },
+  { p: 'yt', id: 'p7FCgw_GlWc' },
+]
+
+/**
  * THE YOUTUBE PROBE'S CONTROL: "Me at the zoo", the smoke check's own yt row (src/smoke.ts), asked
  * cookie-free and only when the jarred extract selected nothing.
  *
@@ -144,7 +174,7 @@ export const POOL_PROBES: readonly PoolProbe[] = [
  * that stops YouTube extraction in the container (a bot check on Cloudflare's egress, a player-JS change, a
  * stale yt-dlp) also answers `format_selected: false`, which on its own reads as a dead jar. Without the
  * control a broken container would open an issue telling the owner to swap the cookies and bump
- * META_GENERATION, which fixes nothing. An ordinary video extracted with no jar a moment later separates the
+ * META_GENERATION, which fixes nothing. An ordinary video extracted with no jar after the targets separates the
  * two: if it selects a format, extraction works and the jar is the problem (`walled`); if it does not, the
  * probe learned nothing about the account (`unknown`). Chosen over holding the issue in the report while
  * `/_clients` is red, because `/_clients` is asked twice a week and the probe four times a day, and it is
@@ -162,14 +192,25 @@ export const POOL_PROBE_EVERY_MS = 6 * 3_600_000
 /**
  * THE PROBE'S BUDGET, one number for all three, and they run side by side, so the scheduled run grows by
  * this at most (outage-smoke's ceiling test adds it). The X and Instagram reads stop themselves at
- * X_LOGIN_MS and IG_LOGIN_MS (2.5 s); this bound is for the YouTube one, a container `-J` with no
- * deadline of its own. Warm, that extract measured 2.3 to 6.7 s (2026-07-26), and cold muxes, which add
- * a download, measured 8 to 15 s (2026-11-24). A cold boot plus an extract has not been measured, so 30 s
- * is margin over both rather than a measurement. Over it the verdict is `unknown`.
+ * X_LOGIN_MS and IG_LOGIN_MS (2.5 s); this bound is for the YouTube one, container `-J` calls with no
+ * deadline of their own. Healthy, that is one call. Walled, it is four (three YT_TARGETS and the control),
+ * and a warm `-J` measured 2.3 to 6.7 s (2026-07-26), so about 27 s at the slow end. A cold boot in front of
+ * them has not been measured; cold muxes, which add a download, measured 8 to 15 s (2026-11-24). 60 s is
+ * margin over that, not a measurement. Over it the verdict is `unknown`, never `walled`, and the calls are
+ * left to finish (probePools in worker.ts).
  */
-export const POOL_PROBE_BUDGET_MS = 30_000
+export const POOL_PROBE_BUDGET_MS = 60_000
 
-export type PoolResult = { platform: CredentialPlatform; name: string; verdict: PoolVerdict; ms: number }
+/**
+ * One probe's result. `path` is the item that answered, when the probe has several to try (YT_TARGETS) and one
+ * played; `/_health` shows it as `probedPath`. Absent otherwise.
+ */
+export type PoolResult = { platform: CredentialPlatform; name: string; verdict: PoolVerdict; ms: number; path?: string }
+
+/** Every item path a probe can name, so a stored `path` read back from R2 is checked against it (health.ts). */
+export const POOL_ITEM_PATHS: ReadonlySet<string> = new Set([
+  ...POOL_PROBES.map(p => p.path), ...YT_TARGETS.map(r => `/${r.id}`),
+])
 
 /**
  * `blob4` ON A LOGGED-IN READ THE PROBE MADE, and on nothing else (count() in analytics.ts). The probe's
@@ -239,30 +280,47 @@ export function loginVerdict(read: { kind: LoginKind; post: Post | null }): Pool
 
 type YtRecord = { jarred?: true; formatSelected?: boolean; ageLimit?: number }
 
-/** Does this jarred answer need the control before it can be called anything? Only a jar that selected nothing. */
-export const ytNeedsControl = (rec: YtRecord | null): boolean =>
-  !!rec && rec.jarred === true && typeof rec.ageLimit === 'number' && rec.ageLimit >= 18 && rec.formatSelected === false
-
 /**
- * THE YOUTUBE JARRED EXTRACT AS A VERDICT, from the record resolveYouTubeMetaFromContainer built (worker.ts):
- * `jarred` says a jar went out on the call, `formatSelected` what the extract made of it, and `control` is
- * the cookie-free extract of YT_CONTROL_REF, asked only when ytNeedsControl. Pure.
- *
- *   - No record (the container unreachable, a non-200, no usable date) is `unknown`.
- *   - No jar on a pool that has accounts is `nojar`: the entry picked had no `cookies`.
- *   - A video NO LONGER RATED 18 is `unknown`, whatever was selected. The probe's whole claim is that the
- *     jar opens an age-gated video; if G0sORVBL4kM loses its rating, every extract selects a format, jar or
- *     not, and the row would go green and stay green while proving nothing about the account.
- *   - A selection is `ok`.
- *   - Nothing selected is `walled` only when the control selected a format; with the control failing too,
- *     extraction itself is down and the probe says `unknown` (YT_CONTROL_REF has the reason).
- *   - No `formatSelected` (an image older than the field) is `unknown`.
+ * ONE YOUTUBE ITEM'S ANSWER, from the record resolveYouTubeMetaFromContainer built (worker.ts): `jarred` says
+ * a jar went out on the call, `formatSelected` what the extract made of it. Pure.
+ *   ok       a jar went out, the video is still rated 18, and a format was selected.
+ *   walled   the same, and nothing was selected.
+ *   unrated  the video is NO LONGER RATED 18. It proves nothing about a jar, since every extract selects a
+ *            format for it, jar or not; left in, a target that lost its rating would turn the row green
+ *            forever. Skipped.
+ *   nojar    no jar went out: the pool entry picked had no `cookies`.
+ *   unknown  no record (the container unreachable, a non-200, no usable date), or no `formatSelected` (an
+ *            image older than the field).
  */
-export function ytVerdict(rec: YtRecord | null, control: { formatSelected?: boolean } | null = null): PoolVerdict {
+export type YtItem = 'ok' | 'walled' | 'unrated' | 'nojar' | 'unknown'
+export function ytItem(rec: YtRecord | null): YtItem {
   if (!rec) return 'unknown'
   if (rec.jarred !== true) return 'nojar'
-  if (!(typeof rec.ageLimit === 'number' && rec.ageLimit >= 18)) return 'unknown'
+  if (!(typeof rec.ageLimit === 'number' && rec.ageLimit >= 18)) return 'unrated'
   if (rec.formatSelected === true) return 'ok'
-  if (rec.formatSelected === false) return control?.formatSelected === true ? 'walled' : 'unknown'
+  if (rec.formatSelected === false) return 'walled'
   return 'unknown'
+}
+
+/** Ask the control? Only when every target still rated 18 selected nothing, and at least one is. */
+export const ytNeedsControl = (recs: readonly (YtRecord | null)[]): boolean => {
+  const items = recs.map(ytItem)
+  return items.includes('walled') && items.every(v => v === 'walled' || v === 'unrated')
+}
+
+/**
+ * THE YOUTUBE PROBE AS A VERDICT, from its targets' records in YT_TARGETS order (the probe stops at the first
+ * that plays) and the cookie-free control's, asked only when ytNeedsControl. Pure.
+ *   - Any target that played is `ok`: the account works, whatever the others did (YT_TARGETS says why).
+ *   - Otherwise a jarless call is `nojar`, and any target that could not be judged is `unknown`.
+ *   - Every target unrated is `unknown`: nothing was left to ask.
+ *   - Every rated target walled is `walled` only when the control selected a format; with the control failing
+ *     too, extraction itself is down and the probe says `unknown` (YT_CONTROL_REF has the reason).
+ */
+export function ytVerdict(recs: readonly (YtRecord | null)[], control: { formatSelected?: boolean } | null = null): PoolVerdict {
+  const items = recs.map(ytItem)
+  if (items.includes('ok')) return 'ok'
+  if (items.includes('nojar')) return 'nojar'
+  if (items.includes('unknown') || !items.includes('walled')) return 'unknown'
+  return control?.formatSelected === true ? 'walled' : 'unknown'
 }

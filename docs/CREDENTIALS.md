@@ -464,7 +464,7 @@ jq . accounts.json    # if this errors, so did the Worker, just quietly
 ## How you know an account died
 
 ```sh
-curl -s https://mbedfx.app/_health | jq '.checks[] | select(.kind == "pool") | {name, lastVerdict, streak, probedVerdict, probedAt}'
+curl -s https://mbedfx.app/_health | jq '.checks[] | select(.kind == "pool") | {name, lastVerdict, streak, probedVerdict, probedAt, probedPath}'
 ```
 
 Each pool whose secret holds an account has a row there: `x-pool`, `yt-pool` and `ig-pool`
@@ -484,18 +484,26 @@ Every six hours, for each pool, the half-hourly check reads one fixed age-gated 
 | Row | Secret | Item | It passes when |
 |---|---|---|---|
 | `x-pool` | `X_ACCOUNTS` | tweet `2081088993219710978` | the tweet comes back with its video |
-| `yt-pool` | `YT_ACCOUNTS` | video `G0sORVBL4kM` | the signed-in `yt-dlp -J` selects a format, and the video is still rated 18 |
+| `yt-pool` | `YT_ACCOUNTS` | videos `d3rpxWI00w4`, `ZQsK9WzDiuM`, `p7FCgw_GlWc`, in that order | the signed-in `yt-dlp -J` selects a format for one of them that is still rated 18 |
 | `ig-pool` | `IG_ACCOUNTS` | reel `DfCz_wfx2zp` | the reel comes back with its video |
 
-That's four reads a day per pool, sent from the same eastern US location as the rest of the check,
-with the request a reader's paste would make, before the smoke checks run. Before it reads, the check
+That's four reads a day per pool (a YouTube read can take up to three lookups, below), sent from the
+same eastern US location as the rest of the check, with the request a reader's paste would make,
+before the smoke checks run. Before it reads, the check
 writes the probe's time into its record, and if that write fails it reads nothing, so an R2 outage
 can't turn four reads a day into 48. The probe skips the 15-minute memo and marker, so it really asks.
 The limits stay: if the Worker instance has set every account aside, or its 3-a-minute or 20-an-hour
 ceiling is full, the probe reports that and asks nobody. The YouTube probe downloads nothing and never
-reads or writes the 30-day record behind the card. When its jar selects nothing, it asks for "Me at the
-zoo" with no cookies straight after: if that fails too, the container can't extract anything right
-now, and the probe says `unknown`. On Twitter and Instagram the reads
+reads or writes the 30-day record behind the card.
+
+The YouTube probe has three videos because the site walls some 18+ videos for a signed-in account one
+video at a time, and which ones changes. The first production probe, at 00:30 UTC on 2026-12-06, asked for
+`G0sORVBL4kM` alone and got nothing, though that jar had played it on 2026-11-30. Two minutes later the
+same jar played `ZQsK9WzDiuM` and `p7FCgw_GlWc`. So the probe stops at the first of its three that
+plays, which usually costs one lookup, and `probedPath` in the row says which one it was. Only when all
+three come back empty does it ask for "Me at the zoo" with no cookies: if that fails too, the container
+can't extract anything right now and the probe says `unknown`. A video that loses its 18 rating is
+skipped. On Twitter and Instagram the reads
 count under the usual `login_` outcomes with `pool_probe` in `blob4` ("Are the account pools working"
 in `docs/METRICS.md`).
 
@@ -514,7 +522,7 @@ from yt-dlp's source, not from an answer seen here.
 | `ok` | The account opened the item. | Nothing. |
 | `dead` | The platform said the session is gone. Twitter: error 32, 64 or 326, or a redirect to its login page. Instagram: a login, checkpoint or suspension page, `login_required` or `challenge_required`. | Log in to the account in a browser (on Instagram, clear any checkpoint it shows), export its cookies again, rebuild the JSON and push the secret. Or replace the account. |
 | `withheld` | The account works and the platform kept the item from it. Twitter: an `Nsfw…` reason other than `NsfwLoggedOut`, or the age tombstone again. Instagram: the reel came back without its video. | Twitter: set the birth date and the sensitive-media setting ("Getting `auth_token` and `ct0`"). Instagram: the account is probably too young for the wall, so use an older one. New cookies won't help either way. |
-| `walled` | YouTube only. The signed-in extract selected no format, and the cookie-free one of an ordinary video right after it worked. A dead jar looks exactly like an account YouTube won't show 18+ videos to. | Export cookies from a logged-in, age-confirmed account, push `YT_ACCOUNTS`, then bump `META_GENERATION` ("Cached gate verdicts"), because videos already recorded as walled keep that record. |
+| `walled` | YouTube only. The signed-in extract selected no format for any of the three, and the cookie-free one of an ordinary video right after it worked. A dead jar looks exactly like an account YouTube won't show 18+ videos to. | Export cookies from a logged-in, age-confirmed account, push `YT_ACCOUNTS`, then bump `META_GENERATION` ("Cached gate verdicts"), because videos already recorded as walled keep that record. |
 | `nojar` | Nothing was sent: no `X_ACCOUNTS` entry has a usable `auth_token` and `ct0`, no `IG_ACCOUNTS` jar has a `sessionid`, or the `YT_ACCOUNTS` entry picked has no `cookies`. | Fix the secret ("When something is wrong"). |
 | `unknown` | The answer said nothing about the account: a timeout, a rate limit, an HTML page where JSON belongs, the container down or unable to extract anything, the item without its video or its 18 rating, or Twitter's `NsfwLoggedOut` (Twitter answered as if no session was sent, and named no bad token). A probe whose result never reached the record shows as `unknown` too. | Nothing, unless it lasts two days. |
 | `capped` | The instance's ceiling was full, so no read was made. | Nothing. |

@@ -19,7 +19,7 @@ import { MUX_GAVE_UP_NOTE, gaveUpIsFresh, muxFailKey, promisable, ytPromiseOn } 
 import { runSmoke, smokeOutcome, SMOKE_CHECKS, SMOKE_CLIENT, type SmokeResult } from './smoke.ts'
 import { claimDue, cronColo, healthSummary, readHealth, recordSmoke } from './health.ts'
 import {
-  loginVerdict, POOL_PROBE_BUDGET_MS, POOL_PROBE_MARK, poolsSet, YT_CONTROL_REF, ytNeedsControl, ytVerdict,
+  loginVerdict, POOL_PROBE_BUDGET_MS, POOL_PROBE_MARK, poolsSet, YT_CONTROL_REF, YT_TARGETS, ytItem, ytNeedsControl, ytVerdict,
   type LoginKind, type PoolProbe, type PoolResult, type PoolVerdict,
 } from './poolprobe.ts'
 import { primaryOrigin, siteName } from './instance.ts'
@@ -8473,8 +8473,8 @@ export async function probePools(
     const started = Date.now()
     const work = probePool(p, env)
     ctx?.waitUntil(work)
-    const verdict = (await deadline(work, budgetMs)) ?? 'unknown'
-    return { platform: p.platform, name: p.name, verdict, ms: Date.now() - started }
+    const got = await deadline(work, budgetMs)
+    return { platform: p.platform, name: p.name, verdict: got?.verdict ?? 'unknown', ms: Date.now() - started, ...(got?.path ? { path: got.path } : {}) }
   }))
 }
 
@@ -8488,30 +8488,32 @@ export async function probePools(
  *   - YouTube: probeYouTubePool.
  * Counted as SMOKE_CLIENT, like the smoke check, so a monitor's reads never sit in a reader's client class.
  */
-async function probePool(p: PoolProbe, env: Env): Promise<PoolVerdict> {
+async function probePool(p: PoolProbe, env: Env): Promise<{ verdict: PoolVerdict; path?: string }> {
   const ref = p.ref
   try {
     if (ref.p === 'x') {
-      return loginVerdict(await xLoginOnce(ref, env, SMOKE_CLIENT, undefined, Date.now() + X_LOGIN_MS, true))
+      return { verdict: loginVerdict(await xLoginOnce(ref, env, SMOKE_CLIENT, undefined, Date.now() + X_LOGIN_MS, true)) }
     }
     if (ref.p === 'ig' && ref.kind !== 'story') {
-      return loginVerdict(await igLoginOnce(ref, env, SMOKE_CLIENT, undefined, Date.now() + IG_LOGIN_MS, true))
+      return { verdict: loginVerdict(await igLoginOnce(ref, env, SMOKE_CLIENT, undefined, Date.now() + IG_LOGIN_MS, true)) }
     }
-    if (ref.p === 'yt') return await probeYouTubePool(ref, env)
+    if (ref.p === 'yt') return await probeYouTubePool(env)
   } catch {
     // A throw tells us nothing about the account. Not logged: the read's own arguments carry the cookie.
   }
-  return 'unknown'
+  return { verdict: 'unknown' }
 }
 
 /** The probe's own in-flight key, outside metaCacheKey's `meta/` namespace so no reader's extract joins it. */
 const POOL_PROBE_META_KEY = 'pool-probe/yt'
 
 /**
- * THE YOUTUBE PROBE: one jarred `-J` of the probe video, the extract resolveYouTubeMeta's container leg
- * makes, read for `format_selected` (ytVerdict). When it selected nothing, one cookie-free `-J` of
- * YT_CONTROL_REF follows in the same slot, so a container that cannot extract anything is not reported as
- * a dead jar (YT_CONTROL_REF, src/poolprobe.ts).
+ * THE YOUTUBE PROBE: jarred `-J` extracts of YT_TARGETS in order, the extract resolveYouTubeMeta's container
+ * leg makes, stopping at the first that selects a format (ytVerdict). YouTube walls some 18+ videos per
+ * video even for a working account (measured 2026-12-06, YT_TARGETS), so one item cannot judge it. When
+ * none selects anything, one cookie-free `-J` of YT_CONTROL_REF follows in the same slot, so a container
+ * that cannot extract anything is not reported as a dead jar. All in sequence, inside the one metaOnce
+ * slot: one call when the first target plays, at most four when none does, within POOL_PROBE_BUDGET_MS.
  *
  * resolveYouTubeMetaFromContainer AND NOTHING ABOVE IT, and each layer skipped is skipped for a reason:
  *   - not resolveYouTubeMeta, which races a cookie-free Innertube read that can say nothing about the jar;
@@ -8527,15 +8529,20 @@ const POOL_PROBE_META_KEY = 'pool-probe/yt'
  * inside the SmokeRunner it counts only the scheduled run's own extracts, never a reader's; that is why the
  * probes run before the smoke checks (scheduledSmoke).
  */
-async function probeYouTubePool(ref: Extract<PostRef, { p: 'yt' }>, env: Env): Promise<PoolVerdict> {
-  if (!env.MEDIA_RESOLVER) return 'unknown'
-  if (!metaDispatchable(POOL_PROBE_META_KEY)) return 'capped'
-  const verdict = await metaOnce(POOL_PROBE_META_KEY, async () => {
-    const rec = await resolveYouTubeMetaFromContainer(ref, env).catch(() => null)
-    const control = ytNeedsControl(rec) ? await resolveYouTubeMetaFromContainer(YT_CONTROL_REF, env, false).catch(() => null) : null
-    return ytVerdict(rec, control)
+async function probeYouTubePool(env: Env): Promise<{ verdict: PoolVerdict; path?: string }> {
+  if (!env.MEDIA_RESOLVER) return { verdict: 'unknown' }
+  if (!metaDispatchable(POOL_PROBE_META_KEY)) return { verdict: 'capped' }
+  const got = await metaOnce(POOL_PROBE_META_KEY, async () => {
+    const recs: (YouTubeMeta | null)[] = []
+    for (const target of YT_TARGETS) {
+      const rec = await resolveYouTubeMetaFromContainer(target, env).catch(() => null)
+      recs.push(rec)
+      if (ytItem(rec) === 'ok') return { verdict: 'ok' as const, path: `/${target.id}` }
+    }
+    const control = ytNeedsControl(recs) ? await resolveYouTubeMetaFromContainer(YT_CONTROL_REF, env, false).catch(() => null) : null
+    return { verdict: ytVerdict(recs, control) }
   }).catch(() => null)
-  return verdict ?? 'unknown'
+  return got ?? { verdict: 'unknown' }
 }
 
 /**
