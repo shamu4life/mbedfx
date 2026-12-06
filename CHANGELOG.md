@@ -39,6 +39,9 @@ Nobody else has anything to do.
   jar selected nothing) or `nojar` (the secret holds nothing usable). After two failures in a row the
   twice-weekly health check opens an issue that names the secret to reload and how. Timeouts, rate
   limits and HTML pages come out as `unknown`, which counts neither for the account nor against it.
+  Before blaming YouTube cookies, the probe checks that an ordinary video still extracts without any,
+  so a broken container shows up as `unknown`. Each probe's time is written
+  down before the account is used, and if that write fails nothing is read.
   The probe keeps to the same per-minute and per-hour limits as a reader's read, its reads show up in
   the `login_` counters with `pool_probe` in `blob4`, and it never touches the cached YouTube record.
   A deployment with no accounts gets no rows and no reads. `docs/CREDENTIALS.md` has each verdict and

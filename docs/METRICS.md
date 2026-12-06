@@ -828,9 +828,9 @@ What counts as broken lives in `.github/scripts/health-lib.mjs`:
 - six failures in a row;
 - a failure that held across both live runs;
 - the cron not having recorded a run for two hours;
-- an account pool with two conclusive failures in a row, over a fifth of the last two days' conclusive
-  probes failing, or a whole week without a conclusive probe. The live run never repeats a pool probe,
-  because each one spends the account;
+- an account pool with two conclusive failures in a row, over a fifth (and at least two) of the last
+  two days' conclusive probes failing, or two days without a conclusive probe. The live run never
+  repeats a pool probe, because each one spends the account;
 - `/_clients` not serving;
 - a guest domain answering wrong.
 
