@@ -1259,6 +1259,21 @@ export function instagramLoggedInCard(answer: unknown, ref: PostRef): Post | nul
   return instagramGraphQLCard(body, ref)
 }
 
+/**
+ * DID THE LOGGED-IN READ GET THIS POST WITH ITS VIDEO WITHHELD? Pure. The one refusal instagramLoggedInCard
+ * makes that is about the ACCOUNT rather than the answer: the item is this post's, and its video came back
+ * with no rendition (videoWithheld, below). Read by the account-pool probe only (src/poolprobe.ts, the
+ * `withheld` verdict), on a reel known to carry a video, so the operator is told to look at the account's
+ * age rather than at its cookies. The read itself still counts it `login_miss`, as before. UNMEASURED,
+ * like the rest of this read: the shape is yt-dlp's, and no logged-in answer has been captured here.
+ */
+export function instagramLoggedInWithheld(answer: unknown, ref: PostRef): boolean {
+  if (!answer || typeof answer !== 'object') return false
+  if (ref.p !== 'ig' || ref.kind === 'story') return false
+  const item = v1Item((answer as { body?: unknown }).body, ref.code)
+  return !!item && videoWithheld(item)
+}
+
 /** A video item, or a carousel holding one, that came back without any playable rendition. */
 function videoWithheld(item: Any): boolean {
   const kids = Array.isArray(item.carousel_media) && item.carousel_media.length ? item.carousel_media.slice(0, 20) : [item]

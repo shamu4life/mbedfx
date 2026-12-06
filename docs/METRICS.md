@@ -1,9 +1,11 @@
 # Reading the counters
 
-`src/worker.ts` calls `count()` from 62 sites and `countMux()` from 3 more, writing into the
+`src/worker.ts` calls `count()` from 85 sites and `countMux()` from 3 more, writing into the
 `mbedfx_counters` Analytics Engine dataset. Nothing in the Worker reads it back. The queries below
 do that, run by hand from a laptop or a cron box against Cloudflare's account-level SQL API. (This
-file said 49 for some time, until 2026-08-29; `grep -c 'count(env' src/worker.ts` checks the number.)
+file said 49 until 2026-08-29, and 62 until 2026-12-05, when the grep below already returned 96;
+`grep -c 'count(env' src/worker.ts` checks the number. Since 2026-12-05 the Instagram and X logged-in
+reads count through one `tally` helper each, which the grep sees once.)
 
 The queries were written from this repo's source and from Cloudflare's documentation (fetched
 2026-08-03, its pages reading `Last updated Apr 23, 2026`), and first run against the live account on
@@ -90,8 +92,8 @@ stricter, and it stays strict if Cloudflare changes which fields the record carr
 ## What the Worker writes
 
 ```ts
-// count(), src/analytics.ts
-env.AE?.writeDataPoint({ blobs: [platform, outcome, client], doubles: [1] })
+// count(), src/analytics.ts. `mark` is set only by the account-pool probe's own reads.
+env.AE?.writeDataPoint({ blobs: mark ? [platform, outcome, client, mark] : [platform, outcome, client], doubles: [1] })
 ```
 
 | Column | Holds | Values |
@@ -99,13 +101,15 @@ env.AE?.writeDataPoint({ blobs: [platform, outcome, client], doubles: [1] })
 | `blob1` | platform | `x` `tt` `ig` `th` `rd` `bs` `yt` `fb` `dm` `st` `im` `tw` `lm` `pn` `ms` `mk` `pt`, or `none` |
 | `blob2` | outcome | one of the values in the `Outcome2` union (`src/analytics.ts`) |
 | `blob3` | client class | `discord` `telegram` `other-bot` `human`, or `none` on a `mux_*` row (`card_degraded` carries a real one; see below) |
+| `blob4` | the account-pool probe's mark | `pool_probe` on a `login_*` row the probe made (since 2026-12-05, `src/poolprobe.ts`); empty on a reader's. The `stage_times` row uses it for its route ([below](#stage_times)) |
 | `double1` | the literal `1` | always |
 | `double2` | elapsed milliseconds, a code, or a duration | `mux_*` rows carry milliseconds; `wait_users`/`wait_api` rows carry the digits between the wait id's `9` and the real id (`105` = a/5, `50406` = p/4/6; `600`/`601` were d's control and variant, used once on 2026-11-25 for issue #49 and retired that day; `700`/`701` were e's control and component-embed variant, used once on 2026-11-26 and retired that day, [below](#the-component-embed-paste-_waite-2026-11-26)); `wait_media` rows carry the slot digit × 100 + n (`206` = media/6, `506` = mediap/6); since 1.15.0 `card_promised` carries the video's duration in seconds, `video_wait` a join code (3 warm, 0 held here, 1 polling another isolate), `video_ok`/`video_fail` the milliseconds the client waited; `0` on every other row |
 | `timestamp` | set by the runtime | `DateTime`, always UTC |
 
 Columns are 1-based: the first `blobs` element is `blob1`, and there is no `blob0`. `writeDataPoint`
 passes no `indexes` array, so there is no `index1` to filter or group on, and `blob1`/`blob2`/`blob3`
-are the only dimensions. The dataset holds no urls, post ids, IPs or verbatim user agents (`count()`,
+are the only dimensions on almost every row. `stage_times` adds three more, and a pool probe's read
+adds `blob4`. The dataset holds no urls, post ids, IPs or verbatim user agents (`count()`,
 `src/analytics.ts`), and adding a url column would undo what that rule protects.
 
 `double1` is always 1. `double2` is the one exception to "there are no durations here". It was added
@@ -794,6 +798,15 @@ public. Like the counters, it holds no url a reader sent, no ip and no user agen
 `lastVerdict`, `colos`, `perDay`). It takes no input, answers JSON, is not cached, and is declined on
 the guest domains like every other diagnostic.
 
+Since 2026-12-05 it also has a row for each account pool whose secret holds an account: `x-pool`,
+`yt-pool` and `ig-pool`, marked `kind: "pool"` and listed after the checks. Every six hours the
+scheduled run reads one fixed age-gated item with one account from each, and the row says whether the
+account still works (`src/poolprobe.ts`). These rows count only conclusive probes in `runs`, `fail`,
+`perDay` and `streak`, so `lastVerdict` is what the account last showed. `inconclusive` counts the
+probes that said nothing about it (a timeout, a rate limit, a full ceiling), and `probedAt` and
+`probedVerdict` are the latest probe of any kind. A deployment with no pools has none of these rows.
+`docs/CREDENTIALS.md` ("How you know an account died") has the verdicts and what to do about each.
+
 `.github/workflows/health-check.yml` reads it every Monday and Thursday at 13:23 UTC. It also runs
 `/_smoke` twice, a minute apart, from GitHub's network, which catches DNS, routes and a failed deploy
 that a check running inside the Worker cannot see. It asks `/_clients` about the container, and
@@ -815,6 +828,9 @@ What counts as broken lives in `.github/scripts/health-lib.mjs`:
 - six failures in a row;
 - a failure that held across both live runs;
 - the cron not having recorded a run for two hours;
+- an account pool with two conclusive failures in a row, over a fifth (and at least two) of the last
+  two days' conclusive probes failing, or two days without a conclusive probe. The live run never
+  repeats a pool probe, because each one spends the account;
 - `/_clients` not serving;
 - a guest domain answering wrong.
 
@@ -977,6 +993,7 @@ Run after filling a secret.
 
 ```sql
 SELECT blob1 AS platform,
+       blob4 = 'pool_probe' AS probe,
        SUM(_sample_interval * (blob2 = 'pool_unused')) AS pool_unused,
        SUM(_sample_interval * (blob2 = 'age_restricted')) AS age_restricted,
        SUM(_sample_interval * (blob2 = 'private')) AS private,
@@ -992,8 +1009,19 @@ SELECT blob1 AS platform,
 FROM mbedfx_counters
 WHERE timestamp > NOW() - INTERVAL '7' DAY
   AND blob1 IN ('x', 'ig', 'yt')
-GROUP BY platform
+GROUP BY platform, probe
 ```
+
+Not yet run against the live dataset: the `probe` column and its `GROUP BY` were added on 2026-12-05
+with the probe, before it had written a point. If Analytics Engine refuses a comparison as a grouped
+column, group by `blob4` instead and read `pool_probe` against the empty string.
+
+`probe` = 1 is the account-pool probe's own reads, at most four a day per pool, and `probe` = 0 is
+readers. Read the readers' rows for how the pool is doing in use, and `/_health` for whether each
+account still works. The probe's `login_` points are real reads that spent the account and met the
+same ceilings, so leave them in when you add up how hard an account is worked. The YouTube probe writes
+no point at all: the signed-in `-J` has no counter of its own, and its row in `/_health` is the
+record.
 
 Read `pool_unused` on all three as a real fault, per
 [`pool_unused` by platform](#pool_unused-by-platform). The `login_` columns are the logged-in
