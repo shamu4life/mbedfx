@@ -14,12 +14,13 @@ import { scheduledDeps, scheduledSmoke, type ScheduledSmoke } from './worker.ts'
  * it. Nothing is stored, so the object holds no state between ticks and needs no cleanup.
  */
 export class SmokeRunner extends DurableObject<Env> {
-  async run(): Promise<ScheduledSmoke> {
+  /** `at` is the cron tick's scheduled time, which the account-pool probes' cadence is counted in. */
+  async run(at?: number): Promise<ScheduledSmoke> {
     // handle() only ever calls waitUntil on its context; the object stays alive while that work runs.
     const ctx = {
       waitUntil: (p: Promise<unknown>) => this.ctx.waitUntil(p),
       passThroughOnException() {},
     } as unknown as ExecutionContext
-    return scheduledSmoke(this.env, ctx, scheduledDeps())
+    return scheduledSmoke(this.env, ctx, scheduledDeps(), at)
   }
 }

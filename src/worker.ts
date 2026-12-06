@@ -17,9 +17,9 @@ import {
 } from './analytics.ts'
 import { MUX_GAVE_UP_NOTE, gaveUpIsFresh, muxFailKey, promisable, ytPromiseOn } from './muxpolicy.ts'
 import { runSmoke, smokeOutcome, SMOKE_CHECKS, SMOKE_CLIENT, type SmokeResult } from './smoke.ts'
-import { cronColo, healthSummary, lastProbes, readHealth, recordSmoke } from './health.ts'
+import { claimDue, cronColo, healthSummary, readHealth, recordSmoke } from './health.ts'
 import {
-  loginVerdict, POOL_PROBE_BUDGET_MS, POOL_PROBE_MARK, poolsDue, poolsSet, ytVerdict,
+  loginVerdict, POOL_PROBE_BUDGET_MS, POOL_PROBE_MARK, poolsSet, YT_CONTROL_REF, ytNeedsControl, ytVerdict,
   type LoginKind, type PoolProbe, type PoolResult, type PoolVerdict,
 } from './poolprobe.ts'
 import { primaryOrigin, siteName } from './instance.ts'
@@ -735,7 +735,9 @@ async function xLoginOnce(
     await cache.put(marker, new Response('', { headers: { 'cache-control': `max-age=${POST_TTL}` } }))
       .catch(() => undefined)
   }
-  return { post: null, kind }
+  // NsfwLoggedOut is counted and benched as `withheld` above, exactly as before; only the probe's verdict
+  // tells it apart (LoginKind's `loggedout`), because it says nothing about the account's settings.
+  return { post: null, kind: read.kind === 'withheld' && read.loggedOut ? 'loggedout' : kind }
 }
 
 /** caption.ts's source names, as the analytics outcomes that count them (analytics.ts body_*). */
@@ -4890,8 +4892,15 @@ async function resolveYouTubeMeta(
   })
 }
 
-/** The container `-J` rung alone. See resolveYouTubeMeta for why it runs beside Innertube. */
-async function resolveYouTubeMetaFromContainer(ref: Extract<PostRef, { p: 'yt' }>, env: Env): Promise<YouTubeMeta | null> {
+/**
+ * The container `-J` rung alone. See resolveYouTubeMeta for why it runs beside Innertube.
+ *
+ * `jar` is true on every call but one: the account-pool probe's control (YT_CONTROL_REF, src/poolprobe.ts),
+ * which must be cookie-free to say whether extraction works without an account.
+ */
+async function resolveYouTubeMetaFromContainer(
+  ref: Extract<PostRef, { p: 'yt' }>, env: Env, jar = true,
+): Promise<YouTubeMeta | null> {
   const resolver = env.MEDIA_RESOLVER
   if (!resolver) return null
   try {
@@ -4906,7 +4915,7 @@ async function resolveYouTubeMetaFromContainer(ref: Extract<PostRef, { p: 'yt' }
     // same question as "did THIS call carry a jar". Reading it back off the body keeps the record's
     // provenance honest without a second copy of the picking logic — and without a second place a
     // cookie could be handled. See ytGateUnmeasured for what the flag is for.
-    const body = withCookieJar({ page: ytPageUrl(ref), meta: true }, env, 'yt')
+    const body = jar ? withCookieJar({ page: ytPageUrl(ref), meta: true }, env, 'yt') : { page: ytPageUrl(ref), meta: true }
     const jarred = 'cookies' in body
     const r = await resolverStub(resolver, refKey(ref)).fetch('http://media-resolver/resolve', {
       method: 'POST', body: JSON.stringify(body), headers,
@@ -8424,38 +8433,47 @@ export function cronOrigin(env: Pick<Env, 'PUBLIC_ORIGIN'>): string {
 }
 
 /**
- * ONE SCHEDULED RUN, rendered through this Worker's own front door, and where it ran. Then the account-pool
- * probes that are due (src/poolprobe.ts), from the same place, because Instagram refuses Mumbai on every
- * request and a probe from there would measure India's network rather than the account.
+ * ONE SCHEDULED RUN: the account-pool probes that are due (src/poolprobe.ts), then every smoke check rendered
+ * through this Worker's own front door, and where it ran. Both from the same place, because Instagram
+ * refuses Mumbai on every request and a probe from there would measure India's network, not the account.
  *
- * WHICH POOLS ARE DUE IS READ FROM THE WEEK'S RECORD, before the run, and a read that fails probes nothing
- * (lastProbes says why). The probes go after the checks rather than beside them: the run is serial on
- * purpose (SMOKE_BUDGET_MS), and the three probes run side by side under POOL_PROBE_BUDGET_MS, which is
- * what outage-smoke's ceiling test adds to the run.
+ * THE PROBES ARE CLAIMED BEFORE THEY ARE MADE (claimDue, src/health.ts): the due pools are stamped in the
+ * week's record first, and a read or a write that fails probes nothing. `at` is the tick's scheduled time,
+ * the same instant recordSmoke stamps, so the six hours land on every twelfth tick exactly.
+ *
+ * THE PROBES GO FIRST. A smoke check that loses its SMOKE_BUDGET_MS race is not cancelled, so after the
+ * checks a Dailymotion or Facebook extract can still hold the container-meta cap (SPECULATIVE_META_CAP, per
+ * isolate), and a YouTube probe made then would report `capped` on exactly the ticks the container is slow.
+ * Before the checks the cap is empty, since nothing else runs in the SmokeRunner isolate. The three probes
+ * run side by side under POOL_PROBE_BUDGET_MS, which outage-smoke's ceiling test adds to the serial run.
  */
-export async function scheduledSmoke(env: Env, ctx: ExecutionContext, d: Deps): Promise<ScheduledSmoke> {
+export async function scheduledSmoke(env: Env, ctx: ExecutionContext, d: Deps, at: number = Date.now()): Promise<ScheduledSmoke> {
   // Asked beside the checks rather than after them, so the colo costs this run no time of its own.
   const colo = cronColo()
-  const set = poolsSet(env)
-  const last = set.length ? await lastProbes(env.MEDIA_CACHE) : null
-  const due = last ? poolsDue(last, Date.now(), set) : []
+  const due = await claimDue(env.MEDIA_CACHE, poolsSet(env), new Date(at))
+  const pools = due.length ? await probePools(env, due, POOL_PROBE_BUDGET_MS, ctx) : []
   const results = await runSmoke(cronOrigin(env), u => handle(new Request(u, {
     headers: { 'user-agent': 'Mozilla/5.0 (compatible; Discordbot/2.0; +https://discordapp.com)' },
   }), env, ctx, d))
-  const pools = due.length ? await probePools(env, due) : []
   return { results, colo: await colo, pools }
 }
 
 /**
  * THE PROBES THEMSELVES: one read per due pool, side by side, each bounded by `budgetMs` (a test passes a
  * short one). A probe that overruns, or throws, is `unknown`: it learned nothing about the account.
+ *
+ * A PROBE THAT LOSES THE DEADLINE IS LEFT RUNNING, under `ctx.waitUntil`, for metaOnce's reason: losing a
+ * race is not an abort. Cut off, a YouTube extract's metaInflight slot would leak until the sweep, and a
+ * read already sent would be spent with its answer thrown away.
  */
 export async function probePools(
-  env: Env, due: readonly PoolProbe[], budgetMs: number = POOL_PROBE_BUDGET_MS,
+  env: Env, due: readonly PoolProbe[], budgetMs: number = POOL_PROBE_BUDGET_MS, ctx?: ExecutionContext,
 ): Promise<PoolResult[]> {
   return Promise.all(due.map(async p => {
     const started = Date.now()
-    const verdict = (await deadline(probePool(p, env), budgetMs)) ?? 'unknown'
+    const work = probePool(p, env)
+    ctx?.waitUntil(work)
+    const verdict = (await deadline(work, budgetMs)) ?? 'unknown'
     return { platform: p.platform, name: p.name, verdict, ms: Date.now() - started }
   }))
 }
@@ -8491,7 +8509,9 @@ const POOL_PROBE_META_KEY = 'pool-probe/yt'
 
 /**
  * THE YOUTUBE PROBE: one jarred `-J` of the probe video, the extract resolveYouTubeMeta's container leg
- * makes, read for `format_selected` (ytVerdict).
+ * makes, read for `format_selected` (ytVerdict). When it selected nothing, one cookie-free `-J` of
+ * YT_CONTROL_REF follows in the same slot, so a container that cannot extract anything is not reported as
+ * a dead jar (YT_CONTROL_REF, src/poolprobe.ts).
  *
  * resolveYouTubeMetaFromContainer AND NOTHING ABOVE IT, and each layer skipped is skipped for a reason:
  *   - not resolveYouTubeMeta, which races a cookie-free Innertube read that can say nothing about the jar;
@@ -8500,15 +8520,22 @@ const POOL_PROBE_META_KEY = 'pool-probe/yt'
  *     walled probe written there would hold the 🔞 card on that video for 30 days after the account was
  *     replaced, which docs/CREDENTIALS.md's "Dead jars" describes as the hard way to learn it.
  *   - no mux is dispatched: `-J` downloads nothing, and nothing here calls settleMux or ensureMuxed.
- * THE CONTAINER'S SHARED LIMIT STILL APPLIES. metaDispatchable is the cap every meta consumer meets
- * (SPECULATIVE_META_CAP, four container slots shared by ten platforms), so a full one is `capped` and the
- * container is not asked; the probe then holds a slot in that count, under its own key, while it runs.
+ * THE CONTAINER LIMIT STILL APPLIES. metaDispatchable is the cap every meta consumer meets: at most
+ * SPECULATIVE_META_CAP (two) meta extracts outstanding per isolate, because the RESOLVER_SLOTS (four)
+ * container instances are shared by ten platforms. A full cap is `capped` and the container is not asked,
+ * and the probe holds one place in that count, under its own key, while it runs. The cap is per isolate, so
+ * inside the SmokeRunner it counts only the scheduled run's own extracts, never a reader's; that is why the
+ * probes run before the smoke checks (scheduledSmoke).
  */
 async function probeYouTubePool(ref: Extract<PostRef, { p: 'yt' }>, env: Env): Promise<PoolVerdict> {
   if (!env.MEDIA_RESOLVER) return 'unknown'
   if (!metaDispatchable(POOL_PROBE_META_KEY)) return 'capped'
-  const rec = await metaOnce(POOL_PROBE_META_KEY, () => resolveYouTubeMetaFromContainer(ref, env)).catch(() => null)
-  return ytVerdict(rec)
+  const verdict = await metaOnce(POOL_PROBE_META_KEY, async () => {
+    const rec = await resolveYouTubeMetaFromContainer(ref, env).catch(() => null)
+    const control = ytNeedsControl(rec) ? await resolveYouTubeMetaFromContainer(YT_CONTROL_REF, env, false).catch(() => null) : null
+    return ytVerdict(rec, control)
+  }).catch(() => null)
+  return verdict ?? 'unknown'
 }
 
 /**
@@ -8541,12 +8568,13 @@ export const SMOKE_RUNNER_NAME = 'scheduled-smoke-enam'
 export const SMOKE_LOCATION = 'enam'
 
 export async function smokeWhereReadersAre(
-  env: Env, ctx: ExecutionContext, inPlace: () => Deps = liveDeps,
+  env: Env, ctx: ExecutionContext, inPlace: () => Deps = liveDeps, at?: number,
 ): Promise<ScheduledSmoke | null> {
   const ns = env.SMOKE_RUNNER
-  if (!ns) return scheduledSmoke(env, ctx, inPlace())
+  if (!ns) return scheduledSmoke(env, ctx, inPlace(), at)
   try {
-    return await ns.get(ns.idFromName(SMOKE_RUNNER_NAME), { locationHint: SMOKE_LOCATION }).run()
+    // `at`, the tick's scheduled time, is what the pool probes' six hours are counted in (claimDue).
+    return await ns.get(ns.idFromName(SMOKE_RUNNER_NAME), { locationHint: SMOKE_LOCATION }).run(at)
   } catch {
     // A name and nothing else, as every console line in this file: no url, no reader.
     console.error('smoke runner unreachable')
@@ -8578,7 +8606,7 @@ export default {
    * smokeWhereReadersAre for the week the cron spent in Mumbai and Osaka.
    */
   async scheduled(event: ScheduledController, env: Env, ctx: ExecutionContext): Promise<void> {
-    const ran = await smokeWhereReadersAre(env, ctx)
+    const ran = await smokeWhereReadersAre(env, ctx, undefined, event.scheduledTime)
     if (!ran) return
     const { results, colo } = ran
     // `?? []` for a runner still on the version before the probes, for the minutes a deploy takes.

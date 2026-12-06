@@ -1,5 +1,5 @@
 import { SMOKE_CHECKS, type SmokeResult, type SmokeVerdict } from './smoke.ts'
-import { conclusive, POOL_PROBES, type PoolProbe, type PoolResult, type PoolVerdict } from './poolprobe.ts'
+import { conclusive, poolsDue, POOL_PROBES, type PoolProbe, type PoolResult, type PoolVerdict } from './poolprobe.ts'
 
 /**
  * THE SCHEDULED CHECK'S MEMORY, and the reason it needs one.
@@ -224,7 +224,8 @@ export function healthSummary(raw: unknown, now: Date, pools: readonly PoolProbe
      *   - `runs`, `ok`, `fail`, `failRate`, `perDay`, `colos`, `streak`, `lastVerdict` and `lastAt` count
      *     CONCLUSIVE probes only, so `lastVerdict` is what the account last showed and `streak` how many
      *     of those in a row failed.
-     *   - `inconclusive` is the week's probes that said nothing about the account (also in `verdicts`).
+     *   - `inconclusive` is the week's probes that said nothing about the account (also in `verdicts`),
+     *     and each `perDay` entry carries that day's, so health-lib.mjs can see two blind days in a row.
      *   - `probedAt` and `probedVerdict` are the latest probe of any kind, and the next is due six hours
      *     after `probedAt`.
      * `kind: 'pool'` is what .github/scripts/health-lib.mjs keys on: these rows are never run from
@@ -233,10 +234,14 @@ export function healthSummary(raw: unknown, now: Date, pools: readonly PoolProbe
     ...pools.map(p => {
       const r = row(p)
       const probe = rec?.probed?.[p.name]
-      const inconclusive = Object.entries(r.verdicts)
+      const inconclusiveOf = (verdicts: Partial<Record<HealthVerdict, number>>) => Object.entries(verdicts)
         .filter(([v]) => POOL_VERDICTS.has(v) && !conclusive(v as PoolVerdict))
         .reduce((n, [, k]) => n + (k ?? 0), 0)
-      return { ...r, kind: 'pool' as const, inconclusive, probedAt: probe?.at ?? null, probedVerdict: probe?.verdict ?? null }
+      const perDay = r.perDay.map(d => ({ ...d, inconclusive: inconclusiveOf(rec?.days[d.day]?.[p.name]?.verdicts ?? {}) }))
+      return {
+        ...r, perDay, kind: 'pool' as const, inconclusive: inconclusiveOf(r.verdicts),
+        probedAt: probe?.at ?? null, probedVerdict: probe?.verdict ?? null,
+      }
     }),
   ]
   return {
@@ -311,20 +316,43 @@ export async function readHealth(bucket: R2Bucket): Promise<{ raw: unknown } | n
 }
 
 /**
- * WHEN EACH POOL WAS LAST PROBED, for poolsDue (src/poolprobe.ts): pool row name -> ISO time, read off the
- * stored record, or null when the week COULD NOT BE READ.
+ * WHICH OF `set` THIS TICK MAY PROBE, CLAIMED IN THE RECORD BEFORE ANY ACCOUNT IS SPENT. Returns the pools
+ * whose stamp it wrote, or none.
  *
- * NULL MEANS PROBE NOTHING, and that is the direction to fail in. The record is the only memory of when an
- * account was last spent, so a read that throws, or bytes that are not JSON, must not read as "never
- * probed": a persistent R2 fault would then spend every account on every tick, 48 times a day instead of
- * four. An ABSENT record is the first run ever, and an empty map, so every pool is due. A write that is
- * lost after a good read costs one extra probe on the next tick, which is the price of not locking.
+ * CLAIM FIRST, THEN SPEND. The six-hour cadence lives in this record, and until review on 2026-12-05 the
+ * stamp was written only at the END of the tick, by recordSmoke in scheduled()'s waitUntil, which swallows a
+ * failed put. So any tick whose write did not land (R2 refusing puts, the runner's reply lost on the way
+ * back to the cron) left the old stamp in place, and the next tick probed again: measured by that review at
+ * 24 X reads in 12 hours with puts failing, against 2 when healthy. Writing the stamp here, before the
+ * probes, makes the claim the thing that must succeed:
+ *   - a read that throws, or bytes that are not JSON, claims nothing. The record is the only memory of
+ *     when an account was last spent, and "unreadable" must not read as "never probed";
+ *   - a put that throws claims nothing either, so the probes are not made;
+ *   - a claim that lands holds for six hours whatever happens to the rest of the tick.
+ * An ABSENT record is the first run ever, so every pool in `set` is due.
+ *
+ * THE STAMP SAYS `unknown` until recordSmoke folds the real verdict over it at the same time, so a probe
+ * whose result was never recorded shows in `/_health` as an attempt that learned nothing, which is what it
+ * is from the record's point of view. It touches nothing else: no day counts, no `last`, no `updated`.
+ *
+ * ONE WRITER AT A TIME still holds: this runs at the start of the scheduled run and recordSmoke at its end,
+ * in sequence, and `/_smoke` writes neither.
  */
-export async function lastProbes(bucket: R2Bucket | undefined): Promise<Record<string, string> | null> {
-  if (!bucket) return null
+export async function claimDue(bucket: R2Bucket | undefined, set: readonly PoolProbe[], at: Date): Promise<PoolProbe[]> {
+  if (!bucket || !set.length) return []
   const read = await readHealth(bucket)
-  if (!read) return null
-  const out: Record<string, string> = {}
-  for (const [name, p] of Object.entries(readRecord(read.raw)?.probed ?? {})) out[name] = p.at
-  return out
+  if (!read) return []
+  const rec = readRecord(read.raw) ?? { v: 1, updated: '', colo: null, days: {}, last: {} }
+  const last: Record<string, string> = {}
+  for (const [name, p] of Object.entries(rec.probed ?? {})) last[name] = p.at
+  const due = poolsDue(last, at.getTime(), set)
+  if (!due.length) return []
+  const probed = (rec.probed ??= {})
+  for (const p of due) probed[p.name] = { at: at.toISOString(), verdict: 'unknown' }
+  try {
+    await bucket.put(HEALTH_KEY, JSON.stringify(rec), { httpMetadata: { contentType: 'application/json' } })
+  } catch {
+    return []
+  }
+  return due
 }

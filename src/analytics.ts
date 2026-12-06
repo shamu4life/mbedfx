@@ -521,7 +521,7 @@ export interface Env {
   SMOKE_RUNNER?: {
     idFromName(name: string): DurableObjectId
     get(id: DurableObjectId, options?: { locationHint?: string }): {
-      run(): Promise<{ results: SmokeResult[]; colo: string | null; pools?: PoolResult[] }>
+      run(at?: number): Promise<{ results: SmokeResult[]; colo: string | null; pools?: PoolResult[] }>
     }
   }
   /**

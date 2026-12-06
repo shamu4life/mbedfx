@@ -4,16 +4,16 @@ import { readFileSync } from 'node:fs'
 import worker, {
   handle, liveFetchPost, probePools, resetIgLoginForTests, resetXLoginForTests, scheduledSmoke,
 } from '../src/worker.ts'
-import { foldSmoke, healthSummary, lastProbes, recordSmoke, HEALTH_KEY } from '../src/health.ts'
+import { claimDue, foldSmoke, healthSummary, recordSmoke, HEALTH_KEY } from '../src/health.ts'
 import {
-  conclusive, loginVerdict, poolsDue, poolsSet, ytVerdict,
+  conclusive, loginVerdict, poolsDue, poolsSet, ytNeedsControl, ytVerdict,
   POOL_PROBE_EVERY_MS, POOL_PROBE_MARK, POOL_PROBES,
 } from '../src/poolprobe.ts'
 import { SMOKE_CHECKS } from '../src/smoke.ts'
 import { route } from '../src/router.ts'
 import { canonicalTweetId, resetGuestToken } from '../src/platforms/twitter/fetch.ts'
 import { readableByPk } from '../src/platforms/instagram/fetch.ts'
-import { evaluate, judged, planIssues, POOL_BLIND, POOL_STREAK } from '../.github/scripts/health-lib.mjs'
+import { evaluate, judged, planIssues, POOL_BLIND, POOL_MIN_RUNS, POOL_STREAK } from '../.github/scripts/health-lib.mjs'
 
 /**
  * THE ACCOUNT-POOL PROBE (src/poolprobe.ts): one forced logged-in read of a fixed age-gated item per pool,
@@ -104,8 +104,12 @@ function stubNet({ x = xCard, ig = () => igCard() } = {}) {
   return restore
 }
 
-/** The container: records each body, answers a meta call with `meta` (or a status), mux calls with three bytes. */
-function fakeResolver(meta, { status = 200, hang = false } = {}) {
+/**
+ * The container: records each body, answers a jarred meta call with `meta` (or a status), a cookie-free one
+ * (the YouTube probe's control) with `control`, and mux calls with three bytes.
+ */
+const CONTROL_OK = { _type: 'video', title: 'Me at the zoo', timestamp: 1114037876, duration: 19, age_limit: 0, format_selected: true }
+function fakeResolver(meta, { status = 200, hang = false, control = CONTROL_OK } = {}) {
   const bodies = []
   let release
   const held = new Promise(r => { release = r })
@@ -118,6 +122,9 @@ function fakeResolver(meta, { status = 200, hang = false } = {}) {
           const body = JSON.parse(init.body)
           bodies.push(body)
           if (hang) await held
+          if (body.meta === true && !('cookies' in body) && /jNQXAC9IVRw/.test(body.page)) {
+            return control ? Response.json(control) : new Response('{"error":"meta failed"}', { status: 502 })
+          }
           if (body.meta === true) return status === 200 ? Response.json(meta) : new Response('{"error":"meta failed"}', { status })
           return new Response('MP4', { headers: { 'content-type': 'video/mp4', 'content-length': '3' } })
         },
@@ -143,6 +150,10 @@ function fakeR2(seed = {}) {
   }
 }
 const failingReads = () => ({ ...fakeR2(), async get() { throw new Error('R2 read failed') } })
+const failingWrites = (seed) => {
+  const r2 = fakeR2(seed)
+  return { ...r2, async put() { throw new Error('R2 write failed') } }
+}
 
 const envWith = (extra = {}) => {
   const points = []
@@ -233,27 +244,82 @@ test('AN INCONCLUSIVE PROBE STILL RESTARTS THE CLOCK, so a platform answering 42
 })
 
 test('THE SCHEDULED RUN PROBES ONLY WHAT IS DUE, from the record, and a record that cannot be read probes nothing', async () => {
+  // REWRITTEN 2026-12-05 after review: it read the stamps through `lastProbes`, which is gone; the same rules
+  // now go through claimDue, which also writes the claim (the next test is about that half).
   const net = stubNet()
   try {
     fresh()
     const secrets = { X_ACCOUNTS: X_POOL, IG_ACCOUNTS: IG_POOL }
+    const now = Date.parse('2026-12-05T12:00:00Z')
     // Probed by the tick three hours ago: neither is due.
-    const recent = foldSmoke(null, [], new Date(Date.now() - 3 * 3_600_000), 'IAD',
+    const recent = foldSmoke(null, [], new Date(now - 3 * 3_600_000), 'IAD',
       [{ name: 'x-pool', platform: 'x', verdict: 'ok', ms: 1 }, { name: 'ig-pool', platform: 'ig', verdict: 'dead', ms: 1 }])
-    let ran = await scheduledSmoke(envWith({ ...secrets, MEDIA_CACHE: fakeR2({ [HEALTH_KEY]: JSON.stringify(recent) }) }), ctx, deps)
+    let ran = await scheduledSmoke(envWith({ ...secrets, MEDIA_CACHE: fakeR2({ [HEALTH_KEY]: JSON.stringify(recent) }) }), ctx, deps, now)
     assert.deepEqual(ran.pools, [])
     assert.equal(net.xReads() + net.igReads(), 0, 'nothing spent between probes')
     // A read that fails is not "never probed": a persistent R2 fault must not spend every account every tick.
-    assert.equal(await lastProbes(failingReads()), null)
-    ran = await scheduledSmoke(envWith({ ...secrets, MEDIA_CACHE: failingReads() }), ctx, deps)
+    assert.deepEqual(await claimDue(failingReads(), [X, IG], new Date(now)), [])
+    ran = await scheduledSmoke(envWith({ ...secrets, MEDIA_CACHE: failingReads() }), ctx, deps, now)
     assert.deepEqual(ran.pools, [])
     assert.equal(net.xReads() + net.igReads(), 0, 'fail closed')
     // An absent record is the first run ever: every set pool is due, and only those.
-    assert.deepEqual(await lastProbes(fakeR2()), {})
-    ran = await scheduledSmoke(envWith({ ...secrets, MEDIA_CACHE: fakeR2() }), ctx, deps)
+    ran = await scheduledSmoke(envWith({ ...secrets, MEDIA_CACHE: fakeR2() }), ctx, deps, now)
     assert.deepEqual(ran.pools.map(p => [p.name, p.verdict]), [['x-pool', 'ok'], ['ig-pool', 'ok']])
     assert.equal(net.xReads(), 1, 'one read per pool per probe')
     assert.equal(net.igReads(), 1)
+  } finally {
+    net()
+  }
+})
+
+test('A POOL IS CLAIMED BEFORE IT IS SPENT: with R2 refusing writes nothing is probed, and a lost reply still holds six hours', async () => {
+  // Review of 2026-12-05 measured 24 X reads in 12 hours with puts failing, against 2 when healthy: the stamp
+  // was written only at the end of the tick, by a write that swallows its error, so every tick found the old
+  // stamp and probed again. Twelve hours of ticks, three ways.
+  const t0 = Date.parse('2026-12-05T00:00:00Z')
+  const twelveHours = async (bucket, record) => {
+    const net = stubNet()
+    try {
+      fresh()
+      const env = envWith({ X_ACCOUNTS: X_POOL, MEDIA_CACHE: bucket })
+      for (let i = 0; i < 24; i++) {
+        const at = t0 + i * 30 * 60_000
+        const ran = await scheduledSmoke(env, ctx, deps, at)
+        // The tick's own write, as scheduled() makes it; recordSmoke swallows a failed put.
+        if (record) await recordSmoke(bucket, ran.results, new Date(at), 'IAD', ran.pools)
+      }
+      return net.xReads()
+    } finally {
+      net()
+    }
+  }
+  assert.equal(await twelveHours(fakeR2(), true), 2, 'healthy: the first tick and six hours later')
+  assert.equal(await twelveHours(failingWrites(), true), 0, 'writes failing: no claim, so no read at all')
+  assert.equal(await twelveHours(fakeR2(), false), 2, 'every tick\'s own write lost (the runner\'s reply never came back): the claim still holds')
+  // And the claim is in R2 before the read is made, stamped `unknown` at the tick's time.
+  const r2 = fakeR2()
+  const net = stubNet({ x: () => { assert.equal(JSON.parse(r2.store.get(HEALTH_KEY)).probed['x-pool'].verdict, 'unknown'); return xCard() } })
+  try {
+    fresh()
+    const [p] = (await scheduledSmoke(envWith({ X_ACCOUNTS: X_POOL, MEDIA_CACHE: r2 }), ctx, deps, t0)).pools
+    assert.equal(p.verdict, 'ok', 'the stub asserted the claim inside the read')
+    assert.equal(JSON.parse(r2.store.get(HEALTH_KEY)).probed['x-pool'].at, new Date(t0).toISOString())
+  } finally {
+    net()
+  }
+})
+
+test('THE PROBES RUN BEFORE THE SMOKE CHECKS, so a check that left an extract running cannot cap them', async () => {
+  // A smoke check that loses its budget is not cancelled, and its extract holds the per-isolate meta cap; a
+  // YouTube probe made after the checks would be `capped` on exactly the ticks the container is slow.
+  const order = []
+  const net = stubNet({ x: () => { order.push('probe'); return xCard() } })
+  try {
+    fresh()
+    const seen = { ...deps, fetchPost: async () => { order.push('smoke'); return null } }
+    await scheduledSmoke(envWith({ X_ACCOUNTS: X_POOL, MEDIA_CACHE: fakeR2() }), ctx, seen, Date.now())
+    assert.equal(order[0], 'probe')
+    assert.ok(order.includes('smoke'), 'precondition: the checks ran')
   } finally {
     net()
   }
@@ -334,18 +400,20 @@ test('INSTAGRAM: a jar with no sessionid is nojar, and nothing is sent', async (
 })
 
 test('YOUTUBE: a jarred extract that selected a format is ok, one that selected nothing is walled', async () => {
+  // REWRITTEN 2026-12-05 after review: `walled` now needs the cookie-free control to have worked, so that case
+  // makes two calls, and a video no longer rated 18 is `unknown` (the next test has both rules).
   const cases = [
-    ['ok', fakeResolver(ytMeta({ format_selected: true }))],
-    ['walled', fakeResolver(ytMeta({ format_selected: false }))],
+    ['ok', fakeResolver(ytMeta({ format_selected: true })), 1],
+    ['walled', fakeResolver(ytMeta({ format_selected: false })), 2],
     // An image older than the field cannot say; the container failing says nothing about the account.
-    ['unknown', fakeResolver(ytMeta({}))],
-    ['unknown', fakeResolver(null, { status: 502 })],
-    ['unknown', fakeResolver(ytMeta({ timestamp: null, upload_date: null, format_selected: true }))],
+    ['unknown', fakeResolver(ytMeta({})), 1],
+    ['unknown', fakeResolver(null, { status: 502 }), 1],
+    ['unknown', fakeResolver(ytMeta({ timestamp: null, upload_date: null, format_selected: true })), 1],
   ]
-  for (const [want, resolver] of cases) {
+  for (const [want, resolver, calls] of cases) {
     fresh()
     assert.equal(await probe(envWith({ YT_ACCOUNTS: YT_POOL, MEDIA_RESOLVER: resolver.binding }), YT), want, want)
-    assert.equal(resolver.bodies.length, 1)
+    assert.equal(resolver.bodies.length, calls, want)
     assert.equal(resolver.bodies[0].meta, true, 'a -J, never a mux')
     assert.equal(typeof resolver.bodies[0].cookies, 'string', 'the jar went out')
   }
@@ -354,6 +422,54 @@ test('YOUTUBE: a jarred extract that selected a format is ok, one that selected 
   assert.equal(await probe(envWith({ YT_ACCOUNTS: JSON.stringify([{ auth_token: 'AUTH-CANARY' }]), MEDIA_RESOLVER: noJar.binding }), YT), 'nojar',
     'an entry with no cookies went out without a jar')
   assert.equal('cookies' in noJar.bodies[0], false)
+})
+
+test('YOUTUBE: a jar that selected nothing is walled only when a cookie-free control worked, and an unrated video proves nothing', async () => {
+  // A bot check on Cloudflare's egress, a player-JS change or a stale yt-dlp make every extract select nothing,
+  // and --ignore-no-formats-error turns that into `format_selected: false`, which alone reads as a dead jar.
+  const broken = fakeResolver(ytMeta({ format_selected: false }), { control: { ...CONTROL_OK, format_selected: false } })
+  assert.equal(await probe(envWith({ YT_ACCOUNTS: YT_POOL, MEDIA_RESOLVER: broken.binding }), YT), 'unknown', 'extraction itself is down')
+  const control = broken.bodies[1]
+  assert.deepEqual({ meta: control.meta, jar: 'cookies' in control, page: /jNQXAC9IVRw/.test(control.page) }, { meta: true, jar: false, page: true },
+    'the control is a cookie-free -J of an ordinary video')
+  const down = fakeResolver(ytMeta({ format_selected: false }), { control: null })
+  assert.equal(await probe(envWith({ YT_ACCOUNTS: YT_POOL, MEDIA_RESOLVER: down.binding }), YT), 'unknown', 'the control failing outright')
+  const works = fakeResolver(ytMeta({ format_selected: true }))
+  await probe(envWith({ YT_ACCOUNTS: YT_POOL, MEDIA_RESOLVER: works.binding }), YT)
+  assert.equal(works.bodies.length, 1, 'a jar that played needs no control')
+  // If the probe video loses its rating, every extract selects a format and the row would go green forever.
+  for (const age_limit of [0, null, undefined]) {
+    for (const format_selected of [true, false]) {
+      const unrated = fakeResolver(ytMeta({ age_limit, format_selected }))
+      assert.equal(await probe(envWith({ YT_ACCOUNTS: YT_POOL, MEDIA_RESOLVER: unrated.binding }), YT), 'unknown', `age_limit ${age_limit}, selected ${format_selected}`)
+    }
+  }
+})
+
+test('A YOUTUBE ROW NEEDS THE CONTAINER: without MEDIA_RESOLVER nothing spends YT_ACCOUNTS, so there is no row to go blind', () => {
+  assert.deepEqual(poolsSet({ YT_ACCOUNTS: YT_POOL }), [])
+  assert.deepEqual(poolsSet({ YT_ACCOUNTS: YT_POOL, MEDIA_RESOLVER: {} }).map(p => p.name), ['yt-pool'])
+  assert.deepEqual(poolsSet({ X_ACCOUNTS: X_POOL, IG_ACCOUNTS: IG_POOL }).map(p => p.name), ['x-pool', 'ig-pool'], 'X and Instagram read in the Worker')
+})
+
+test('TWITTER\'S NsfwLoggedOut IS NOT THE ACCOUNT\'S SETTINGS: the probe calls it unknown, and a reader\'s read is handled as before', async () => {
+  // X answering "logged out" names no bad token and no setting, so telling the owner to change the birth date
+  // would be wrong. The read still counts it login_withheld and benches the account, as it did.
+  const loggedOut = () => Response.json({ data: { tweetResult: { result: { __typename: 'TweetUnavailable', reason: 'NsfwLoggedOut' } } } })
+  const net = stubNet({ x: loggedOut })
+  try {
+    fresh()
+    const env = envWith({ X_ACCOUNTS: X_POOL })
+    assert.equal(await probe(env, X), 'unknown')
+    assert.deepEqual(env.points.filter(b => b[1].startsWith('login_')), [['x', 'login_withheld', 'other-bot', POOL_PROBE_MARK]])
+    fresh()
+    const reader = envWith({ X_ACCOUNTS: X_POOL })
+    await liveFetchPost({ p: 'x', id: '1884695849596576004' }, reader, 'discord')
+    assert.deepEqual(reader.points.filter(b => b[1].startsWith('login_')), [['x', 'login_withheld', 'discord']])
+    assert.equal(await probe(reader, X), 'benched', 'and benched, as before')
+  } finally {
+    net()
+  }
 })
 
 test('THE YOUTUBE PROBE NEITHER READS NOR WRITES THE 30-DAY RECORD, and dispatches no mux', async () => {
@@ -367,19 +483,25 @@ test('THE YOUTUBE PROBE NEITHER READS NOR WRITES THE 30-DAY RECORD, and dispatch
     'the container was asked, whatever the record says')
   assert.deepEqual(r2.gets, [], 'the record was not read')
   assert.deepEqual(r2.puts, [], 'nor written')
-  assert.deepEqual(resolver.bodies.map(b => b.meta), [true], 'one -J and no mux')
+  // Two -J (the jarred probe and its cookie-free control, since 2026-12-05) and no mux.
+  assert.deepEqual(resolver.bodies.map(b => b.meta), [true, true])
 })
 
 test('A PROBE THAT HANGS IS BOUNDED, and is unknown rather than a dead account', async () => {
   const resolver = fakeResolver(ytMeta({ format_selected: true }), { hang: true })
+  const kept = []
   try {
     const started = Date.now()
-    const [r] = await probePools(envWith({ YT_ACCOUNTS: YT_POOL, MEDIA_RESOLVER: resolver.binding }), [YT], 50)
+    const [r] = await probePools(envWith({ YT_ACCOUNTS: YT_POOL, MEDIA_RESOLVER: resolver.binding }), [YT], 50, { waitUntil: p => kept.push(p) })
     assert.equal(r.verdict, 'unknown')
     assert.ok(Date.now() - started < 2000)
   } finally {
     resolver.release()
   }
+  // Losing the race is not an abort: the read is kept alive, so its slot is freed when it ends rather than at
+  // the sweep, and an answer already paid for is not cut off mid-flight.
+  assert.equal(kept.length, 1)
+  assert.equal(await kept[0], 'ok', 'the kept read finished once the container answered')
   // That the budget fits the cron's wall beside the checks is asserted with the checks' own ceiling, in
   // test/outage-smoke.test.mjs.
 })
@@ -504,6 +626,7 @@ test('AN INCONCLUSIVE PROBE NEITHER FAILS NOR PASSES: the streak and the last co
   assert.deepEqual({ name: s.name, kind: s.kind, runs: s.runs, fail: s.fail, inconclusive: s.inconclusive, streak: s.streak, lastVerdict: s.lastVerdict },
     { name: 'ig-pool', kind: 'pool', runs: 2, fail: 2, inconclusive: 2, streak: 2, lastVerdict: 'dead' })
   assert.equal(s.probedVerdict, 'dead')
+  assert.deepEqual(s.perDay.at(-1), { day: '2026-12-05', ok: 0, fail: 2, inconclusive: 2 }, 'each day counts its inconclusive probes for the report')
   // A conclusive pass resets it; an inconclusive probe after that leaves it at zero.
   rec = foldSmoke(rec, [], t(24), 'IAD', pool('ok'))
   rec = foldSmoke(rec, [], t(30), 'IAD', pool('benched'))
@@ -524,11 +647,22 @@ test('THE PURE VERDICTS: ok needs the video, and a YouTube extract is judged on 
   assert.equal(loginVerdict({ kind: 'card', post: { media: [] } }), 'unknown')
   for (const kind of ['miss', 'late', 'marker']) assert.equal(loginVerdict({ kind, post: null }), 'unknown', kind)
   for (const kind of ['dead', 'withheld', 'nojar', 'capped', 'benched']) assert.equal(loginVerdict({ kind, post: null }), kind)
-  assert.equal(ytVerdict({ jarred: true, formatSelected: true }), 'ok')
-  assert.equal(ytVerdict({ jarred: true, formatSelected: false }), 'walled')
-  assert.equal(ytVerdict({ jarred: true }), 'unknown')
-  assert.equal(ytVerdict({ formatSelected: true }), 'nojar')
+  // REWRITTEN 2026-12-05 after review: a conclusive YouTube verdict now needs the video still rated 18, and
+  // `walled` needs the cookie-free control to have selected a format.
+  const gated = { jarred: true, ageLimit: 18 }
+  assert.equal(ytVerdict({ ...gated, formatSelected: true }), 'ok')
+  assert.equal(ytVerdict({ ...gated, formatSelected: false }, { formatSelected: true }), 'walled')
+  assert.equal(ytVerdict({ ...gated, formatSelected: false }, { formatSelected: false }), 'unknown')
+  assert.equal(ytVerdict({ ...gated, formatSelected: false }), 'unknown', 'no control asked')
+  assert.equal(ytVerdict({ jarred: true, ageLimit: 0, formatSelected: true }), 'unknown')
+  assert.equal(ytVerdict({ jarred: true, formatSelected: true }), 'unknown', 'no rating at all')
+  assert.equal(ytVerdict(gated), 'unknown')
+  assert.equal(ytVerdict({ formatSelected: true, ageLimit: 18 }), 'nojar')
   assert.equal(ytVerdict(null), 'unknown')
+  assert.equal(ytNeedsControl({ ...gated, formatSelected: false }), true)
+  for (const r of [{ ...gated, formatSelected: true }, { jarred: true, ageLimit: 0, formatSelected: false }, { ageLimit: 18, formatSelected: false }, null]) {
+    assert.equal(ytNeedsControl(r), false, JSON.stringify(r))
+  }
 })
 
 // ── The report.
@@ -555,6 +689,7 @@ test('THE ISSUE SAYS WHAT TO DO: two dead probes in a row name the secret to rel
   assert.match(x.body, /docs\/CREDENTIALS\.md/)
   assert.doesNotMatch(x.body, /From GitHub's network:/, 'no live vantage point is claimed for a probe GitHub never runs')
   const [ig] = evaluate({ health: week([dead('ig-pool', 'ig', 'dead', 2)]), ...quiet })
+  assert.match(x.body, /\| Inconclusive \|/, 'the day table counts the probes that said nothing too')
   assert.match(ig.body, /Instagram account's cookies are dead/)
   assert.match(ig.body, /reload `IG_ACCOUNTS`/)
   const [yt] = evaluate({ health: week([dead('yt-pool', 'yt', 'walled', 2)]), ...quiet })
@@ -568,18 +703,38 @@ test('THE ISSUE SAYS WHAT TO DO: two dead probes in a row name the secret to rel
   // ONE is not enough, as a number and not relative to the constant: YouTube's `walled` cannot tell a dead jar
   // from one refused extract, and twelve hours is still well inside the twice-weekly report's cadence.
   assert.equal(POOL_STREAK, 2)
-  assert.deepEqual(evaluate({ health: week([dead('x-pool', 'x', 'dead', 1)]), ...quiet }), [], 'one dead probe is not yet a pattern')
+  // REWRITTEN 2026-12-05 after review: this case passed only because its window happened to be 1 of 5, exactly
+  // 20%; 1 of 4 opened an issue through the two-day rate. Every window from four to eight probes is tried now.
+  for (let runs = POOL_MIN_RUNS; runs <= 8; runs++) {
+    const one = poolRow('x-pool', 'x', {
+      runs, ok: runs - 1, fail: 1, failRate: 1 / runs, streak: 1, lastVerdict: 'dead', lastAt: '2026-12-05T12:00:00.000Z',
+      perDay: days([runs - 1 - Math.floor((runs - 1) / 2), 0], [Math.floor((runs - 1) / 2), 1]),
+    })
+    assert.deepEqual(evaluate({ health: week([one]), ...quiet }), [], `one dead probe in ${runs} is not yet a pattern`)
+  }
 })
 
-test('INCONCLUSIVE PROBES OPEN NOTHING about the account, and a whole blind week opens an issue that says it cannot tell', () => {
-  const flaky = poolRow('x-pool', 'x', { runs: 3, ok: 3, failRate: 0, lastVerdict: 'ok', inconclusive: 20, verdicts: { ok: 3, unknown: 20 }, perDay: days([1, 0], [2, 0]) })
+test('INCONCLUSIVE PROBES OPEN NOTHING about the account, and two blind days open an issue that says it cannot tell', () => {
+  // REWRITTEN 2026-12-05 after review: blindness was judged over the whole week, so a pool that passed five
+  // days ago and has said nothing since never alarmed. It is the last two UTC days now, like the rate.
+  const blindDays = n => [
+    { day: '2026-12-04', ok: 0, fail: 0, inconclusive: Math.ceil(n / 2) },
+    { day: '2026-12-05', ok: 0, fail: 0, inconclusive: Math.floor(n / 2) },
+  ]
+  const flaky = poolRow('x-pool', 'x', { runs: 3, ok: 3, failRate: 0, lastVerdict: 'ok', inconclusive: 20, verdicts: { ok: 3, unknown: 20 },
+    perDay: [{ day: '2026-12-04', ok: 1, fail: 0, inconclusive: 10 }, { day: '2026-12-05', ok: 2, fail: 0, inconclusive: 10 }] })
   assert.deepEqual(evaluate({ health: week([flaky]), ...quiet }), [], 'twenty 429s and three passes is a healthy account')
-  const blind = poolRow('ig-pool', 'ig', { inconclusive: POOL_BLIND, verdicts: { unknown: POOL_BLIND } })
+  const blind = poolRow('ig-pool', 'ig', { inconclusive: POOL_BLIND, verdicts: { unknown: POOL_BLIND }, perDay: blindDays(POOL_BLIND) })
   const [p] = evaluate({ health: week([blind]), ...quiet })
   assert.equal(p.key, 'pool:ig-pool')
   assert.match(p.title, /^Can't tell whether the Instagram account/)
   assert.match(p.body, /not a verdict on the account/)
-  assert.deepEqual(evaluate({ health: week([poolRow('ig-pool', 'ig', { inconclusive: POOL_BLIND - 1 })]), ...quiet }), [])
+  assert.deepEqual(evaluate({ health: week([poolRow('ig-pool', 'ig', { inconclusive: POOL_BLIND - 1, perDay: blindDays(POOL_BLIND - 1) })]), ...quiet }), [])
+  // Passed five days ago, nothing conclusive since: blind all the same.
+  const stale = poolRow('ig-pool', 'ig', { runs: 1, ok: 1, failRate: 0, lastVerdict: 'ok', lastAt: '2026-12-01T00:00:00.000Z', inconclusive: 14,
+    perDay: [{ day: '2026-12-01', ok: 1, fail: 0, inconclusive: 0 }, ...blindDays(8)] })
+  assert.deepEqual(evaluate({ health: week([stale]), ...quiet }).map(q => q.key), ['pool:ig-pool'])
+  assert.equal(POOL_BLIND, 6, 'a day and a half of probes')
 })
 
 test('A POOL OF TWO WITH ONE DEAD ACCOUNT IS CAUGHT by the last two days\' rate, though its streak never builds', () => {
@@ -590,7 +745,9 @@ test('A POOL OF TWO WITH ONE DEAD ACCOUNT IS CAUGHT by the last two days\' rate,
   const passedLast = { ...mixed, streak: 0, lastVerdict: 'ok' }
   const [q] = evaluate({ health: week([passedLast]), ...quiet })
   assert.match(q.title, /^Some YouTube account probes are failing/, 'and it stays open when the last probe happened to pass')
-  assert.match(q.body, /more than one account/)
+  // Said as a condition, since one account replaced yesterday leaves the same shape (review, 2026-12-05).
+  assert.match(q.body, /If `YT_ACCOUNTS` holds more than one account/)
+  assert.match(q.body, /If you replaced the account in the last 2 days/)
 })
 
 test('A POOL ISSUE CLOSES ON A RECENT CONCLUSIVE PASS, without the live run, and never on a week it could not judge', () => {
@@ -605,7 +762,16 @@ test('A POOL ISSUE CLOSES ON A RECENT CONCLUSIVE PASS, without the live run, and
   const blindRecent = poolRow('ig-pool', 'ig', { runs: 2, ok: 0, fail: 2, failRate: 1, lastVerdict: 'dead', streak: 1, inconclusive: 8, perDay: days([0, 2], [0, 0], [0, 0]) })
   assert.equal(judged('pool:ig-pool', { health: week([blindRecent]) }), false)
   assert.equal(judged('pool:ig-pool', { health: week([fixedRow], 500) }), false, 'a stale week')
-  assert.equal(judged('pool:ig-pool', { health: week([]) }), false, 'a pool whose row is gone is not judged passed')
+  // REWRITTEN 2026-12-05 after review: a pool whose row is gone used to be "not judged", so emptying a secret
+  // left its issue open forever. The row goes only when nothing probes the pool any more, so the issue is
+  // closed, saying so rather than "passed", and pointing at a secret that may not parse.
+  const gone = judged('pool:ig-pool', { health: week([]) })
+  assert.match(gone, /no row in `\/_health`/)
+  assert.match(gone, /JSON parses/)
+  const [closing] = planIssues([], open, null, k => judged(k, { health: week([]) }))
+  assert.equal(closing.type, 'resolve')
+  assert.doesNotMatch(closing.body, /Passed again/)
+  assert.equal(judged('pool:ig-pool', { health: week([], 500) }), false, 'but not on a stale week, where the row may simply be unread')
 })
 
 test('POOL ROWS ARE NEVER RE-RUN FROM GITHUB: /_smoke probes no pool, and the report fetches nothing that would', async () => {
@@ -642,7 +808,7 @@ test('END TO END: a tick probes all three pools from the runner, /_health shows 
     const env = envWith({
       MEDIA_CACHE: r2, MEDIA_RESOLVER: resolver.binding, X_ACCOUNTS: X_POOL, IG_ACCOUNTS: IG_POOL, YT_ACCOUNTS: YT_POOL,
     })
-    env.SMOKE_RUNNER = { idFromName: n => n, get: () => ({ run: () => scheduledSmoke(env, tickCtx, deps) }) }
+    env.SMOKE_RUNNER = { idFromName: n => n, get: () => ({ run: at => scheduledSmoke(env, tickCtx, deps, at) }) }
     await worker.scheduled({ scheduledTime: Date.now() }, env, tickCtx)
     await Promise.all(pending)
     const res = await handle(new Request('https://mbedfx.app/_health'), env, ctx, deps)

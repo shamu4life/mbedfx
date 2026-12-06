@@ -640,12 +640,15 @@ export function xAgeVerdict(result: unknown): boolean {
  */
 export type XLoggedInRead =
   | { kind: 'card'; post: Post }
-  | { kind: 'withheld' }
+  // `loggedOut` marks NsfwLoggedOut: X answered as if no session had been sent. The read benches and counts
+  // it as withheld, as before; only the account-pool probe tells it apart (src/poolprobe.ts, `loggedout`).
+  | { kind: 'withheld'; loggedOut?: true }
   | { kind: 'dead' }
   | { kind: 'miss' }
 
 const MISS: XLoggedInRead = { kind: 'miss' }
 const WITHHELD: XLoggedInRead = { kind: 'withheld' }
+const LOGGED_OUT: XLoggedInRead = { kind: 'withheld', loggedOut: true }
 const DEAD: XLoggedInRead = { kind: 'dead' }
 
 export function twitterLoggedInRead(answer: unknown, ref: PostRef): XLoggedInRead {
@@ -658,7 +661,7 @@ export function twitterLoggedInRead(answer: unknown, ref: PostRef): XLoggedInRea
   if (!j || typeof j !== 'object' || Array.isArray(j)) return MISS
   const result = j.data?.tweetResult?.result
   const type = result && typeof result === 'object' ? result.__typename : undefined
-  if (type === 'TweetUnavailable' && /^Nsfw/.test(str(result.reason))) return WITHHELD
+  if (type === 'TweetUnavailable' && /^Nsfw/.test(str(result.reason))) return str(result.reason) === 'NsfwLoggedOut' ? LOGGED_OUT : WITHHELD
   if (type === 'TweetTombstone') return xAgeVerdict(result) ? WITHHELD : MISS
   if (type === 'Tweet' || type === 'TweetWithVisibilityResults') {
     const base = result.tweet ?? result

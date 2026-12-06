@@ -17,8 +17,9 @@
  *   - Either guest domain no longer showing its own site at `/`, or its `d.` name no longer answering a
  *     post with its file.
  *   - A logged-in account that stopped working: an account-pool row (`kind: 'pool'`, src/poolprobe.ts)
- *     whose last POOL_STREAK conclusive probes failed, or a fifth of the last two days' (POOL_RECENT_DAYS),
- *     or whose whole week was inconclusive. See poolProblem for why these numbers differ from a check's.
+ *     whose last POOL_STREAK conclusive probes failed, or more than a fifth (and at least POOL_STREAK) of
+ *     the last two days' (POOL_RECENT_DAYS), or whose last two days were all inconclusive. See
+ *     POOL_STREAK for why these numbers differ from a check's.
  *
  * EVERY ANSWER IS JUDGED ON WHAT IT SAYS, NEVER ON ITS STATUS. `/_clients` answers HTTP 200 with
  * `ok: false` when the container replies but serves nothing, and a 200 from `/_health` or `/_smoke`
@@ -70,21 +71,25 @@ const VERDICT_MEANING = {
  *   - POOL_STREAK: two conclusive failures in a row, at least six hours apart. One is not enough, because
  *     YouTube's `walled` cannot tell a dead jar from YouTube refusing that one extract.
  *   - POOL_RECENT_DAYS / POOL_MIN_RUNS: more than WEEK_FAIL_RATE of the conclusive probes of the last two
- *     UTC days, given at least four. This catches a pool of two with one dead account, where the probe
- *     reads one account at a time and the failures alternate with passes, so the streak never builds. It
- *     is two days and not the week so that an issue closes within two days of the account being replaced,
- *     rather than staying open until a week of failures has aged out.
- *   - POOL_BLIND: a week with no conclusive probe at all and at least eight inconclusive ones (two days of
- *     probes). That is not a dead account, and the issue says so; it is a probe that can no longer see:
- *     the item was deleted or lost its video, or the platform stopped answering this egress. Without it a
- *     rotted item would read as an account that is simply never judged.
+ *     UTC days, given at least four, AND at least POOL_STREAK failures among them. This catches a pool of
+ *     two with one dead account, where the probe reads one account at a time and the failures alternate
+ *     with passes, so the streak never builds. The POOL_STREAK floor is what keeps the rule from opening
+ *     an issue on one failure: one of four is already over a fifth (review, 2026-12-05). It is two days and
+ *     not the week so that an issue closes within two days of the account being replaced, rather than
+ *     staying open until a week of failures has aged out.
+ *   - POOL_BLIND: no conclusive probe in the last two UTC days and at least six inconclusive ones (a day
+ *     and a half of probes). That is not a dead account, and the issue says so; it is a probe that can no
+ *     longer see: the item was deleted or lost its video, or the platform stopped answering this egress.
+ *     Judged over the same two days as the rate, not the week, so a pool that passed five days ago and has
+ *     said nothing since is caught too (review, 2026-12-05). Without it a rotted item would read as an
+ *     account that is simply never judged.
  * A pool row's issue is never opened or closed by GitHub's live run, which does not repeat the probes:
  * each one spends the account, and only the Worker holds the secret.
  */
 export const POOL_STREAK = 2
 export const POOL_RECENT_DAYS = 2
 export const POOL_MIN_RUNS = 4
-export const POOL_BLIND = 8
+export const POOL_BLIND = 6
 
 const POOL_SECRET = { x: 'X_ACCOUNTS', ig: 'IG_ACCOUNTS', yt: 'YT_ACCOUNTS' }
 
@@ -96,7 +101,7 @@ const POOL_FIX = {
   'ig:dead': "The Instagram account's cookies are dead: Instagram sent the read to a login, checkpoint or suspension page. Log in to the account in a browser, clear any checkpoint it shows, export its cookies again and reload `IG_ACCOUNTS`, or swap in another account (docs/CREDENTIALS.md).",
   'ig:withheld': 'The Instagram account is logged in, but Instagram sent the reel back without its video. That most likely means the account is too young for the wall (25+ walls have been seen). Use an older account; new cookies for this one will not help.',
   'ig:nojar': 'No `IG_ACCOUNTS` jar carries an Instagram `sessionid`, so nothing was sent to Instagram. Export the cookies again while logged in to instagram.com and reload `IG_ACCOUNTS` (docs/CREDENTIALS.md, "When something is wrong").',
-  'yt:walled': "The YouTube account's cookie jar selected no format for an 18+ video. Either the cookies are dead or YouTube won't show this account age-restricted videos; from here the two look the same. Export cookies from a logged-in, age-confirmed account and reload `YT_ACCOUNTS`, then see \"Rotating\" in docs/CREDENTIALS.md: videos already recorded as walled keep that record until `META_GENERATION` is bumped.",
+  'yt:walled': "The YouTube account's cookie jar selected no format for an 18+ video, while a cookie-free extract of an ordinary video straight after it worked, so the container itself is fine. Either the cookies are dead or YouTube won't show this account age-restricted videos; from here the two look the same. Export cookies from a logged-in, age-confirmed account and reload `YT_ACCOUNTS`, then see \"Rotating\" in docs/CREDENTIALS.md: videos already recorded as walled keep that record until `META_GENERATION` is bumped.",
   'yt:nojar': 'A `YT_ACCOUNTS` entry the probe picked has no `cookies`, so the extract went out without a jar. Fix that entry (docs/CREDENTIALS.md, "Building the JSON").',
 }
 
@@ -153,12 +158,20 @@ export function judged(key, { health, live, guests } = {}) {
   // inconclusive probe says nothing either way, and an `ok` from five days ago is not evidence that the
   // account works today. Not the live run, which never probes a pool, and not MIN_RUNS, which is ten probes
   // (two and a half days) and would keep a replaced account's issue open for nothing.
+  //
+  // A POOL WHOSE ROW IS GONE IS CLOSED, with the reason as the closing comment (planIssues). The row goes
+  // when the pool's secret holds no account (or, for YouTube, the deployment has no container), and then
+  // nothing will ever probe it again, so judging it "not checked" would leave its issue open forever
+  // (review, 2026-12-05). This is the one place a missing row closes anything, and it is safe only because
+  // a pool row's absence has exactly that one cause; a smoke check's row never goes, so a renamed check
+  // still closes nothing.
   if (key.startsWith('pool:')) {
     if (!readableWeek(health)) return false
     const h = health.json
     if (h.ageMinutes === null || h.ageMinutes > STALE_MINUTES) return false
     const row = h.checks.find(c => c.kind === 'pool' && `pool:${c.name}` === key)
-    return !!row && recent(row).runs >= 1
+    if (!row) return POOL_GONE
+    return recent(row).runs >= 1
   }
   if (key.startsWith('check:')) {
     if (!readableWeek(health) || !live?.ran) return false
@@ -202,11 +215,17 @@ function checkBody(c, liveVerdict, liveRan) {
   return lines.join('\n')
 }
 
-/** A pool row's conclusive probes over the last POOL_RECENT_DAYS UTC days, from `/_health`'s `perDay`. */
+/** The closing comment for a pool issue whose row has left `/_health` (judged). */
+const POOL_GONE = 'Closing: this pool has no row in `/_health` any more, which happens when its secret holds no account (or, for YouTube, when the deployment has no container), so nothing probes it now. If you did not remove the secret on purpose, check that its JSON parses: a malformed secret counts as an empty pool (docs/CREDENTIALS.md, "When something is wrong").'
+
+/**
+ * A pool row's probes over the last POOL_RECENT_DAYS UTC days, from `/_health`'s `perDay`: the conclusive
+ * ones (`runs`, `fail`) and the rest (`inconclusive`).
+ */
 function recent(c) {
   const days = (c.perDay ?? []).slice(-POOL_RECENT_DAYS)
-  const fail = days.reduce((n, d) => n + (d.fail ?? 0), 0)
-  return { runs: days.reduce((n, d) => n + (d.ok ?? 0) + (d.fail ?? 0), 0), fail }
+  const sum = k => days.reduce((n, d) => n + (d[k] ?? 0), 0)
+  return { runs: sum('ok') + sum('fail'), fail: sum('fail'), inconclusive: sum('inconclusive') }
 }
 
 /** The issue's title, by the row's last conclusive verdict. Issues are matched by marker, so it may change. */
@@ -228,18 +247,18 @@ function poolProblem(c) {
   const secret = POOL_SECRET[c.platform] ?? 'the pool secret'
   const r = recent(c)
   const streakBad = c.streak >= POOL_STREAK
-  const recentBad = r.runs >= POOL_MIN_RUNS && r.fail / r.runs > WEEK_FAIL_RATE
-  const blind = c.runs === 0 && (c.inconclusive ?? 0) >= POOL_BLIND
+  const recentBad = r.runs >= POOL_MIN_RUNS && r.fail >= POOL_STREAK && r.fail / r.runs > WEEK_FAIL_RATE
+  const blind = r.runs === 0 && r.inconclusive >= POOL_BLIND
   if (!streakBad && !recentBad && !blind) return null
   const lines = []
   lines.push(`**${name} account pool** (row \`${c.name}\`, secret \`${secret}\`, probing \`${c.path}\` every 6 hours)`)
   lines.push('')
   if (blind) {
-    lines.push(`**Every probe of this pool in the last 7 days was inconclusive** (${c.inconclusive}), so this check can't say whether the account works. This is not a verdict on the account. The usual causes: the probe item (\`${c.path}\`) was deleted or lost its video, ${name} refuses or rate-limits Cloudflare's egress, or, for YouTube, the video container is down (\`/_clients\`). The item is \`POOL_PROBES\` in src/poolprobe.ts.`)
+    lines.push(`**Every probe of this pool in the last ${POOL_RECENT_DAYS} days was inconclusive** (${r.inconclusive}), so this check can't say whether the account works. This is not a verdict on the account. The usual causes: the probe item (\`${c.path}\`) was deleted, lost its video or its age rating, ${name} refuses or rate-limits Cloudflare's egress, or, for YouTube, the video container can't extract anything (\`/_clients\`). On Twitter it can also be Twitter answering the account as if it were logged out (\`NsfwLoggedOut\`), which names no bad token; if the item still works logged in from a browser, try fresh cookies. The item is \`POOL_PROBES\` in src/poolprobe.ts.`)
   } else {
     const fix = POOL_FIX[`${c.platform}:${c.lastVerdict}`]
     if (fix) lines.push(`**${fix}**`)
-    else lines.push(`**Some probes of the ${name} pool fail and some pass.** With more than one account in \`${secret}\`, each probe reads one of them, so one dead account shows as about half the probes failing. Check each account, or load them one at a time.`)
+    else lines.push(`**Some probes of the ${name} pool fail and some pass.** If \`${secret}\` holds more than one account, each probe reads one of them, so one dead account shows as about half the probes failing: check each, or load them one at a time. If you replaced the account in the last ${POOL_RECENT_DAYS} days, the old one's failures are still in this window, and the issue closes once they leave it.`)
   }
   lines.push('')
   if (c.lastVerdict) {
@@ -251,9 +270,9 @@ function poolProblem(c) {
   const verdicts = Object.entries(c.verdicts ?? {}).map(([v, n]) => `\`${v}\` ${n}`).join(', ')
   lines.push(`Last 7 days: ${c.fail} of ${c.runs} conclusive probes failed, plus ${c.inconclusive ?? 0} inconclusive${verdicts ? ` (${verdicts})` : ''}. Last ${POOL_RECENT_DAYS} days: ${r.fail} of ${r.runs} failed.`)
   lines.push('')
-  lines.push('| Day (UTC) | Conclusive probes | Failed |')
-  lines.push('|---|---|---|')
-  for (const d of c.perDay ?? []) lines.push(`| ${d.day} | ${d.ok + d.fail} | ${d.fail} |`)
+  lines.push('| Day (UTC) | Conclusive probes | Failed | Inconclusive |')
+  lines.push('|---|---|---|---|')
+  for (const d of c.perDay ?? []) lines.push(`| ${d.day} | ${d.ok + d.fail} | ${d.fail} | ${d.inconclusive ?? 0} |`)
   lines.push('')
   lines.push("The probe runs only inside the scheduled check (src/poolprobe.ts), one read of one account every six hours. GitHub's live run does not repeat it: each read spends the account, and only the Worker holds the secret. An inconclusive probe (a timeout, a rate limit, an HTML page, a full ceiling) counts neither way.")
   const title = (blind ? POOL_TITLE.blind : POOL_TITLE[c.lastVerdict] ?? POOL_TITLE.mixed)(name, secret)
@@ -382,7 +401,11 @@ export function planIssues(problems, openIssues, runUrl, isJudged = () => false)
   const raised = new Set(problems.map(p => p.key))
   for (const [key, number] of byKey) {
     if (raised.has(key)) continue
-    if (isJudged(key)) {
+    const verdict = isJudged(key)
+    if (typeof verdict === 'string') {
+      // A judgement that is a sentence is the reason to close, said instead of "passed" (POOL_GONE).
+      actions.push({ type: 'resolve', number, body: `${verdict}${runUrl ? ` ([run](${runUrl}))` : ''}` })
+    } else if (verdict) {
       actions.push({ type: 'resolve', number, body: `Passed again on this run${runUrl ? ` ([run](${runUrl}))` : ''}. Closing; the next failure opens a new issue.` })
     } else {
       actions.push({ type: 'skip', number, key })
