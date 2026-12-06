@@ -6,7 +6,7 @@ import worker, {
 } from '../src/worker.ts'
 import { claimDue, foldSmoke, healthSummary, recordSmoke, HEALTH_KEY } from '../src/health.ts'
 import {
-  conclusive, loginVerdict, poolsDue, poolsSet, ytNeedsControl, ytVerdict,
+  conclusive, loginVerdict, poolsDue, poolsSet, ytItem, ytNeedsControl, ytVerdict, YT_TARGETS,
   POOL_PROBE_EVERY_MS, POOL_PROBE_MARK, POOL_PROBES,
 } from '../src/poolprobe.ts'
 import { SMOKE_CHECKS } from '../src/smoke.ts'
@@ -108,6 +108,12 @@ function stubNet({ x = xCard, ig = () => igCard() } = {}) {
  * The container: records each body, answers a jarred meta call with `meta` (or a status), a cookie-free one
  * (the YouTube probe's control) with `control`, and mux calls with three bytes.
  */
+const TARGET_IDS = /d3rpxWI00w4|ZQsK9WzDiuM|p7FCgw_GlWc/
+/** A container that answers each YouTube target by its id: `by[id]` is that video's meta, else `rest`. */
+const perVideo = (by, rest = ytMeta({ format_selected: false })) => body => {
+  const id = Object.keys(by).find(k => (body.page ?? '').includes(k))
+  return id ? by[id] : rest
+}
 const CONTROL_OK = { _type: 'video', title: 'Me at the zoo', timestamp: 1114037876, duration: 19, age_limit: 0, format_selected: true }
 function fakeResolver(meta, { status = 200, hang = false, control = CONTROL_OK } = {}) {
   const bodies = []
@@ -125,7 +131,8 @@ function fakeResolver(meta, { status = 200, hang = false, control = CONTROL_OK }
           if (body.meta === true && !('cookies' in body) && /jNQXAC9IVRw/.test(body.page)) {
             return control ? Response.json(control) : new Response('{"error":"meta failed"}', { status: 502 })
           }
-          if (body.meta === true) return status === 200 ? Response.json(meta) : new Response('{"error":"meta failed"}', { status })
+          const answer = typeof meta === 'function' ? meta(body) : meta
+          if (body.meta === true) return status === 200 && answer ? Response.json(answer) : new Response('{"error":"meta failed"}', { status: 502 })
           return new Response('MP4', { headers: { 'content-type': 'video/mp4', 'content-length': '3' } })
         },
       }),
@@ -400,15 +407,16 @@ test('INSTAGRAM: a jar with no sessionid is nojar, and nothing is sent', async (
 })
 
 test('YOUTUBE: a jarred extract that selected a format is ok, one that selected nothing is walled', async () => {
-  // REWRITTEN 2026-12-05 after review: `walled` now needs the cookie-free control to have worked, so that case
-  // makes two calls, and a video no longer rated 18 is `unknown` (the next test has both rules).
+  // REWRITTEN 2026-12-05 after review: `walled` needs the cookie-free control to have worked, and a video no
+  // longer rated 18 is `unknown` (the next test has both rules). REWRITTEN AGAIN 2026-12-06: the probe tries
+  // three targets, so a walled probe makes four calls and one that learned nothing makes three.
   const cases = [
     ['ok', fakeResolver(ytMeta({ format_selected: true })), 1],
-    ['walled', fakeResolver(ytMeta({ format_selected: false })), 2],
+    ['walled', fakeResolver(ytMeta({ format_selected: false })), 4],
     // An image older than the field cannot say; the container failing says nothing about the account.
-    ['unknown', fakeResolver(ytMeta({})), 1],
-    ['unknown', fakeResolver(null, { status: 502 }), 1],
-    ['unknown', fakeResolver(ytMeta({ timestamp: null, upload_date: null, format_selected: true })), 1],
+    ['unknown', fakeResolver(ytMeta({})), 3],
+    ['unknown', fakeResolver(null, { status: 502 }), 3],
+    ['unknown', fakeResolver(ytMeta({ timestamp: null, upload_date: null, format_selected: true })), 3],
   ]
   for (const [want, resolver, calls] of cases) {
     fresh()
@@ -429,7 +437,7 @@ test('YOUTUBE: a jar that selected nothing is walled only when a cookie-free con
   // and --ignore-no-formats-error turns that into `format_selected: false`, which alone reads as a dead jar.
   const broken = fakeResolver(ytMeta({ format_selected: false }), { control: { ...CONTROL_OK, format_selected: false } })
   assert.equal(await probe(envWith({ YT_ACCOUNTS: YT_POOL, MEDIA_RESOLVER: broken.binding }), YT), 'unknown', 'extraction itself is down')
-  const control = broken.bodies[1]
+  const control = broken.bodies[3]
   assert.deepEqual({ meta: control.meta, jar: 'cookies' in control, page: /jNQXAC9IVRw/.test(control.page) }, { meta: true, jar: false, page: true },
     'the control is a cookie-free -J of an ordinary video')
   const down = fakeResolver(ytMeta({ format_selected: false }), { control: null })
@@ -437,13 +445,41 @@ test('YOUTUBE: a jar that selected nothing is walled only when a cookie-free con
   const works = fakeResolver(ytMeta({ format_selected: true }))
   await probe(envWith({ YT_ACCOUNTS: YT_POOL, MEDIA_RESOLVER: works.binding }), YT)
   assert.equal(works.bodies.length, 1, 'a jar that played needs no control')
-  // If the probe video loses its rating, every extract selects a format and the row would go green forever.
+  // If the probe videos lose their rating, every extract selects a format and the row would go green forever.
   for (const age_limit of [0, null, undefined]) {
     for (const format_selected of [true, false]) {
       const unrated = fakeResolver(ytMeta({ age_limit, format_selected }))
       assert.equal(await probe(envWith({ YT_ACCOUNTS: YT_POOL, MEDIA_RESOLVER: unrated.binding }), YT), 'unknown', `age_limit ${age_limit}, selected ${format_selected}`)
     }
   }
+})
+
+test('ONE WALLED VIDEO CANNOT JUDGE A YOUTUBE ACCOUNT: the probe tries its targets in order and passes on the first that plays', async () => {
+  // Measured on production, 2026-12-06: the first probe read G0sORVBL4kM, the jar selected nothing, and the
+  // row said `walled`; minutes later the same jar opened ZQsK9WzDiuM and p7FCgw_GlWc. YouTube walls some 18+
+  // videos per video for a working account, so a single fixed item reported a dead jar that was not.
+  assert.deepEqual(YT_TARGETS.map(r => r.id), ['d3rpxWI00w4', 'ZQsK9WzDiuM', 'p7FCgw_GlWc'])
+  assert.deepEqual(YT.ref, YT_TARGETS[0], 'the row names the first target')
+  const firstWalled = fakeResolver(perVideo({ ZQsK9WzDiuM: ytMeta({ format_selected: true }) }))
+  const [r] = await probePools(envWith({ YT_ACCOUNTS: YT_POOL, MEDIA_RESOLVER: firstWalled.binding }), [YT])
+  assert.deepEqual({ verdict: r.verdict, path: r.path }, { verdict: 'ok', path: '/ZQsK9WzDiuM' })
+  assert.deepEqual(firstWalled.bodies.map(b => /d3rpxWI00w4|ZQsK9WzDiuM|p7FCgw_GlWc/.exec(b.page)?.[0]), ['d3rpxWI00w4', 'ZQsK9WzDiuM'],
+    'in order, and it stopped at the one that played: no third call, no control')
+  // The usual case costs one call.
+  const healthy = fakeResolver(ytMeta({ format_selected: true }))
+  const [h] = await probePools(envWith({ YT_ACCOUNTS: YT_POOL, MEDIA_RESOLVER: healthy.binding }), [YT])
+  assert.deepEqual({ verdict: h.verdict, path: h.path, calls: healthy.bodies.length }, { verdict: 'ok', path: '/d3rpxWI00w4', calls: 1 })
+  // A target that lost its rating is skipped; the rated ones decide.
+  const oneUnrated = fakeResolver(perVideo({ d3rpxWI00w4: ytMeta({ age_limit: 0, format_selected: true }) }))
+  assert.equal(await probe(envWith({ YT_ACCOUNTS: YT_POOL, MEDIA_RESOLVER: oneUnrated.binding }), YT), 'walled')
+  // A target the container could not answer leaves the probe unable to say every one walled.
+  const oneFailed = fakeResolver(perVideo({ p7FCgw_GlWc: null }))
+  assert.equal(await probe(envWith({ YT_ACCOUNTS: YT_POOL, MEDIA_RESOLVER: oneFailed.binding }), YT), 'unknown')
+  // And /_health says which target answered, under the row's unchanged name.
+  const rec = foldSmoke(null, [], new Date('2026-12-06T06:30:00Z'), 'IAD', [r])
+  const row = healthSummary(rec, new Date('2026-12-06T06:31:00Z'), [YT]).checks.at(-1)
+  assert.deepEqual({ name: row.name, path: row.path, probedPath: row.probedPath, lastVerdict: row.lastVerdict },
+    { name: 'yt-pool', path: '/d3rpxWI00w4', probedPath: '/ZQsK9WzDiuM', lastVerdict: 'ok' })
 })
 
 test('A YOUTUBE ROW NEEDS THE CONTAINER: without MEDIA_RESOLVER nothing spends YT_ACCOUNTS, so there is no row to go blind', () => {
@@ -483,8 +519,8 @@ test('THE YOUTUBE PROBE NEITHER READS NOR WRITES THE 30-DAY RECORD, and dispatch
     'the container was asked, whatever the record says')
   assert.deepEqual(r2.gets, [], 'the record was not read')
   assert.deepEqual(r2.puts, [], 'nor written')
-  // Two -J (the jarred probe and its cookie-free control, since 2026-12-05) and no mux.
-  assert.deepEqual(resolver.bodies.map(b => b.meta), [true, true])
+  // Four -J (three targets and the cookie-free control, since 2026-12-06) and no mux.
+  assert.deepEqual(resolver.bodies.map(b => b.meta), [true, true, true, true])
 })
 
 test('A PROBE THAT HANGS IS BOUNDED, and is unknown rather than a dead account', async () => {
@@ -501,7 +537,8 @@ test('A PROBE THAT HANGS IS BOUNDED, and is unknown rather than a dead account',
   // Losing the race is not an abort: the read is kept alive, so its slot is freed when it ends rather than at
   // the sweep, and an answer already paid for is not cut off mid-flight.
   assert.equal(kept.length, 1)
-  assert.equal(await kept[0], 'ok', 'the kept read finished once the container answered')
+  // (A probe answers its verdict with the target that played since 2026-12-06, hence `.verdict`.)
+  assert.equal((await kept[0]).verdict, 'ok', 'the kept read finished once the container answered')
   // That the budget fits the cron's wall beside the checks is asserted with the checks' own ceiling, in
   // test/outage-smoke.test.mjs.
 })
@@ -519,7 +556,7 @@ test('THE YOUTUBE PROBE MEETS THE CONTAINER\'S SHARED CAP: with it full the prob
     for (const id of ['xpoolcap1', 'xpoolcap2']) assert.equal(await liveFetchPost({ p: 'dm', id }, env, 'discord', undefined, holdCtx, 20), null)
     assert.equal(resolver.bodies.length, 2, 'precondition: two extracts are in flight')
     assert.equal(await probe(env, YT), 'capped')
-    assert.equal(resolver.bodies.some(b => /G0sORVBL4kM/.test(b.page ?? '')), false, 'the container was not asked')
+    assert.equal(resolver.bodies.some(b => TARGET_IDS.test(b.page ?? '')), false, 'the container was not asked')
   } finally {
     resolver.release()
     await Promise.all(pending)
@@ -647,20 +684,26 @@ test('THE PURE VERDICTS: ok needs the video, and a YouTube extract is judged on 
   assert.equal(loginVerdict({ kind: 'card', post: { media: [] } }), 'unknown')
   for (const kind of ['miss', 'late', 'marker']) assert.equal(loginVerdict({ kind, post: null }), 'unknown', kind)
   for (const kind of ['dead', 'withheld', 'nojar', 'capped', 'benched']) assert.equal(loginVerdict({ kind, post: null }), kind)
-  // REWRITTEN 2026-12-05 after review: a conclusive YouTube verdict now needs the video still rated 18, and
-  // `walled` needs the cookie-free control to have selected a format.
+  // REWRITTEN 2026-12-06: ytVerdict reads the targets' records in order (YT_TARGETS), since one walled video
+  // cannot judge the account. Each record's own reading is ytItem.
   const gated = { jarred: true, ageLimit: 18 }
-  assert.equal(ytVerdict({ ...gated, formatSelected: true }), 'ok')
-  assert.equal(ytVerdict({ ...gated, formatSelected: false }, { formatSelected: true }), 'walled')
-  assert.equal(ytVerdict({ ...gated, formatSelected: false }, { formatSelected: false }), 'unknown')
-  assert.equal(ytVerdict({ ...gated, formatSelected: false }), 'unknown', 'no control asked')
-  assert.equal(ytVerdict({ jarred: true, ageLimit: 0, formatSelected: true }), 'unknown')
-  assert.equal(ytVerdict({ jarred: true, formatSelected: true }), 'unknown', 'no rating at all')
-  assert.equal(ytVerdict(gated), 'unknown')
-  assert.equal(ytVerdict({ formatSelected: true, ageLimit: 18 }), 'nojar')
-  assert.equal(ytVerdict(null), 'unknown')
-  assert.equal(ytNeedsControl({ ...gated, formatSelected: false }), true)
-  for (const r of [{ ...gated, formatSelected: true }, { jarred: true, ageLimit: 0, formatSelected: false }, { ageLimit: 18, formatSelected: false }, null]) {
+  const played = { ...gated, formatSelected: true }
+  const walled = { ...gated, formatSelected: false }
+  const unrated = { jarred: true, ageLimit: 0, formatSelected: true }
+  assert.deepEqual([played, walled, unrated, { jarred: true, formatSelected: true }, { ...gated }, { ageLimit: 18, formatSelected: true }, null].map(ytItem),
+    ['ok', 'walled', 'unrated', 'unrated', 'unknown', 'nojar', 'unknown'])
+  assert.equal(ytVerdict([played]), 'ok')
+  assert.equal(ytVerdict([walled, played]), 'ok', 'any target that plays passes the account')
+  assert.equal(ytVerdict([walled, walled, walled], { formatSelected: true }), 'walled')
+  assert.equal(ytVerdict([unrated, walled, walled], { formatSelected: true }), 'walled', 'an unrated target is skipped')
+  assert.equal(ytVerdict([walled, walled, walled], { formatSelected: false }), 'unknown', 'the control failed too')
+  assert.equal(ytVerdict([walled, walled, walled]), 'unknown', 'no control asked')
+  assert.equal(ytVerdict([walled, null, walled], { formatSelected: true }), 'unknown', 'one target could not be asked')
+  assert.equal(ytVerdict([unrated, unrated, unrated], { formatSelected: true }), 'unknown', 'nothing left to ask')
+  assert.equal(ytVerdict([{ ageLimit: 18, formatSelected: false }, walled, walled], { formatSelected: true }), 'nojar')
+  assert.equal(ytVerdict([]), 'unknown')
+  assert.equal(ytNeedsControl([walled, unrated, walled]), true)
+  for (const r of [[played], [walled, null], [unrated], [walled, { ageLimit: 18, formatSelected: false }], []]) {
     assert.equal(ytNeedsControl(r), false, JSON.stringify(r))
   }
 })
@@ -825,7 +868,8 @@ test('END TO END: a tick probes all three pools from the runner, /_health shows 
     // And only the reads the probe was meant to make.
     assert.equal(net.xReads(), 1)
     assert.equal(net.igReads(), 1)
-    assert.deepEqual(resolver.bodies.filter(b => /G0sORVBL4kM/.test(b.page ?? '')).map(b => b.meta), [true])
+    assert.deepEqual(resolver.bodies.filter(b => TARGET_IDS.test(b.page ?? '')).map(b => b.meta), [true])
+    assert.equal(rows.find(c => c.name === 'yt-pool').probedPath, '/d3rpxWI00w4', 'the target that answered')
   } finally {
     console.error = error
     net()
@@ -843,4 +887,9 @@ test('RECORDING KEEPS THE PROBES, and a run without them stores the record it al
   // A stored `probed` entry for a name or verdict no probe gives is dropped on read, not trusted.
   const junk = { ...rec, probed: { ...rec.probed, 'evil-pool': { at: 'x', verdict: 'ok' }, 'x-pool': { at: 'x', verdict: 'nope' } } }
   assert.deepEqual(Object.keys(foldSmoke(junk, [], new Date(), 'IAD').probed), ['yt-pool'])
+  // A stored `path` is kept only when it is an item a probe can name.
+  const pathed = { ...rec, probed: { 'yt-pool': { at: 'x', verdict: 'ok', path: '/ZQsK9WzDiuM' }, 'x-pool': { at: 'x', verdict: 'ok', path: '/<script>' } } }
+  const back = foldSmoke(pathed, [], new Date(), 'IAD').probed
+  assert.equal(back['yt-pool'].path, '/ZQsK9WzDiuM')
+  assert.equal('path' in back['x-pool'], false)
 })

@@ -1,5 +1,5 @@
 import { SMOKE_CHECKS, type SmokeResult, type SmokeVerdict } from './smoke.ts'
-import { conclusive, poolsDue, POOL_PROBES, type PoolProbe, type PoolResult, type PoolVerdict } from './poolprobe.ts'
+import { conclusive, poolsDue, POOL_ITEM_PATHS, POOL_PROBES, type PoolProbe, type PoolResult, type PoolVerdict } from './poolprobe.ts'
 
 /**
  * THE SCHEDULED CHECK'S MEMORY, and the reason it needs one.
@@ -55,7 +55,7 @@ export type HealthRecord = {
    * cadence counts from (poolsDue), so a probe that keeps answering 429 is still made only every six
    * hours rather than on every tick. Absent on records written before the pool rows existed.
    */
-  probed?: Record<string, { at: string; verdict: PoolVerdict }>
+  probed?: Record<string, { at: string; verdict: PoolVerdict; path?: string }>
 }
 
 /**
@@ -119,7 +119,9 @@ function readRecord(raw: unknown): HealthRecord | null {
   if (isObj(raw.probed)) {
     for (const [name, p] of Object.entries(raw.probed)) {
       if (!POOL_NAMES.has(name) || !isObj(p) || typeof p.at !== 'string' || !POOL_VERDICTS.has(p.verdict as string)) continue
-      probed[name] = { at: p.at, verdict: p.verdict as PoolVerdict }
+      // `path`, the item that answered, only when it is one a probe can name (POOL_ITEM_PATHS).
+      const path = typeof p.path === 'string' && POOL_ITEM_PATHS.has(p.path) ? p.path : undefined
+      probed[name] = { at: p.at, verdict: p.verdict as PoolVerdict, ...(path ? { path } : {}) }
     }
   }
   return {
@@ -169,7 +171,7 @@ export function foldSmoke(
   }
   if (pools.length) {
     const probed = (rec.probed ??= {})
-    for (const p of pools) probed[p.name] = { at: at.toISOString(), verdict: p.verdict }
+    for (const p of pools) probed[p.name] = { at: at.toISOString(), verdict: p.verdict, ...(p.path ? { path: p.path } : {}) }
   }
   // Keep the newest HEALTH_DAYS days. ISO dates sort as strings, so no date arithmetic is needed.
   for (const old of Object.keys(rec.days).sort().slice(0, -HEALTH_DAYS)) delete rec.days[old]
@@ -227,7 +229,8 @@ export function healthSummary(raw: unknown, now: Date, pools: readonly PoolProbe
      *   - `inconclusive` is the week's probes that said nothing about the account (also in `verdicts`),
      *     and each `perDay` entry carries that day's, so health-lib.mjs can see two blind days in a row.
      *   - `probedAt` and `probedVerdict` are the latest probe of any kind, and the next is due six hours
-     *     after `probedAt`.
+     *     after `probedAt`. `probedPath` is the item that answered it when the probe tries several
+     *     (YouTube's YT_TARGETS) and one played, else null; `path` stays the row's first item.
      * `kind: 'pool'` is what .github/scripts/health-lib.mjs keys on: these rows are never run from
      * GitHub's network, and their issue names the secret to fix.
      */
@@ -240,7 +243,7 @@ export function healthSummary(raw: unknown, now: Date, pools: readonly PoolProbe
       const perDay = r.perDay.map(d => ({ ...d, inconclusive: inconclusiveOf(rec?.days[d.day]?.[p.name]?.verdicts ?? {}) }))
       return {
         ...r, perDay, kind: 'pool' as const, inconclusive: inconclusiveOf(r.verdicts),
-        probedAt: probe?.at ?? null, probedVerdict: probe?.verdict ?? null,
+        probedAt: probe?.at ?? null, probedVerdict: probe?.verdict ?? null, probedPath: probe?.path ?? null,
       }
     }),
   ]

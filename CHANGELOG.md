@@ -228,6 +228,13 @@ Nobody else has anything to do.
 
 ### Fixed
 
+- **`yt-pool` no longer calls a working YouTube account walled because of one video.** YouTube walls
+  some 18+ videos for a signed-in account one video at a time, and which ones changes. The first probe
+  on mbedfx.app (2026-12-06) asked for one video, got nothing, and reported `walled`, while the same
+  account played two other 18+ videos two minutes later. The probe now tries three known-playable 18+
+  videos in order and passes on the first that plays. It reports `walled` only when all three come back
+  empty and an ordinary video still extracts. `/_health` shows which video answered as `probedPath`.
+
 - **An X answer with its author only under `legacy` now names the author.** The reader is shared, so
   this applies to every tweet on the guest path as well as to the logged-in read. yt-dlp's query id
   answers that way (checked with a guest token on 2026-11-29): the handle, name and avatar under

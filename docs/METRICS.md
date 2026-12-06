@@ -804,7 +804,10 @@ scheduled run reads one fixed age-gated item with one account from each, and the
 account still works (`src/poolprobe.ts`). These rows count only conclusive probes in `runs`, `fail`,
 `perDay` and `streak`, so `lastVerdict` is what the account last showed. `inconclusive` counts the
 probes that said nothing about it (a timeout, a rate limit, a full ceiling), and `probedAt` and
-`probedVerdict` are the latest probe of any kind. A deployment with no pools has none of these rows.
+`probedVerdict` are the latest probe of any kind. `probedPath` is the video that answered on
+`yt-pool`, which tries three in turn: YouTube walls some 18+ videos for a working account one video at
+a time (measured 2026-12-06), so one video can't judge it. A deployment with no pools has none of
+these rows.
 `docs/CREDENTIALS.md` ("How you know an account died") has the verdicts and what to do about each.
 
 `.github/workflows/health-check.yml` reads it every Monday and Thursday at 13:23 UTC. It also runs
