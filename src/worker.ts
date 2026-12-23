@@ -2483,8 +2483,16 @@ const RESOLVER_SLOTS = 4
  * so whether a g19 instance boots on version 201 or on this deploy's rebuild of the same files (every
  * deploy starts a rollout, #166 and #167 included), it has the field. The marker is still `metaGate` in
  * `/_clients`. Give-up marks written under g18 are retired with it.
+ *
+ * g19 -> g20, 2026-12-23, IN A SECOND DEPLOY, AFTER THE ROLLOUT FINISHED, the order the note above asks
+ * for. #177 moved yt-dlp from 2026.11.23 to 2026.12.12 with no bump. The rollout to version 208 started
+ * at 18:22:44 UTC and read `completed`, last updated 18:25:00. `/_clients` still answered
+ * `ytdlp: 2026.11.23` at 18:27:30: an instance that booted on version 207 and was kept awake. So a
+ * finished rollout does not move a running instance, and an image change needs this bump even when the
+ * change is only a pin. This deploy changes nothing in container/. The marker is `ytdlp` in `/_clients`.
+ * Every record is fine. Give-up marks written under g19 are retired with it.
  */
-const RESOLVER_GENERATION = 'g19'
+const RESOLVER_GENERATION = 'g20'
 /**
  * THE STORED-RECORD HALF, pinned at the value the shared string had when it split, so the split
  * itself invalidates nothing. Read by metaCacheKey and by nothing else.
