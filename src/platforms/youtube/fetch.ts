@@ -1,7 +1,7 @@
 import type { PostRef } from '../../types.ts'
 import { askTwice } from '../../fetchretry.ts'
-import { fetchInnertube } from './innertube.ts'
-import { oembedSaysGone } from './normalize.ts'
+import { askInnertube } from './innertube.ts'
+import { mintable, oembedSaysGone } from './normalize.ts'
 
 /**
  * I/O ONLY, and the ONE call here is pure ENRICHMENT: normalize builds a complete card from the
@@ -84,8 +84,9 @@ export type YouTubeFetch =
   // on the fetch type because normalizeYouTube must stay free of `env`, and this union is its only input.
   | { ok: true; oembed: unknown; uploadedAt?: string | number | null; ageLimit?: number | null; description?: string | null; counts?: unknown; duration?: number | null; isLive?: boolean | null; jarPlays?: boolean }
   //
-  // `gone` is on the miss arm alone: oEmbed said the id names no video AND Innertube knew nothing of it.
-  | { ok: false; gone?: true; uploadedAt?: string | number | null; ageLimit?: number | null; description?: string | null; counts?: unknown; duration?: number | null; isLive?: boolean | null; jarPlays?: boolean }
+  // `gone` is on the miss arm alone: oEmbed said the id names no video and nothing else said otherwise. See
+  // fetchYouTube for the two strengths. Either refuses this request; only `confirmed` may be remembered.
+  | { ok: false; gone?: 'confirmed' | 'unconfirmed'; uploadedAt?: string | number | null; ageLimit?: number | null; description?: string | null; counts?: unknown; duration?: number | null; isLive?: boolean | null; jarPlays?: boolean }
 
 type OembedAnswer = { ok: true; oembed: unknown } | { ok: false; gone?: true }
 
@@ -94,7 +95,7 @@ type OembedAnswer = { ok: true; oembed: unknown } | { ok: false; gone?: true }
  * JSON is the assertion. A refusal carries a JSON content type too and a body that is not JSON ("Not
  * Found"), so the body is read as text and only oembedSaysGone decides whether it means anything.
  */
-async function askOembed(id: string, fetchImpl: typeof fetch, signal?: AbortSignal): Promise<OembedAnswer> {
+async function askOembed(id: string, fetchImpl: typeof fetch, ms: number): Promise<OembedAnswer> {
   const url = `https://www.youtube.com/oembed?format=json&url=${encodeURIComponent(ytPageUrl({ p: 'yt', id }))}`
   try {
     // askTwice ON THE OEMBED LEG, added 2026-08-29, and this is the call in the repo with the most to
@@ -106,8 +107,9 @@ async function askOembed(id: string, fetchImpl: typeof fetch, signal?: AbortSign
     //
     // The Innertube leg beside it deliberately does NOT retry — different failure, different reason,
     // written down at that call site.
-    const res = await askTwice(
-      url, { headers: { 'user-agent': CRAWLER_UA, accept: 'application/json' }, ...(signal ? { signal } : {}) }, fetchImpl)
+    const res = await askTwice(url, {
+      headers: { 'user-agent': CRAWLER_UA, accept: 'application/json' }, signal: AbortSignal.timeout(ms),
+    }, fetchImpl)
     const type = res.headers.get('content-type') || ''
     if (!type.includes('json')) return { ok: false }
     const body = await res.text()
@@ -118,8 +120,20 @@ async function askOembed(id: string, fetchImpl: typeof fetch, signal?: AbortSign
   }
 }
 
-/** Past this, an oEmbed-only ask counts as no answer. It is 0.15 s residentially; Innertube gets 2.5 s. */
-const GONE_ASK_MS = 2500
+/**
+ * HOW LONG oEmbed GETS, both of askTwice's attempts together. Past it the answer is "not known", and the card
+ * is built and the mux started as they were before anything asked. Unbounded until 2026-12-23, which was
+ * harmless while the mux started before the ask: once it waited for the answer, an oEmbed that hung took
+ * the mux and the alarm with it.
+ *
+ * THE SAME 2500 AS INNERTUBE'S, so it cannot make a card later than the leg beside it already may. Every
+ * answer from www.youtube.com in the seven days to 2026-12-23 (2,250 of them, both endpoints, from
+ * production) came back: by day, its 200s took 60 to 71 ms at the median and 130 to 428 ms at the 99th
+ * percentile. The slowest day's 99.9th was 2174 ms.
+ */
+const OEMBED_ASK_MS = 2500
+/** The second ask, on a page that has already waited for the first. */
+const OEMBED_RECHECK_MS = 1000
 
 /**
  * Does YouTube say this id names no video? oEmbed alone, for a dispatch that runs before anything else has
@@ -127,7 +141,7 @@ const GONE_ASK_MS = 2500
  */
 export async function youtubeSaysGone(id: string, fetchImpl: typeof fetch = fetch): Promise<boolean> {
   if (!YT_ID.test(id)) return false
-  const said = await askOembed(id, fetchImpl, AbortSignal.timeout(GONE_ASK_MS))
+  const said = await askOembed(id, fetchImpl, OEMBED_ASK_MS)
   return !said.ok && said.gone === true
 }
 
@@ -147,14 +161,18 @@ export async function youtubeSaysGone(id: string, fetchImpl: typeof fetch = fetc
  * property is the whole reason the call is safe to make on the first-paste critical path, and it is
  * worth preserving over any future refactor that would let an Innertube failure reach the caller.
  *
- * `gone` NEEDS BOTH LEGS TO AGREE: oEmbed said there is no such video and Innertube had nothing on it. An
- * Innertube answer proves the video exists, so it wins. Its silence proves nothing (it is refused on 40 to
- * 50% of ordinary videos from this egress), so it is never evidence of absence.
+ * `gone` COMES IN TWO STRENGTHS, because one oEmbed 404 is one answer from one YouTube machine:
+ *   confirmed    something independent agrees. Innertube answered ERROR for the id, or the id is one YouTube
+ *                could not have minted (mintable), which no fault of theirs can make true of a real video.
+ *   unconfirmed  Innertube was walled or did not answer, which it does for 40 to 50% of ORDINARY videos from
+ *                this egress and so says nothing. oEmbed is asked once more, and said it again.
+ * Any sign of the video in Innertube's answer, or a second ask that does not repeat the first, and the id is
+ * not gone at all. Review, 2026-12-23: one 404 beside a walled Innertube used to be enough, and with the
+ * answer remembered it refused a real video to a whole colo for 15 minutes after YouTube had recovered.
  *
- * `onNotGone` FIRES WHEN THE oEmbed LEG SETTLES WITHOUT SAYING `gone`, ahead of Innertube, which takes about
- * 1.7 s from production. It is how a cold paste's mux starts early without starting for an id YouTube has
- * just denied (worker.ts renderPostRoute). There is no timer that fires it on a slow answer: a slow 404
- * would leak through one, and the card waits for this same leg anyway.
+ * `onNotGone` FIRES WHEN THE FIRST oEmbed ANSWER IS IN AND IS NOT "gone", a timeout included, without waiting
+ * for Innertube. It is how a cold paste's mux starts early without starting for an id YouTube has just
+ * denied (worker.ts renderPostRoute).
  */
 export async function fetchYouTube(
   ref: Extract<PostRef, { p: 'yt' }>,
@@ -162,10 +180,20 @@ export async function fetchYouTube(
   onNotGone?: () => void,
 ): Promise<YouTubeFetch> {
   if (!YT_ID.test(ref.id)) return { ok: false }
-  const asked = askOembed(ref.id, fetchImpl)
+  const asked = askOembed(ref.id, fetchImpl, OEMBED_ASK_MS)
   // A head start is all this callback buys, so a throw inside it must not cost the card.
   if (onNotGone) asked.then(said => { if (said.ok || !said.gone) onNotGone() }).catch(() => undefined)
-  const [said, meta] = await Promise.all([asked, fetchInnertube(ref.id, fetchImpl)])
+  const [first, { meta, exists }] = await Promise.all([asked, askInnertube(ref.id, fetchImpl)])
+  let said = first
+  let gone: 'confirmed' | 'unconfirmed' | undefined
+  if (!said.ok && said.gone && !exists) {
+    if (exists === false || !mintable(ref.id)) {
+      gone = 'confirmed'
+    } else {
+      said = await askOembed(ref.id, fetchImpl, OEMBED_RECHECK_MS)
+      if (!said.ok && said.gone) gone = 'unconfirmed'
+    }
+  }
 
   // Spread onto BOTH arms below rather than onto the result at the end, so the oembed-miss arm keeps
   // the date and body too — the exact defect the union's own comment records for `uploadedAt`.
@@ -182,5 +210,5 @@ export async function fetchYouTube(
   }
 
   if (said.ok) return { ok: true, oembed: said.oembed, ...enriched }
-  return { ok: false, ...enriched, ...(said.gone && !meta ? { gone: true as const } : {}) }
+  return { ok: false, ...enriched, ...(gone ? { gone } : {}) }
 }

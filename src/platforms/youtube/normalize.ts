@@ -120,6 +120,9 @@ export function youtubeVouched(post: Post): boolean {
   return p === 'yt' && typeof url === 'string' && url !== YT_FALLBACK_AUTHOR_URL
 }
 
+/** Could YouTube have issued this id? False is certain, true is only possible. See oembedSaysGone. */
+export const mintable = (id: string): boolean => /[AEIMQUYcgkosw048]$/.test(id)
+
 /**
  * DOES THIS oEmbed ANSWER SAY THERE IS NO SUCH VIDEO? Only YouTube saying so counts; everything else is
  * "not known", which renders and muxes exactly as it did before this existed.
@@ -135,9 +138,10 @@ export function youtubeVouched(post: Post): boolean {
  *
  *   200  a video, age-restricted ones included      Innertube had its details every time
  *   401  "Unauthorized"  embedding disabled         Innertube had its details
- *   403  "Forbidden"     private or withheld        a video exists. NOT an absence
+ *   403  "Forbidden"     private, or removed for    Innertube: LOGIN_REQUIRED or ERROR. Not proof of
+ *                        breaking YouTube's terms   anything, so it is treated as "not known"
  *   404  "Not Found"     deleted, or never existed  Innertube: ERROR and no details, every time
- *   400  "Bad Request"   an id that cannot exist    the same, and every one of them failed MINTED below
+ *   400  "Bad Request"   an id that cannot exist    the same, and none of them is `mintable` (below)
  *
  * PRODUCTION'S EGRESS GETS THE SAME ANSWERS, bodies included. /_stock was asked about the five words that
  * day, and the subrequest analytics (workersSubrequestsAdaptiveGroups, which carries size and status)
@@ -150,18 +154,17 @@ export function youtubeVouched(post: Post): boolean {
  *
  * A 400 NEEDS THE ID TO BE IMPOSSIBLE TOO, because it is also what every id would get if YouTube changed
  * the request format. An id is 64 bits written as 11 base64url characters (66 bits), so the last
- * character carries four and only 16 values occur. All 84 ids that name a video obey it.
+ * character carries four and only 16 values occur. All 84 ids YouTube did not deny obey it.
  *
  * AND THE 16 VALUES ARE NEVER USED ALONE, though they would answer `/vault-token` with no request. YouTube
  * used to redirect an impossible id to the real one beside it (yt-dlp keeps a test for it, DJztXj2GPfl to
  * DJztXj2GPfk). It did not on 2026-12-23, but that is YouTube's to change, so YouTube is asked.
  */
-const MINTED = /[AEIMQUYcgkosw048]$/
 export function oembedSaysGone(id: string, status: number, contentType: string, body: string): boolean {
   if (!contentType.includes('json')) return false
   const said = body.trim()
   if (status === 404) return said === 'Not Found'
-  return status === 400 && said === 'Bad Request' && !MINTED.test(id)
+  return status === 400 && said === 'Bad Request' && !mintable(id)
 }
 
 /**

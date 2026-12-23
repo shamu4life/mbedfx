@@ -153,14 +153,8 @@ export interface FetchReport {
    */
   incomplete?: true
   /**
-   * THE SITE ITSELF SAID THERE IS NO SUCH POST, so the null is final rather than unknown. Set by the YouTube
-   * arm alone. Read by linkedFor, which otherwise keeps a Reddit card out of the cache and marked `pending`
-   * for a linked video that will never arrive. Not a gate: the card is the ordinary "couldn't load" one.
-   */
-  gone?: true
-  /**
    * THE ONE FIELD THE CALLER SETS: called by the YouTube arm as soon as oEmbed has answered without saying
-   * `gone`, well before the fetch returns, so renderPostRoute can start a cold video's mux at that moment.
+   * `gone`, or run out of time, so renderPostRoute can start a cold video's mux before the fetch returns.
    */
   onNotGone?: () => void
 }
@@ -392,23 +386,51 @@ function startMuxEarly(ref: PostRef, env: Env, ctx: ExecutionContext): void {
  * igLoggedIn above keeps its answers: a marker in the post cache for the colo, and a note in this isolate,
  * which is all there is where the Cache API does nothing (*.workers.dev).
  *
+ * ONLY A `confirmed` ANSWER IS KEPT (platforms/youtube/fetch.ts). An unconfirmed one refuses the request it
+ * was given to and no other, so a video YouTube was briefly wrong about is back on the next request.
+ *
  * FOR POST_TTL, the 900 s a card that loaded is kept, so a wrong "no" lasts no longer than a stale "yes". A
  * day would be safe for `/credentials` and wrong for a link pasted seconds after its upload, if oEmbed is
- * ever late to a new video. It was not on 2026-12-23 for 17 uploads between 9 and 72 minutes old; younger
- * ones are not measured. Expiry costs one keyless GET and one Innertube ask.
+ * ever late to a new video. It was not on 2026-12-23: 17 uploads between 9 and 72 minutes old, and 70 more
+ * under 9 minutes tried in review, all had their answer. Expiry costs one keyless GET and an Innertube ask.
  *
  * NOT IN R2, where the give-up marks live: the key is whatever a scanner asks for, and an R2 object would
  * stay for the bucket's 60 days.
  */
 const ytGoneMarker = (id: string): string => `https://mbedfx.internal/ytgone/${encodeURIComponent(id)}`
+/**
+ * id -> when to forget it. Bounded because a scanner picks the keys, and its own map because metaFailed is
+ * bounded too: sharing that one let 512 junk paths evict every note that a real post's extract had just failed.
+ */
+const ytGoneMemo = new Map<string, number>()
+const YT_GONE_MEMO_MAX = 512
 async function ytKnownGone(id: string, cache: CacheLike | undefined): Promise<boolean> {
-  const marker = ytGoneMarker(id)
-  return metaRecentlyFailed(marker) || !!(cache && await cache.match(marker).catch(() => undefined))
+  return (ytGoneMemo.get(id) ?? 0) > Date.now() || !!(cache && await cache.match(ytGoneMarker(id)).catch(() => undefined))
 }
 async function rememberYtGone(id: string, cache: CacheLike | undefined): Promise<void> {
-  const marker = ytGoneMarker(id)
-  markMetaFailed(marker, POST_TTL * 1000)
-  await cache?.put(marker, new Response('', { headers: { 'cache-control': `max-age=${POST_TTL}` } })).catch(() => undefined)
+  ytGoneMemo.delete(id)
+  ytGoneMemo.set(id, Date.now() + POST_TTL * 1000)
+  // Oldest first, as igLoginMemo's `remember` does it.
+  while (ytGoneMemo.size > YT_GONE_MEMO_MAX) ytGoneMemo.delete(ytGoneMemo.keys().next().value as string)
+  await cache?.put(ytGoneMarker(id), new Response('', { headers: { 'cache-control': `max-age=${POST_TTL}` } })).catch(() => undefined)
+}
+
+/**
+ * A YOUTUBE VIDEO WHOSE MP4 IS ALREADY IN R2, as the Post the two file routes serve it from, or null. Asked
+ * before YouTube is, so a video that has since been deleted keeps playing in the messages it was pasted into
+ * until the bucket's 60-day expiry, and a stored one costs no upstream request at all.
+ *
+ * ONLY FOR THE FILES (/_media and the d. and .mp4 links). A new paste of a deleted video goes through
+ * getPost like any other and is told there is no such video.
+ *
+ * THE POST IS THE ONE oEmbed WOULD HAVE GIVEN, for what those routes read: the watch page and the thumbnail,
+ * both a pure function of the id. oEmbed's own thumbnail_url was that same hqdefault.jpg for 87 of the 87
+ * videos that had one (2026-12-23, residential).
+ */
+async function storedYouTube(ref: PostRef, env: Env): Promise<Post | null> {
+  if (ref.p !== 'yt' || !env.MEDIA_RESOLVER || !env.MEDIA_CACHE) return null
+  const head = await env.MEDIA_CACHE.head(`mux/${refKey(ref)}/0`).catch(() => null)
+  return head ? normalizeYouTube({ ok: false }, ref) : null
 }
 
 /**
@@ -1334,18 +1356,14 @@ export async function liveFetchPost(
       // youtube.com, so the cold HTML path is strictly faster than before. The container call that
       // FILLS this cache lives on the activity route alone (youtubeMeta), which is the only output
       // carrying a date.
-      if (await ytKnownGone(ref.id, cache)) {
-        if (report) report.gone = true
-        return null
-      }
+      if (await ytKnownGone(ref.id, cache)) return null
       const [got, warm] = await Promise.all([
         fetchYouTube(ref, fetch, report?.onNotGone),
         readCachedMeta<YouTubeMeta>(ref, env, ytMetaTtl, ytMetaValid),
       ])
       if (!got.ok && got.gone) {
-        await rememberYtGone(ref.id, cache)
+        if (got.gone === 'confirmed') await rememberYtGone(ref.id, cache)
         count(env, 'yt', 'notfound', client)
-        if (report) report.gone = true
         return null
       }
       if (!got.ok) count(env, 'yt', 'assert_fail', client)
@@ -2052,7 +2070,7 @@ function pinShortUnresolved(): Response {
 function getPost(
   ref: PostRef, d: Deps, env: Env, client: ClientClass, ctx: ExecutionContext, origin: string,
   metaBudgetMs?: number, onNotGone?: () => void,
-): Promise<{ post: Post | null; cached: boolean; failReason?: GateReason; incomplete: boolean; gone: boolean }> {
+): Promise<{ post: Post | null; cached: boolean; failReason?: GateReason; incomplete: boolean }> {
   const report: FetchReport = { onNotGone }
   // `ctx` rides through to the fetchers whose upstream is the container (fb, dm/st/im), which need it
   // to keep a slow extract alive past the response — see cachedMeta. REQUIRED here, not optional: all
@@ -2064,7 +2082,7 @@ function getPost(
     () => report.incomplete !== true)
     .then(r => ({
       post: r.post ? withResolver(r.post, env) : null, cached: r.cached, failReason: report.reason,
-      incomplete: report.incomplete === true, gone: report.gone === true,
+      incomplete: report.incomplete === true,
     }))
 }
 
@@ -3026,9 +3044,6 @@ function scheduleMux(env: Env, key: string, slotKey: string, source: Media['remu
     .catch(() => undefined)
 }
 
-/** How long the alarm waits for YouTube to say whether a video exists. It has 15 minutes, so this is generous. */
-const ALARM_ASK_MS = 5000
-
 /**
  * THE ALARM'S HALF OF THE MUX — exported for src/muxrunner.ts, which cannot reach `muxOnce` itself.
  *
@@ -3045,7 +3060,12 @@ const ALARM_ASK_MS = 5000
  * give-up mark, since the next render will hear the same thing from YouTube itself. A render never arms an
  * id it knows is gone, so this is for the jobs armed while oEmbed was not answering, armed by an older build,
  * or whose video was deleted in between. Without it each of those is a full schedule of jarred page muxes.
- * Asked before every attempt that has no bytes yet; a slow or failed answer runs the mux as before.
+ *
+ * AN `unconfirmed` ANSWER SPENDS THE ATTEMPT AND NOT THE JOB: false, with no container call, so the ordinary
+ * schedule asks again in two minutes and then in twenty. If oEmbed was wrong, one of those muxes the video.
+ *
+ * Asked before every attempt that has no bytes yet. fetchYouTube bounds itself, so an oEmbed that hangs
+ * delays the mux by OEMBED_ASK_MS and no more.
  */
 export async function runMuxJob(env: Env, job: MuxJob): Promise<boolean | 'gone'> {
   const ref = parseRefKey(job.slotKey)
@@ -3053,8 +3073,8 @@ export async function runMuxJob(env: Env, job: MuxJob): Promise<boolean | 'gone'
   // rather than muxing with no credential and no platform attribution — see parseRefKey.
   if (!ref) return false
   if (ref.p === 'yt' && !(await env.MEDIA_CACHE?.head(job.key))) {
-    const said = await deadline(fetchYouTube(ref), ALARM_ASK_MS)
-    if (said && !said.ok && said.gone) return 'gone'
+    const said = await fetchYouTube(ref)
+    if (!said.ok && said.gone) return said.gone === 'confirmed' ? 'gone' : false
   }
   // `claim = false`: this runs INSIDE the MuxRunner object's alarm, and an RPC back to the same object
   // would wait on an object busy running this very alarm. The alarm is the durable executor; nothing
@@ -6269,8 +6289,9 @@ const LINK_COLD_LOAD_MS = 2700
  * A direct paste never caches a failure (loadPost does not cache a null, the failure card is not cached),
  * and a null here is the same unknown — a decoy, a refused guest token, our own meta deadline — so caching
  * the media-less Reddit card would pin it for RESP_TTL after the upstream recovered. Only a wall
- * (`failReason`, private or age) and a video YouTube says does not exist (`gone`) are final. `attempted` is
- * whether a link was followed at all, for budgets.
+ * (`failReason`, private or age) is final. A video YouTube says does not exist stays `pending` too, as the
+ * published contract says of any linked post that is gone for good (docs/API.md). `attempted` is whether a
+ * link was followed at all, for budgets.
  *
  * NO PREWARM HERE, deliberately (review, 2026-10-11): this runs on the activity document, /_card, /_api/v1
  * and the d. link too, none of which a direct paste prewarms from, and a prewarm before the entry is known
@@ -6301,7 +6322,7 @@ async function linkedFor(
     return { linked: null, pending: true, attempted: true }
   }
   count(env, 'rd', got.post ? 'link_ok' : 'link_fail', client)
-  return { linked: got.post, pending: !got.post && !got.failReason && !got.gone, attempted: true }
+  return { linked: got.post, pending: !got.post && !got.failReason, attempted: true }
 }
 
 /** The linked post with each entry tagged with where it lives (Media.via), ready for settleMux. */
@@ -6389,13 +6410,17 @@ async function renderPostRoute(
    * post-cache gate above gave yt nothing: normalizeYouTube drew a card for any 11 characters, so settleMux
    * was going to dispatch for them anyway. That was true, and it is how `/credentials` became container
    * downloads carrying the YT_ACCOUNTS jar. The yt arm of liveFetchPost now returns no Post for an id YouTube
-   * says does not exist, so the wait buys something, and it is the length of one oEmbed call rather than the ~1.7 s of getPost
-   * that T0 was built to save. From production its refusals take 26 to 167 ms; a 200 cannot be timed there,
-   * because the analytics do not tell it from an Innertube 200 (0.15 s residentially).
-   * Any answer but "no such video", a failure included, starts it.
+   * says does not exist, so the wait buys something. It is the length of one oEmbed call: under 100 ms on most
+   * pastes from production and never more than OEMBED_ASK_MS (platforms/youtube/fetch.ts), after which the
+   * mux starts anyway. Any answer but "no such video", a failure included, starts it.
    */
   const early = pre && ref.p === 'yt' ? startNow : undefined
-  const { post, failReason, incomplete } = await getPost(ref, d, env, client, ctx, origin, undefined, early)
+  const loading = getPost(ref, d, env, client, ctx, origin, undefined, early)
+  // AND THE LOAD OUTLIVES THE READER. At T0 the mux and its alarm were in waitUntil before anything was
+  // awaited, so a crawler that hung up at once still left both behind. Now they start inside this load, which
+  // the runtime would cancel along with the request.
+  if (early) ctx.waitUntil(loading.then(() => undefined, () => undefined))
+  const { post, failReason, incomplete } = await loading
   if (!post) {
     count(env, ref.p, 'fetch_fail', client)
     return render(
@@ -6550,15 +6575,16 @@ function directNotFound(why: string): Response {
 async function serveDirectMedia(
   ref: PostRef, d: Deps, env: Env, ctx: ExecutionContext, client: ClientClass, origin: string,
 ): Promise<Response> {
-  const got = await getPost(ref, d, env, client, ctx, origin)
-  if (!got.post) {
+  const held = await storedYouTube(ref, env)
+  const loaded = held ?? (await getPost(ref, d, env, client, ctx, origin)).post
+  if (!loaded) {
     count(env, ref.p, 'fetch_fail', client)
     return directNotFound('this post could not be read')
   }
   // A Reddit link post's file is its linked post's: the redirect below names that post's /_media/ url
   // (Media.via), which owns the bytes, the mux and the range serving.
-  const link = await linkedFor(got.post, d, env, client, ctx, origin, CARD_DEADLINE_MS)
-  const post = link.linked ? withLinked(got.post, tagLinked(link.linked)) : got.post
+  const link = await linkedFor(loaded, d, env, client, ctx, origin, CARD_DEADLINE_MS)
+  const post = link.linked ? withLinked(loaded, tagLinked(link.linked)) : loaded
   const list = mediaOf(post)
   const i = list.findIndex(m => usable(m))
   if (i < 0) {
@@ -7196,7 +7222,8 @@ async function serve(req: Request, env: Env, ctx: ExecutionContext, d: Deps): Pr
     case 'media': {
       // Deliberately does NOT branch on client class: every class gets the same 302.
       // That is what lets us skip detecting Discord's fake-Firefox media proxy.
-      const { post, cached } = await getPost(r.ref, d, env, client, ctx, origin)
+      const stored = await storedYouTube(r.ref, env)
+      const { post, cached } = stored ? { post: stored, cached: true } : await getPost(r.ref, d, env, client, ctx, origin)
       // media_miss means "this cost an upstream fetch", not "404". The spec's alert
       // watches the miss/hit ratio to detect fetch amplification; keying it on 404s
       // would make that failure invisible.
@@ -7309,7 +7336,9 @@ async function serve(req: Request, env: Env, ctx: ExecutionContext, d: Deps): Pr
       // held-open subrequests, for no measured gain. Videos get the proxy because videos are where
       // the measurement says the 302 fails.
       const target = post ? pickMedia(post, r.index) : null
-      if (!target) return new Response('media unavailable\n', { status: 404 })
+      // no-store, as notReady() answers: a post we could not read this time may be readable the next, and with
+      // no header of ours the zone supplies one of its own (render/fail.ts has that measurement).
+      if (!target) return new Response('media unavailable\n', { status: 404, headers: { 'cache-control': 'no-store' } })
       return new Response(null, {
         status: 302,
         headers: { location: target, 'cache-control': `public, max-age=${MEDIA_MAX_AGE}` },
