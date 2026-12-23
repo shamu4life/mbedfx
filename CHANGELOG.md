@@ -228,6 +228,16 @@ Nobody else has anything to do.
 
 ### Fixed
 
+- **Paths like `/credentials` no longer start YouTube downloads.** An 11-character path is read as a
+  YouTube id, the way `youtu.be` links are. On 2026-12-23 something that looks like a secret scanner
+  asked mbedfx.app for `/credentials`, `/configprops` and `/requestlogs`. Each got a card titled
+  "YouTube video", and each sent the container to download a video that doesn't exist, over and over,
+  with the `YT_ACCOUNTS` cookies attached. mbedfx now waits for YouTube's oEmbed to answer before it
+  downloads anything. If YouTube says there is no such video, the link gets the usual "Couldn't load
+  this YouTube post" card, and YouTube isn't asked about that id again for 15 minutes. Deleted videos
+  get the same card, even when mbedfx still has the file, and a Reddit post linking one shows only the
+  post. Private, age-restricted and embedding-disabled videos work as they did, and so does any video
+  YouTube gives no clear answer about.
 - **`yt-pool` no longer calls a working YouTube account walled because of one video.** YouTube walls
   some 18+ videos for a signed-in account one video at a time, and which ones changes. The first probe
   on mbedfx.app (2026-12-06) asked for one video, got nothing, and reported `walled`, while the same

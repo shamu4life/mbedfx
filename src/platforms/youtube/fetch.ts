@@ -1,12 +1,16 @@
 import type { PostRef } from '../../types.ts'
 import { askTwice } from '../../fetchretry.ts'
 import { fetchInnertube } from './innertube.ts'
+import { oembedSaysGone } from './normalize.ts'
 
 /**
  * I/O ONLY, and the ONE call here is pure ENRICHMENT: normalize builds a complete card from the
  * 11-char video id alone (thumbnail and canonical are derived, no network), so a miss degrades
  * rather than fails. That is why the fetch GUARDS ITSELF and returns a miss on a throw instead of
  * propagating to the worker's null — a YouTube link must always render.
+ *
+ * ONE ANSWER IS NOT A MISS since 2026-12-23: `gone`, YouTube saying the id names no video. That one does
+ * become the worker's null. See oembedSaysGone for the rule and why nothing else may.
  *
  *   oembed -> the real title + channel. Keyless, JSON, fast (745 bytes, ttfb 0.146s measured
  *             2026-07-26 with a crawler UA).
@@ -79,7 +83,53 @@ export type YouTubeFetch =
   // still configured"), overlaid in worker.ts's yt arm the way `ageLimit` from the record is. It lives
   // on the fetch type because normalizeYouTube must stay free of `env`, and this union is its only input.
   | { ok: true; oembed: unknown; uploadedAt?: string | number | null; ageLimit?: number | null; description?: string | null; counts?: unknown; duration?: number | null; isLive?: boolean | null; jarPlays?: boolean }
-  | { ok: false; uploadedAt?: string | number | null; ageLimit?: number | null; description?: string | null; counts?: unknown; duration?: number | null; isLive?: boolean | null; jarPlays?: boolean }
+  //
+  // `gone` is on the miss arm alone: oEmbed said the id names no video AND Innertube knew nothing of it.
+  | { ok: false; gone?: true; uploadedAt?: string | number | null; ageLimit?: number | null; description?: string | null; counts?: unknown; duration?: number | null; isLive?: boolean | null; jarPlays?: boolean }
+
+type OembedAnswer = { ok: true; oembed: unknown } | { ok: false; gone?: true }
+
+/**
+ * The oEmbed leg, total. ASSERT ON CONTENT: a real video answers a JSON object carrying `title`, so the
+ * JSON is the assertion. A refusal carries a JSON content type too and a body that is not JSON ("Not
+ * Found"), so the body is read as text and only oembedSaysGone decides whether it means anything.
+ */
+async function askOembed(id: string, fetchImpl: typeof fetch, signal?: AbortSignal): Promise<OembedAnswer> {
+  const url = `https://www.youtube.com/oembed?format=json&url=${encodeURIComponent(ytPageUrl({ p: 'yt', id }))}`
+  try {
+    // askTwice ON THE OEMBED LEG, added 2026-08-29, and this is the call in the repo with the most to
+    // lose to one refusal. oembed is YouTube's own existence check and the whole VOUCH: miss it and the
+    // post is built unvouched (author.url falls back to YT_FALLBACK_AUTHOR_URL), so youtubeMeta's vouch
+    // gate then refuses to recover the date on the activity route too, and the card renders 1 January
+    // 1970 — permanently, because Discord keeps the embed it drew. It is passed `fetchImpl` because
+    // that seam is how this file's tests answer with no network; see askTwice's third parameter.
+    //
+    // The Innertube leg beside it deliberately does NOT retry — different failure, different reason,
+    // written down at that call site.
+    const res = await askTwice(
+      url, { headers: { 'user-agent': CRAWLER_UA, accept: 'application/json' }, ...(signal ? { signal } : {}) }, fetchImpl)
+    const type = res.headers.get('content-type') || ''
+    if (!type.includes('json')) return { ok: false }
+    const body = await res.text()
+    if (oembedSaysGone(id, res.status, type, body)) return { ok: false, gone: true }
+    return { ok: true, oembed: JSON.parse(body) }
+  } catch {
+    return { ok: false }
+  }
+}
+
+/** Past this, an oEmbed-only ask counts as no answer. It is 0.15 s residentially; Innertube gets 2.5 s. */
+const GONE_ASK_MS = 2500
+
+/**
+ * Does YouTube say this id names no video? oEmbed alone, for a dispatch that runs before anything else has
+ * asked (worker.ts prewarmLinked). FALSE ON ANY DOUBT, a timeout included, and false means "go ahead".
+ */
+export async function youtubeSaysGone(id: string, fetchImpl: typeof fetch = fetch): Promise<boolean> {
+  if (!YT_ID.test(id)) return false
+  const said = await askOembed(id, fetchImpl, AbortSignal.timeout(GONE_ASK_MS))
+  return !said.ok && said.gone === true
+}
 
 /**
  * TWO CALLS TO youtube.com, CONCURRENTLY, AND THE SECOND ONE CANNOT HURT THE FIRST.
@@ -96,28 +146,26 @@ export type YouTubeFetch =
  * entirely, this function returns exactly what it returned before the second call existed. That
  * property is the whole reason the call is safe to make on the first-paste critical path, and it is
  * worth preserving over any future refactor that would let an Innertube failure reach the caller.
+ *
+ * `gone` NEEDS BOTH LEGS TO AGREE: oEmbed said there is no such video and Innertube had nothing on it. An
+ * Innertube answer proves the video exists, so it wins. Its silence proves nothing (it is refused on 40 to
+ * 50% of ordinary videos from this egress), so it is never evidence of absence.
+ *
+ * `onNotGone` FIRES WHEN THE oEmbed LEG SETTLES WITHOUT SAYING `gone`, ahead of Innertube, which takes about
+ * 1.7 s from production. It is how a cold paste's mux starts early without starting for an id YouTube has
+ * just denied (worker.ts renderPostRoute). There is no timer that fires it on a slow answer: a slow 404
+ * would leak through one, and the card waits for this same leg anyway.
  */
 export async function fetchYouTube(
   ref: Extract<PostRef, { p: 'yt' }>,
   fetchImpl: typeof fetch = fetch,
+  onNotGone?: () => void,
 ): Promise<YouTubeFetch> {
   if (!YT_ID.test(ref.id)) return { ok: false }
-  const url = `https://www.youtube.com/oembed?format=json&url=${encodeURIComponent(ytPageUrl(ref))}`
-
-  // askTwice ON THE OEMBED LEG, added 2026-08-29, and this is the call in the repo with the most to
-  // lose to one refusal. oembed is YouTube's own existence check and the whole VOUCH: miss it and the
-  // post is built unvouched (author.url falls back to YT_FALLBACK_AUTHOR_URL), so youtubeMeta's vouch
-  // gate then refuses to recover the date on the activity route too, and the card renders 1 January
-  // 1970 — permanently, because Discord keeps the embed it drew. It is passed `fetchImpl` because
-  // that seam is how this file's tests answer with no network; see askTwice's third parameter.
-  //
-  // The Innertube leg beside it deliberately does NOT retry — different failure, different reason,
-  // written down at that call site.
-  const [oembedRes, meta] = await Promise.all([
-    askTwice(url, { headers: { 'user-agent': CRAWLER_UA, accept: 'application/json' } }, fetchImpl)
-      .catch(() => null),
-    fetchInnertube(ref.id, fetchImpl),
-  ])
+  const asked = askOembed(ref.id, fetchImpl)
+  // A head start is all this callback buys, so a throw inside it must not cost the card.
+  if (onNotGone) asked.then(said => { if (said.ok || !said.gone) onNotGone() }).catch(() => undefined)
+  const [said, meta] = await Promise.all([asked, fetchInnertube(ref.id, fetchImpl)])
 
   // Spread onto BOTH arms below rather than onto the result at the end, so the oembed-miss arm keeps
   // the date and body too — the exact defect the union's own comment records for `uploadedAt`.
@@ -133,13 +181,6 @@ export async function fetchYouTube(
     ...(meta?.views === undefined ? {} : { counts: { views: meta.views } }),
   }
 
-  if (!oembedRes) return { ok: false, ...enriched }
-  // ASSERT ON CONTENT: oembed answers a nonexistent/embedding-disabled video with 401/404 and a
-  // non-JSON body, and a real one with a JSON object carrying `title` — the JSON IS the assertion.
-  if (!(oembedRes.headers.get('content-type') || '').includes('json')) return { ok: false, ...enriched }
-  try {
-    return { ok: true, oembed: await oembedRes.json(), ...enriched }
-  } catch {
-    return { ok: false, ...enriched }
-  }
+  if (said.ok) return { ok: true, oembed: said.oembed, ...enriched }
+  return { ok: false, ...enriched, ...(said.gone && !meta ? { gone: true as const } : {}) }
 }

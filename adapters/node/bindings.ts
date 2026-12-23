@@ -296,7 +296,7 @@ export function containerResolver(base: string, timeoutMs = 420_000) {
 type MuxPolicy = {
   first: (hasPage: boolean) => number
   next: (spent: number) => number | null
-  run: (env: Env, job: MuxJob) => Promise<boolean>
+  run: (env: Env, job: MuxJob) => Promise<boolean | 'gone'>
 }
 
 /**
@@ -370,7 +370,7 @@ export function inProcessMuxRunner(
         return
       }
       const attempt = s.attempt
-      let done = false
+      let done: boolean | 'gone' = false
       let threw = false
       try {
         done = await policy.run(env, job)

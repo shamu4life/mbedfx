@@ -468,7 +468,8 @@ That column records where a link came from. Routing never reads it.
   ids give the same `["x","ig"]`. The id was changed anyway, because a published example that 404s
   sends a reader debugging a problem that isn't there.
 - The ones that do work carry their own shape, and each is resolved with the hop a pasted link gets:
-  `youtu.be/dQw4w9WgXcQ` (an 11-character segment is a YouTube id outright),
+  `youtu.be/dQw4w9WgXcQ` (an 11-character segment is a YouTube id outright, and one YouTube says has
+  no video answers `fetch_fail`),
   `tiktok.com/t/ZTSw2mYwR`, `reddit.com/r/{sub}/s/{code}`, and Meta's `/share/…` codes.
 - `pin.it/{code}` sent whole is one of the bare ones: `?url=https://pin.it/{code}` loses its host,
   becomes `/{code}`, and gets the `["x","ig"]` chooser. Send `?url=/pin.it/{code}` instead, with the

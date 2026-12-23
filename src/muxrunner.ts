@@ -89,7 +89,8 @@ export class MuxRunner extends DurableObject<Env> {
       return
     }
     const attempt = (await this.ctx.storage.get<number>(ATTEMPT)) ?? 0
-    let done = false
+    // 'gone' ends the job as finished: YouTube says there is no video to make (see runMuxJob).
+    let done: boolean | 'gone' = false
     let threw = false
     try {
       done = await runMuxJob(this.env, job)
