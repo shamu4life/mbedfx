@@ -228,6 +228,12 @@ Nobody else has anything to do.
 
 ### Fixed
 
+- **A long translated post keeps its "🌐 Translated from…" line.** When the English filled the card, the
+  line was cut off with everything after it, so a machine translation read as the author's own words. The
+  translation is now cut a little shorter to leave room for it.
+- **Japanese headlines are no longer read as Chinese.** A headline that is mostly kanji was labelled
+  "Translated from Chinese", and Google was asked to translate it as Chinese too, which garbled the
+  English. A headline with only one hiragana besides の can still be misread.
 - **Paths like `/credentials` no longer start YouTube downloads.** An 11-character path is read as a
   YouTube id, the way `youtu.be` links are. On 2026-12-23 something that looks like a secret scanner
   asked mbedfx.app for `/credentials`, `/configprops` and `/requestlogs`, and each one sent the

@@ -72,18 +72,41 @@ function cutAt(s: string, limit: number): string {
   return last >= 0xd800 && last <= 0xdbff ? out.slice(0, -1) : out
 }
 
+/**
+ * "🌐 Translated from {language}" ON ITS OWN LINE, with the original after it: the line withTranslation
+ * (src/translate.ts) writes between the translation and the author's words. Spelled here and not imported,
+ * because translate.ts reads the platforms' notes at load; test/translate-label.test.mjs holds the two equal.
+ */
+const TRANSLATED_LINE = /\n\n(🌐 Translated from [^\n]+)\n/u
+
+/**
+ * THE BODY AS EVERY SURFACE DRAWS IT, and a translation never goes out without its label. Until 2026-12-23
+ * a translation that filled the cap pushed the label past the cut (a live card, 500 characters of English
+ * and no "Translated from Japanese"), which published a machine's English as the author's own words. When the
+ * plain cut would drop the label, the translation is cut shorter instead and the label ends the body. The
+ * original after it goes, as it already did.
+ */
 export function clampText(s: string): string {
+  const plain = clampTo(s, DESC_MAX, DESC_MAX_LINES)
+  const full = normalizeBreaks(s)
+  const label = TRANSLATED_LINE.exec(full)
+  if (!label || plain.includes(label[0])) return plain
+  const end = `\n\n${label[1]}`
+  return clampTo(full.slice(0, label.index), DESC_MAX - end.length, DESC_MAX_LINES - 2) + end
+}
+
+function clampTo(s: string, max: number, maxLines: number): string {
   let out = normalizeBreaks(s).trimEnd()
   let cut = false
   const lines = out.split('\n')
-  if (lines.length > DESC_MAX_LINES) {
-    out = lines.slice(0, DESC_MAX_LINES).join('\n').trimEnd()
+  if (lines.length > maxLines) {
+    out = lines.slice(0, maxLines).join('\n').trimEnd()
     // Ten blank lines is not a body; three dots after nothing would claim one was cut.
     if (!out) return ''
     cut = true
   }
-  if (out.length > (cut ? DESC_MAX - ELLIPSIS.length : DESC_MAX)) {
-    out = cutAt(out, DESC_MAX - ELLIPSIS.length).trimEnd()
+  if (out.length > (cut ? max - ELLIPSIS.length : max)) {
+    out = cutAt(out, max - ELLIPSIS.length).trimEnd()
     cut = true
   }
   return cut ? out + ELLIPSIS : out
