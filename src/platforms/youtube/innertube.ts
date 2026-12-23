@@ -285,8 +285,10 @@ export function parseInnertube(body: unknown): InnertubeMeta | null {
  *
  * `ERROR` WITH NOTHING BESIDE IT IS THE ONLY NO. Measured 2026-12-23 from a residential address on 50 ids
  * oEmbed denied and by review on 10 more: every one was `ERROR` with no `videoDetails` and no microformat.
- * Production gets that answer too: /_stock asked about three of the scanner words four times that day, and
- * the two clients' answers averaged 1834 to 1835 bytes each time, as the residential pair (2361 and 1308) does.
+ * Production is INFERRED to get that answer, from sizes, since the analytics carry no body: /_stock asked
+ * about three of the scanner words four times that day, and the two clients' answers averaged 1834 to 1835
+ * bytes each time, as the residential pair (2361 and 1308) does. A fourth word did not match (vault-token,
+ * 2083 against 1586). Nothing rests on it: without an ERROR a denied id is still refused, only not remembered.
  * The bot wall this egress meets on an ordinary video is `LOGIN_REQUIRED`, also with neither, and that is
  * the difference parseInnertube's null throws away. `ERROR` is not a no on its own: a video removed for
  * breaking YouTube's terms answers it as well (and oEmbed 403 rather than 404).

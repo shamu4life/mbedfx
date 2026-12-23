@@ -3061,8 +3061,10 @@ function scheduleMux(env: Env, key: string, slotKey: string, source: Media['remu
  * id it knows is gone, so this is for the jobs armed while oEmbed was not answering, armed by an older build,
  * or whose video was deleted in between. Without it each of those is a full schedule of jarred page muxes.
  *
- * AN `unconfirmed` ANSWER SPENDS THE ATTEMPT AND NOT THE JOB: false, with no container call, so the ordinary
- * schedule asks again in two minutes and then in twenty. If oEmbed was wrong, one of those muxes the video.
+ * AN `unconfirmed` ANSWER THROWS, with no container call. Both runners already read a throw as "this attempt
+ * learned nothing about the video": the ordinary schedule asks again in two minutes and then in twenty, and if
+ * oEmbed was wrong one of those muxes it. NOT `false`, which on the last attempt leaves a give-up mark, and
+ * that mark is global and holds for six hours: the same one doubtful 404 refusing a real video, only longer.
  *
  * Asked before every attempt that has no bytes yet. fetchYouTube bounds itself, so an oEmbed that hangs
  * delays the mux by OEMBED_ASK_MS and no more.
@@ -3074,7 +3076,10 @@ export async function runMuxJob(env: Env, job: MuxJob): Promise<boolean | 'gone'
   if (!ref) return false
   if (ref.p === 'yt' && !(await env.MEDIA_CACHE?.head(job.key))) {
     const said = await fetchYouTube(ref)
-    if (!said.ok && said.gone) return said.gone === 'confirmed' ? 'gone' : false
+    if (!said.ok && said.gone) {
+      if (said.gone === 'confirmed') return 'gone'
+      throw new Error('mux not tried: YouTube says there is no such video, unconfirmed')
+    }
   }
   // `claim = false`: this runs INSIDE the MuxRunner object's alarm, and an RPC back to the same object
   // would wait on an object busy running this very alarm. The alarm is the durable executor; nothing
@@ -3113,7 +3118,8 @@ async function muxGaveUp(env: Env, key: string): Promise<boolean> {
  *
  * TWO GIVE-UPS LEAVE NO MARK, and both would do harm if they did:
  *  - THE LAST ATTEMPT THREW. MuxRunner.alarm's own comment says a throw is "our own bug or a binding
- *    that vanished", not evidence about the video. A container outage longer than the ~41-minute
+ *    that vanished" (or, since 2026-12-23, a mux not tried because YouTube denied the id and nothing
+ *    confirmed it), not evidence about the video. A container outage longer than the ~41-minute
  *    schedule would otherwise write off every video pasted during it for six hours after the fix.
  *  - THE JOB HAS NO `page`. Bluesky's and Reddit's `{video}` jobs ride the same alarm, but settleMux
  *    arms them without racing and keeps their player on the card. A mark would gate /_media for six

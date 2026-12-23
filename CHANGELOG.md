@@ -232,14 +232,14 @@ Nobody else has anything to do.
   YouTube id, the way `youtu.be` links are. On 2026-12-23 something that looks like a secret scanner
   asked mbedfx.app for `/credentials`, `/configprops` and `/requestlogs`, and each one sent the
   container to download a video that doesn't exist, several times, with the `YT_ACCOUNTS` cookies
-  attached. mbedfx now asks YouTube's oEmbed before it starts a new download. When YouTube says
-  there is no such video, the link gets the usual "Couldn't load this YouTube post" card. So does a
-  deleted video, except some that YouTube took down itself: those answer the way a private video
-  does and still draw a card. Once YouTube's player API agrees, or if the id is one YouTube could
-  never issue, new links to it aren't checked again for 15 minutes in that Cloudflare location. If
-  oEmbed gives no clear answer within 2.5 seconds, the video is treated as it was before. Files
-  mbedfx has already stored keep playing in the messages they were pasted in, even after YouTube
-  deletes the video.
+  attached. For a link it has no recent card for, mbedfx now asks YouTube's oEmbed before it starts
+  a download. When YouTube says there is no such video, the link gets the usual "Couldn't load this
+  YouTube post" card. So does a deleted video, except some that YouTube took down itself: those
+  answer the way a private video does and still draw a card. Once YouTube's player API agrees, or if
+  the id is one YouTube could never issue, new links to it aren't checked again for 15 minutes in
+  that Cloudflare location. If oEmbed gives no clear answer within 2.5 seconds, the video is treated
+  as it was before. Files mbedfx has already stored keep playing in the messages they were pasted
+  in, even after YouTube deletes the video.
 - **`yt-pool` no longer calls a working YouTube account walled because of one video.** YouTube walls
   some 18+ videos for a signed-in account one video at a time, and which ones changes. The first probe
   on mbedfx.app (2026-12-06) asked for one video, got nothing, and reported `walled`, while the same

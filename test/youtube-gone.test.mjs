@@ -7,6 +7,7 @@ import { handle, liveFetchPost, muxFailMarkKey, runMuxJob } from '../src/worker.
 import { innertubeKnows } from '../src/platforms/youtube/innertube.ts'
 import { fetchYouTube, youtubeSaysGone } from '../src/platforms/youtube/fetch.ts'
 import { oembedSaysGone } from '../src/platforms/youtube/normalize.ts'
+import { MUX_RETRY_MS } from '../src/muxpolicy.ts'
 import { refKey } from '../src/refkey.ts'
 import { encodeStatusId } from '../src/statusid.ts'
 
@@ -593,9 +594,9 @@ test('THE ALARM ASKS YOUTUBE BEFORE EACH ATTEMPT, for a job armed while oEmbed w
   say('goneAlrm0aA', NOT_FOUND, DENIED)
   const it = instance()
   assert.equal(await runMuxJob(it.env, job('goneAlrm0aA')), 'gone')
-  // Unconfirmed: this attempt is spent and the job is not, so the schedule asks again.
+  // Unconfirmed: a throw, which both runners read as an attempt that learned nothing about the video.
   say('goneAlrm8aA', NOT_FOUND, WALL)
-  assert.equal(await runMuxJob(it.env, job('goneAlrm8aA')), false)
+  await assert.rejects(runMuxJob(it.env, job('goneAlrm8aA')), /unconfirmed/)
   assert.deepEqual(it.container, [], 'no mux while oEmbed says there is no such video')
 
   for (const [id, answer] of [['goneAlrm1aA', VIDEO], ['goneAlrm2aA', refusal(403, 'Forbidden')], ['goneAlrm3aA', () => { throw new TypeError('reset') }]]) {
@@ -621,8 +622,8 @@ test('A GONE JOB ENDS: no retry is scheduled, no give-up mark is left, and an ol
       : next(spec, ctx)),
   })
   const { MuxRunner } = await import('../src/muxrunner.ts')
-  const run = async (id, attempt) => {
-    const it = instance({ r2: fakeR2({ [muxFailMarkKey(job(id).key)]: '' }) })
+  const run = async (id, attempt, marked = true) => {
+    const it = instance({ r2: fakeR2(marked ? { [muxFailMarkKey(job(id).key)]: '' } : {}) })
     const store = new Map([['job', job(id)], ['attempt', attempt]])
     let alarm = null
     const storage = {
@@ -645,6 +646,12 @@ test('A GONE JOB ENDS: no retry is scheduled, no give-up mark is left, and an ol
   const doubted = await run('goneAlrm9aA', 0)
   assert.ok(doubted.alarm > Date.now())
   assert.equal(doubted.it.container.length, 0)
+  // On the last attempt it leaves no mark, which would hide the video everywhere for six hours over an answer
+  // nobody confirmed. The control is a last attempt the container failed: that one is a verdict, and marks.
+  const last = await run('goneAlrm9aA', MUX_RETRY_MS.length, false)
+  assert.deepEqual([last.alarm, last.left, last.marked, last.it.container.length], [null, 0, false, 0])
+  const failed = await run('goneAlrm6aA', MUX_RETRY_MS.length, false)
+  assert.deepEqual([failed.alarm, failed.left, failed.marked, failed.it.container.length], [null, 0, true, 1])
 
   // And the Node adapter's runner, which is that class rebuilt around the same runMuxJob.
   say('goneAlrm7aA', NOT_FOUND, DENIED)
