@@ -51,8 +51,12 @@ const youtube = { oembed: new Map(), innertube: new Map(), asked: [] }
 const say = (id, oembed, innertube = WALL) => { youtube.oembed.set(id, oembed); youtube.innertube.set(id, innertube) }
 const askedAbout = id => youtube.asked.filter(a => a.endsWith(id)).length
 const oembedAsks = id => youtube.asked.filter(a => a === `oembed ${id}`).length
+/** For fetchYouTube directly: oEmbed says `first` and then hangs, with Innertube walled. */
+const inTurnByLeg = first => { const oembed = inTurn(first, HUNG); return async (u, init) => (String(u).includes('/oembed') ? oembed(u, init) : WALL()) }
 /** One answer after another, the last one from then on. */
 const inTurn = (...answers) => { let n = 0; return (...a) => answers[Math.min(n++, answers.length - 1)](...a) }
+/** As fetch does: an answer that is late for its signal is an abort, or a slow stub would hide a short limit. */
+const untilAborted = (answer, { signal } = {}) => Promise.race([answer, HUNG('', { signal })])
 let reddit = null
 const realFetch = globalThis.fetch
 globalThis.fetch = async (input, init) => {
@@ -60,7 +64,7 @@ globalThis.fetch = async (input, init) => {
   if (u.startsWith('https://www.youtube.com/oembed')) {
     const id = new URL(new URL(u).searchParams.get('url')).searchParams.get('v')
     youtube.asked.push(`oembed ${id}`)
-    return youtube.oembed.get(id)(u, init)
+    return untilAborted(youtube.oembed.get(id)(u, init), init)
   }
   if (u.startsWith('https://www.youtube.com/youtubei/')) {
     const id = JSON.parse(init.body).videoId
@@ -218,7 +222,9 @@ test('A SLOW, BROKEN OR MISSING ANSWER IS "NOT KNOWN" for the oEmbed-only ask to
   // A request that never answers ends on its own signal, or the mux behind it would never start.
   let timer
   const tooLong = new Promise(r => { timer = setTimeout(r, 6000, 'still waiting') })
+  const t0 = Date.now()
   assert.equal(await Promise.race([youtubeSaysGone('goneRule1aA', HUNG), tooLong]), false)
+  assert.ok(Date.now() - t0 < 3000, 'at the mux\'s limit, not the title\'s')
   clearTimeout(timer)
 })
 
@@ -350,8 +356,68 @@ test('AN oEmbed THAT HANGS COSTS THE HEAD START, NOT THE VIDEO: the mux and its 
   assert.equal(res.status, 200)
   assert.ok(Date.now() - t0 < 5000, `inside the head's own deadline (${Date.now() - t0} ms)`)
   await it.settle()
-  assert.ok(it.container.length >= 1)
+  assert.ok(it.container[0].at - t0 < 3000, `the mux did not wait for the head (${it.container[0].at - t0} ms)`)
   assert.ok(it.alarms.includes('mux/yt:goneHang0aA/0'))
+})
+
+test('A SLOW oEmbed STILL NAMES THE VIDEO: at 2.5 s the mux goes ahead, and the card waits for the title', async () => {
+  // Review, 2026-12-23: one 2.5 s limit did both jobs, so an oEmbed that took 3 s cost an ordinary video its
+  // title and author, and the cached Post kept them off for 15 minutes.
+  const id = 'goneSlow0aA'
+  say(id, async () => { await slow(3000); return VIDEO() })
+  const it = instance()
+  const t0 = Date.now()
+  assert.match(await (await it.ask(`/${id}`)).text(), /a real video/)
+  await it.settle()
+  const started = it.container[0].at - t0
+  assert.ok(started >= 2400 && started < 2950, `the mux started at the limit, not with the answer (${started} ms)`)
+  const asked = askedAbout(id)
+  assert.match(await (await it.ask(`/${id}`)).text(), /a real video/)
+  assert.equal(askedAbout(id), asked, 'and a Post with its title is cached like any other')
+})
+
+test('A TITLE THAT NEVER CAME IS NOT CACHED AS THE TITLE, and a refusal still is', async () => {
+  const id = 'goneSlow1aA'
+  // Innertube knows the video, so only the title is missing.
+  say(id, HUNG, KNOWN)
+  const it = instance()
+  const keep = setInterval(() => {}, 1000)
+  const [html, api] = await Promise.all([
+    it.ask(`/${id}`).then(res => res.text()),
+    it.ask(`/_api/v1?url=/${id}`).then(async res => [res.headers.get('cache-control'), await res.json()]),
+  ])
+  clearInterval(keep)
+  assert.match(html, /YouTube video/, 'a card all the same')
+  assert.deepEqual([api[0], api[1].pending, api[1].post.title], ['no-store', true, 'YouTube video'])
+  await it.settle()
+  assert.deepEqual([...it.cache.store.keys()].filter(k => decodeURIComponent(k).includes(id)), [], 'neither the Post nor its card')
+  say(id, VIDEO, KNOWN)
+  assert.match(await (await it.ask(`/${id}`)).text(), /a real video/, 'so the next paste has it')
+
+  // The control: YouTube declining to describe a video is its answer, and that Post caches as it always has.
+  say('goneSlow2aA', refusal(403, 'Forbidden'))
+  const declined = instance()
+  await declined.ask('/goneSlow2aA')
+  await declined.settle()
+  assert.ok([...declined.cache.store.keys()].some(k => decodeURIComponent(k).includes('goneSlow2aA')))
+})
+
+test('THE SECOND ASK GETS ONE SECOND, or what is left of the first one\'s 4.5', async () => {
+  // Without its own limit a doubtful 404 could hold the head for 9 s, past anything Discord waits for.
+  const keep = setInterval(() => {}, 1000)
+  const timed = async (first, id) => {
+    const t0 = Date.now()
+    const got = await fetchYouTube({ p: 'yt', id }, inTurnByLeg(first))
+    return [Date.now() - t0, got]
+  }
+  const [[quick, a], [tail, b]] = await Promise.all([
+    timed(NOT_FOUND, 'goneTwce0aA'),
+    timed(async () => { await slow(4000); return NOT_FOUND() }, 'goneTwce1aA'),
+  ])
+  clearInterval(keep)
+  assert.ok(quick >= 950 && quick < 2000, `one second (${quick} ms)`)
+  assert.ok(tail < 4850, `4 s and the half second left, not 4 and 1 (${tail} ms)`)
+  for (const got of [a, b]) assert.deepEqual([got.ok, got.gone, got.late], [false, undefined, true], 'no second answer: not gone, and not cached')
 })
 
 test('THE EARLY START STAYS INSIDE ITS CAP: with two muxes running, a third waits for its own Post', async () => {

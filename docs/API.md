@@ -597,9 +597,10 @@ arriving after the card is drawn has nobody to take it, and releasing the connec
 leaving it holding the isolate. `fetchYouTube`
 (`src/platforms/youtube/fetch.ts`) races Innertube against the oembed call in one `Promise.all`, and
 the Innertube arm is total, so a timeout there returns null and the card is built without the date.
-The oembed call has the same 2500 ms (`OEMBED_ASK_MS`, since 2026-12-23), and past it the card is
-built without the title. When oembed says the id has no video and Innertube gave no answer about it,
-oembed is asked again with 1000 ms (`OEMBED_RECHECK_MS`), so a YouTube fetch ends within 3.5 s.
+The oembed call has 4500 ms (`OEMBED_ASK_MS`, since 2026-12-23). Past it the answer comes without the
+video's own title and author, with `pending: true`, and isn't cached. When oembed says the id has no
+video and Innertube gave no answer about it, oembed is asked again with 1000 ms (`OEMBED_RECHECK_MS`)
+or whatever is left of the 4500, so a YouTube fetch ends within 4.5 s.
 
 `src/platforms/reddit/fetch.ts` bounds four optional legs: the GIF size read
 (`GIF_HEAD_TIMEOUT_MS`, 1000 ms), the caption sources (`CAPTION_BUDGET_MS`, 2000 ms), the archive
@@ -680,6 +681,8 @@ half-answer out of any cache in between.
   poster or gallery slides (`media` is empty for now), or Reddit's stripped render (no body, author
   or counts), which a link without the post's own subreddit gets when the second ask, under that
   subreddit, failed. Nothing of that answer is cached, so a re-request asks again.
+- `pending: true` on a YouTube post can mean YouTube took too long to name the video. The title is then
+  "YouTube video" and the author "YouTube", and a re-request asks again.
 
 Neither is an error, and an answer that ignores them is still correct. `muxing` clears on its own.
 `pending` does when a translation is still being written. Otherwise only a new request can clear it,

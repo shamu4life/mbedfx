@@ -150,7 +150,8 @@ export interface FetchReport {
    * JSON surfaces say `pending`, the same terms as a linked post that missed its budget (linkedFor). Without it,
    * one connection reset cached a crosspost with no media for POST_TTL after Reddit recovered (review,
    * 2026-10-11). Set by the Reddit arm (normalize.ts redditIncomplete), and since 2026-11-29 by the
-   * YouTube arm for an age wall the account jar has not measured yet (see the end of that arm).
+   * YouTube arm for an age wall the account jar has not measured yet (see the end of that arm). Also for a
+   * YouTube title oEmbed was too slow to give (`late`, 2026-12-23).
    */
   incomplete?: true
   /**
@@ -1368,6 +1369,10 @@ export async function liveFetchPost(
         return null
       }
       if (!got.ok) count(env, 'yt', 'assert_fail', client)
+      // NO TITLE YET IS NOT "NO TITLE". Cached, this Post would say "YouTube video" by "YouTube" for POST_TTL
+      // after oEmbed was quick again (review, 2026-12-23). Only for `late`: an oEmbed that refused or failed
+      // has answered, and those cards cache as they always have.
+      if (report && !got.ok && got.late) report.incomplete = true
       // Bounded exactly as assert_fail is — once per post-cache miss, not once per request. The DATE
       // is the test rather than the status code: see the counter's own docstring for why a 200 with
       // an empty videoDetails must not read as success.
@@ -6506,8 +6511,8 @@ async function renderPostRoute(
    * was going to dispatch for them anyway. That was true, and it is how `/credentials` became container
    * downloads carrying the YT_ACCOUNTS jar. The yt arm of liveFetchPost now returns no Post for an id YouTube
    * says does not exist, so the wait buys something. It is the length of one oEmbed call: under 100 ms on most
-   * pastes from production and never more than OEMBED_ASK_MS (platforms/youtube/fetch.ts), after which the
-   * mux starts anyway. Any answer but "no such video", a failure included, starts it.
+   * pastes from production and never more than OEMBED_RELEASE_MS (platforms/youtube/fetch.ts), after which
+   * the mux starts anyway. Any answer but "no such video", a failure included, starts it.
    */
   const early = pre && ref.p === 'yt' ? startNow : undefined
   const loading = getPost(ref, d, env, client, ctx, origin, undefined, early)

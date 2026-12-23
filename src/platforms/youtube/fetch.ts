@@ -86,9 +86,12 @@ export type YouTubeFetch =
   //
   // `gone` is on the miss arm alone: oEmbed said the id names no video and nothing else said otherwise. See
   // fetchYouTube for the two strengths. Either refuses this request; only `confirmed` may be remembered.
-  | { ok: false; gone?: 'confirmed' | 'unconfirmed'; uploadedAt?: string | number | null; ageLimit?: number | null; description?: string | null; counts?: unknown; duration?: number | null; isLive?: boolean | null; jarPlays?: boolean }
+  //
+  // `late` is on it too: oEmbed was still being waited for when its time ran out, so the title is missing
+  // because WE stopped, and the next ask may well have it. Any other miss is an answer, or a failure, of theirs.
+  | { ok: false; late?: true; gone?: 'confirmed' | 'unconfirmed'; uploadedAt?: string | number | null; ageLimit?: number | null; description?: string | null; counts?: unknown; duration?: number | null; isLive?: boolean | null; jarPlays?: boolean }
 
-type OembedAnswer = { ok: true; oembed: unknown } | { ok: false; gone?: true }
+type OembedAnswer = { ok: true; oembed: unknown } | { ok: false; gone?: true; late?: true }
 
 /**
  * The oEmbed leg, total. ASSERT ON CONTENT: a real video answers a JSON object carrying `title`, so the
@@ -97,6 +100,7 @@ type OembedAnswer = { ok: true; oembed: unknown } | { ok: false; gone?: true }
  */
 async function askOembed(id: string, fetchImpl: typeof fetch, ms: number): Promise<OembedAnswer> {
   const url = `https://www.youtube.com/oembed?format=json&url=${encodeURIComponent(ytPageUrl({ p: 'yt', id }))}`
+  const signal = AbortSignal.timeout(ms)
   try {
     // askTwice ON THE OEMBED LEG, added 2026-08-29, and this is the call in the repo with the most to
     // lose to one refusal. oembed is YouTube's own existence check and the whole VOUCH: miss it and the
@@ -108,7 +112,7 @@ async function askOembed(id: string, fetchImpl: typeof fetch, ms: number): Promi
     // The Innertube leg beside it deliberately does NOT retry — different failure, different reason,
     // written down at that call site.
     const res = await askTwice(url, {
-      headers: { 'user-agent': CRAWLER_UA, accept: 'application/json' }, signal: AbortSignal.timeout(ms),
+      headers: { 'user-agent': CRAWLER_UA, accept: 'application/json' }, signal,
     }, fetchImpl)
     const type = res.headers.get('content-type') || ''
     if (!type.includes('json')) return { ok: false }
@@ -116,23 +120,25 @@ async function askOembed(id: string, fetchImpl: typeof fetch, ms: number): Promi
     if (oembedSaysGone(id, res.status, type, body)) return { ok: false, gone: true }
     return { ok: true, oembed: JSON.parse(body) }
   } catch {
-    return { ok: false }
+    return signal.aborted ? { ok: false, late: true } : { ok: false }
   }
 }
 
 /**
- * HOW LONG oEmbed GETS, both of askTwice's attempts together. Past it the answer is "not known", and the card
- * is built and the mux started as they were before anything asked. Unbounded until 2026-12-23, which was
- * harmless while the mux started before the ask: once it waited for the answer, an oEmbed that hung took
- * the mux and the alarm with it.
- *
- * THE SAME 2500 AS INNERTUBE'S, so it cannot make a card later than the leg beside it already may. Every
- * answer from www.youtube.com in the seven days to 2026-12-23 (2,250 of them, both endpoints, from
- * production) came back: by day, its 200s took 60 to 71 ms at the median and 130 to 428 ms at the 99th
- * percentile. The slowest day's 99.9th was 2174 ms.
+ * HOW LONG A MUX WAITS FOR oEmbed BEFORE IT STARTS WITHOUT AN ANSWER. Only the mux: the ask goes on, because the
+ * card still wants the title. Every answer from www.youtube.com in the seven days to 2026-12-23 (2,250 of
+ * them, both endpoints, from production) came back inside it: by day, its 200s took 60 to 71 ms at the
+ * median and 130 to 428 ms at the 99th percentile, and the slowest day's 99.9th was 2174 ms.
  */
-const OEMBED_ASK_MS = 2500
-/** The second ask, on a page that has already waited for the first. */
+const OEMBED_RELEASE_MS = 2500
+/**
+ * HOW LONG THE CARD WAITS FOR ITS TITLE, a second ask included. Unbounded until 2026-12-23, when an oEmbed that
+ * hung held the head for good. 4500 leaves the last half second of worker.ts HTML_DEADLINE_MS for the rest of
+ * the head. It was 2500 for a day, the release above doing both jobs, and review found the cost: an oEmbed
+ * that took 3 s cost an ordinary video its title and author, and the cached Post kept them off for 15 minutes.
+ */
+const OEMBED_ASK_MS = 4500
+/** The second ask, or what is left of OEMBED_ASK_MS if that is less. */
 const OEMBED_RECHECK_MS = 1000
 
 /**
@@ -141,7 +147,7 @@ const OEMBED_RECHECK_MS = 1000
  */
 export async function youtubeSaysGone(id: string, fetchImpl: typeof fetch = fetch): Promise<boolean> {
   if (!YT_ID.test(id)) return false
-  const said = await askOembed(id, fetchImpl, OEMBED_ASK_MS)
+  const said = await askOembed(id, fetchImpl, OEMBED_RELEASE_MS)
   return !said.ok && said.gone === true
 }
 
@@ -170,9 +176,9 @@ export async function youtubeSaysGone(id: string, fetchImpl: typeof fetch = fetc
  * not gone at all. Review, 2026-12-23: one 404 beside a walled Innertube used to be enough, and with the
  * answer remembered it refused a real video to a whole colo for 15 minutes after YouTube had recovered.
  *
- * `onNotGone` FIRES WHEN THE FIRST oEmbed ANSWER IS IN AND IS NOT "gone", a timeout included, without waiting
- * for Innertube. It is how a cold paste's mux starts early without starting for an id YouTube has just
- * denied (worker.ts renderPostRoute).
+ * `onNotGone` FIRES WHEN THE FIRST oEmbed ANSWER IS IN AND IS NOT "gone", or when OEMBED_RELEASE_MS has passed
+ * with no answer, without waiting for Innertube. It is how a cold paste's mux starts early without starting
+ * for an id YouTube has just denied (worker.ts renderPostRoute).
  */
 export async function fetchYouTube(
   ref: Extract<PostRef, { p: 'yt' }>,
@@ -180,9 +186,17 @@ export async function fetchYouTube(
   onNotGone?: () => void,
 ): Promise<YouTubeFetch> {
   if (!YT_ID.test(ref.id)) return { ok: false }
+  const by = Date.now() + OEMBED_ASK_MS
   const asked = askOembed(ref.id, fetchImpl, OEMBED_ASK_MS)
-  // A head start is all this callback buys, so a throw inside it must not cost the card.
-  if (onNotGone) asked.then(said => { if (said.ok || !said.gone) onNotGone() }).catch(() => undefined)
+  if (onNotGone) {
+    let timer: ReturnType<typeof setTimeout> | null = null
+    const release = new Promise<null>(resolve => { timer = setTimeout(resolve, OEMBED_RELEASE_MS, null) })
+    // A head start is all this callback buys, so a throw inside it must not cost the card.
+    Promise.race([asked, release]).then(said => {
+      clearTimeout(timer)
+      if (!said || said.ok || !said.gone) onNotGone()
+    }).catch(() => undefined)
+  }
   const [first, { meta, exists }] = await Promise.all([asked, askInnertube(ref.id, fetchImpl)])
   let said = first
   let gone: 'confirmed' | 'unconfirmed' | undefined
@@ -190,7 +204,7 @@ export async function fetchYouTube(
     if (exists === false || !mintable(ref.id)) {
       gone = 'confirmed'
     } else {
-      said = await askOembed(ref.id, fetchImpl, OEMBED_RECHECK_MS)
+      said = await askOembed(ref.id, fetchImpl, Math.max(0, Math.min(OEMBED_RECHECK_MS, by - Date.now())))
       if (!said.ok && said.gone) gone = 'unconfirmed'
     }
   }
@@ -210,5 +224,5 @@ export async function fetchYouTube(
   }
 
   if (said.ok) return { ok: true, oembed: said.oembed, ...enriched }
-  return { ok: false, ...enriched, ...(gone ? { gone } : {}) }
+  return { ok: false, ...enriched, ...(gone ? { gone } : {}), ...(said.late ? { late: true as const } : {}) }
 }
