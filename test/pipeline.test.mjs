@@ -385,11 +385,24 @@ test('api_miss/api_hit count the spoof routes and NEVER touch the media counters
   const opts = { cache, fetchPost: async () => spoofPost() }
   const path = `/api/v1/statuses/${SPOOF_ID}`
 
-  await handle(req(path, DISCORD), env, ctx, opts)  // cold: had to fetch
-  await handle(req(path, DISCORD), env, ctx, opts)  // warm: served from the post cache
-  // The oembed route shares the cache entry, so it is warm too.
-  await handle(req(`/_oembed/${SPOOF_ID}`, DISCORD), env, ctx, opts)
+  // GOOGLE IS STUBBED, 2026-12-23. The document asks it which language the caption is in, and this test
+  // used to ask the real one. It passed wherever Google answered, and failed production's build of #181 on
+  // the first builder Google refused: a refusal with no model bound counts translate_none and
+  // translate_pending beside the rows asserted here. `en` is the answer that adds no row.
+  const real = globalThis.fetch
+  const asked = []
+  globalThis.fetch = async u => {
+    asked.push(new URL(String(u?.url ?? u)).hostname)
+    return new Response(JSON.stringify([['four pictures', 'en']]), { status: 200 })
+  }
+  try {
+    await handle(req(path, DISCORD), env, ctx, opts)  // cold: had to fetch
+    await handle(req(path, DISCORD), env, ctx, opts)  // warm: served from the post cache
+    // The oembed route shares the cache entry, so it is warm too.
+    await handle(req(`/_oembed/${SPOOF_ID}`, DISCORD), env, ctx, opts)
+  } finally { globalThis.fetch = real }
 
+  assert.ok(asked.length > 0 && asked.every(h => h === 'clients5.google.com'), `only Google is asked, and only the stub: ${asked}`)
   const outcomes = env.points.map(p => p.blobs[1])
   assert.deepEqual(outcomes, ['api_miss', 'api_hit', 'api_hit'])
   assert.deepEqual(env.points.map(p => p.blobs[0]), ['bs', 'bs', 'bs'], 'the platform must be counted')
