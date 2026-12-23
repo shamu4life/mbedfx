@@ -53,6 +53,10 @@ import type { PoolResult, ProbeMark } from './poolprobe.ts'
  * If `translated` sits at zero while `translate_fallback` climbs, Google is refusing us and the
  * weaker model is quietly carrying the feature — cards keep rendering either way, which is exactly
  * what makes that failure invisible without a counter.
+ *
+ * Both count ENGINE ANSWERS, not cards and not posts: one paste whose head and document each asked the
+ * model writes two. `blob4` says which render asked (TranslateSeam), and docs/METRICS.md ("Reading
+ * `translate_pending`") turns the group into the share of first pastes that went out untranslated.
  */
 export type Outcome2 =
   | 'ok' | 'media_hit' | 'media_miss' | 'api_hit' | 'api_miss' | 'api_bad_id' | 'assert_fail'
@@ -271,12 +275,29 @@ export type Outcome2 =
    * to tell whether it had been rare or constant. That is the whole reason this counter exists —
    * not to prove that theory, but so the next report has something to read.
    *
-   * READ IT AS A RATIO against `translated` + `translate_fallback`, never alone. A few percent is the
-   * design working: a cold post defers its translation to the next reader and self-heals. A large or
-   * rising share means posts are NOT self-healing — the R2 write is failing, or the budget is too
-   * small for the model's current latency — and every one of those unfurls is an uncached full render.
+   * IT COUNTS RENDERS, NOT POSTS AND NOT READERS, and this comment used to say to read it as a ratio
+   * against `translated` + `translate_fallback`, where a few percent is the design working. Read that way
+   * it said "about half" for months and meant several things at once (worked out 2026-12-23): one paste
+   * writes it from the head AND from the document; an English post Google would not classify writes it
+   * with nothing to translate; and a paste no engine answered writes it without ever writing the other
+   * two. So since that day `blob4` names the render (TranslateSeam), and the two rows below
+   * count the other two cases. The document (`activity`) is what Discord draws a post with media from.
+   *
+   * Since the same day it also counts a render whose engines gave NOTHING inside the budget (an error, an
+   * empty reply, a refusal with no model behind it): that card goes out untranslated and uncached too.
    */
   | 'translate_pending'
+  /**
+   * `translate_pending_en`: a `translate_pending` that turned out to have nothing to translate, because the
+   * post was English or the model gave the author's own words back. Its card was missing nothing, so take
+   * it out of `translate_pending` on the same `blob4` before reading that as a loss.
+   *
+   * `translate_none`: an ENGINE CALL that came back with nothing: the model errored, replied with no text or
+   * in a shape we do not read, or Google refused and there is no model. Nothing is stored and the card is not
+   * cached, so the next paste asks again. Google was always tried first, unless it is switched off. It says
+   * nothing about the card: the document can write it and still be translated, from the head's answer.
+   */
+  | 'translate_pending_en' | 'translate_none'
   /**
    * `meta_timeout` — THE CONTAINER METADATA CALL RAN OUT OF **OUR** BUDGET, and it is `assert_fail`'s
    * counterpart in the same way `translate_pending` is `translated`'s: the state was real, common and
@@ -719,6 +740,17 @@ export interface Env {
 }
 
 /**
+ * WHICH RENDER ASKED FOR A TRANSLATION, `blob4` on every `translate*` row since 2026-12-23 and empty on
+ * the older ones. `head` is the HTML head (any crawler), `activity` the document Discord draws a post with
+ * media from, `card` the converter preview and /_api/v1.
+ *
+ * It exists because one paste is a head and then a document, and for a post with media only the document's
+ * result is what the reader got: a head that lost its race in front of a document that found the answer in
+ * R2 is a translated card.
+ */
+export type TranslateSeam = 'head' | 'activity' | 'card'
+
+/**
  * Counters only. No URLs, no post IDs, no IPs, no verbatim user agents.
  *
  * The historically demonstrated way a fixer dies is not lawyers — it is logging.
@@ -737,11 +769,13 @@ export interface Env {
  * leak" is "nothing here writes one, AND nothing under us is storing one either".
  */
 export function count(
-  env: Env, platform: Platform | 'none', outcome: Outcome2, client: ClientClass, double2?: number, mark?: ProbeMark,
+  env: Env, platform: Platform | 'none', outcome: Outcome2, client: ClientClass, double2?: number,
+  mark?: ProbeMark | TranslateSeam,
 ): void {
   // double2 is optional and documented per outcome (docs/METRICS.md): a duration on card_promised,
   // a join code or a wait on the video_* rows. Every other caller leaves it unset.
-  // `mark` is blob4, set only by the account-pool probe's own reads (POOL_PROBE_MARK, src/poolprobe.ts).
+  // `mark` is blob4: the account-pool probe's own reads (POOL_PROBE_MARK, src/poolprobe.ts) and the
+  // translate rows (TranslateSeam). No outcome is written with both.
   env.AE?.writeDataPoint({
     blobs: mark ? [platform, outcome, client, mark] : [platform, outcome, client],
     doubles: double2 === undefined ? [1] : [1, double2],

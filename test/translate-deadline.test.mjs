@@ -165,14 +165,18 @@ test('A LOST RACE IS NOT RESPONSE-CACHED, so the next reader gets the translatio
 
 test('A MODEL THAT DECLINES IS FINAL, NOT PENDING — it must not defeat the cache forever', async () => {
   /**
-   * WHY THE RACE USES A SENTINEL rather than testing the result for null. Null is not "late", it is
-   * "never": a misdetected post, or a string this model will not translate. Reporting that as pending
-   * would suppress the response cache on every single unfurl of that post, permanently, in service of
-   * a translation that is never coming.
+   * WHY A DECLINE HAS ITS OWN ANSWER. It is not "late", it is "never": a string this model will not
+   * translate comes back as the author wrote it, and will again. Reporting that as pending would suppress
+   * the response cache on every single unfurl of that post, permanently, in service of a translation that
+   * is never coming.
+   *
+   * REWRITTEN 2026-12-23. The decline here used to be an EMPTY reply, and it is now the input handed back.
+   * Empty is a model that gave us nothing, which the next ask may well get past, so it is no longer final
+   * (translate.ts DECLINED). translate-late.test.mjs has that half: "AN EMPTY ANSWER DOES NOT PIN IT EITHER".
    */
   const r2 = fakeR2()
   let calls = 0
-  const declines = async () => { calls++; return { response: '' } }
+  const declines = async () => { calls++; return { response: JA } }
   const d = deps()
   const { ctx } = trackingCtx()
 

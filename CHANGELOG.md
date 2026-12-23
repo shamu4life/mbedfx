@@ -228,6 +228,36 @@ Nobody else has anything to do.
 
 ### Fixed
 
+- **More foreign posts should be translated on the first paste.** Google's translator refuses about a
+  third of mbedfx.app's requests (420 of 1347 in the four weeks to 2026-12-23), and the Workers AI
+  model behind it took a median of 13 seconds to answer, because it reasoned before replying. The card
+  waits 1.5 seconds. So when Google refused, the first paste kept the original language, and Discord
+  doesn't redraw a card it has already posted. The model is now told not to reason
+  (`enable_thinking: false`). In a test of 11 posts in eight languages it answered in 0.7 to 2.6
+  seconds, and one reader found the translations no worse. That test went through Cloudflare's REST API,
+  not the Worker, and ran each post once.
+- **A card uses a translation as soon as there is one.** It used to wait for the copy going into storage
+  as well. A card that is still waiting also checks storage four times a second, and once more just
+  before it gives up, so the second document Discord fetches can use the answer the first one started.
+  The wait is still capped at 1.5 seconds. Two other waits are gone: a refused request no longer follows
+  Google's redirect, and Google isn't asked a second time once it has refused.
+- **Fewer translations should come back empty.** For about one refused post in five nothing was stored at
+  all, because the model spent its whole token limit reasoning or returned an error, and the next paste
+  had to start over. None of the 11 test posts came back empty with reasoning off, against 2 with it on.
+  `translate_none` counts what's left.
+- **An empty or failed translation can't pin the untranslated card.** One that came back in time was
+  cached with the card for 15 minutes. Now the card isn't cached, so the next paste tries again, and a
+  post with more than four pictures keeps the card whose second document can still bring the translation.
+  `/_api/v1` answers `pending: true` for such a post, and for one that fails every time it keeps
+  answering that. `docs/API.md` and `openapi.json` used to say `pending` always clears.
+- **`translate_pending` says which render lost.** It counted the page head and the document behind it as
+  two losses, and English posts as losses too, so it read about half when 20% to 27% of first pastes
+  were untranslated. Translation rows now carry `head`, `activity` or `card` in `blob4`,
+  `translate_pending_en` takes the English posts back out, and `docs/METRICS.md` has the query for the
+  real rate.
+- **The queries in `docs/METRICS.md` run again.** Analytics Engine began rejecting
+  `_sample_interval * (condition)`, which 8 of them used. They use `sumIf` now, and all 20 were run
+  against the live dataset.
 - **`yt-pool` no longer calls a working YouTube account walled because of one video.** YouTube walls
   some 18+ videos for a signed-in account one video at a time, and which ones changes. The first probe
   on mbedfx.app (2026-12-06) asked for one video, got nothing, and reported `walled`, while the same
