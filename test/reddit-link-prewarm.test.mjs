@@ -6,7 +6,7 @@ import { liveFetchPost } from '../src/worker.ts'
 /**
  * ITS OWN FILE ON PURPOSE: the prewarm is bounded by SPECULATIVE_MUX_CAP on the module-level muxInflight map,
  * and test/reddit-link.test.mjs parks never-answering muxes there, which would cap this one out before it ran
- * (the same reason card-promise.test.mjs runs its T0 test first). Node runs each file in its own process.
+ * (the same reason card-promise.test.mjs runs its early-dispatch test first). Node runs each file in its own process.
  */
 
 const slow = (ms, value) => new Promise(r => setTimeout(() => r(value), ms))

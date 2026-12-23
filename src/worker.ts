@@ -394,7 +394,8 @@ function startMuxEarly(ref: PostRef, env: Env, ctx: ExecutionContext): void {
  *
  * FOR POST_TTL, the 900 s a card that loaded is kept, so a wrong "no" lasts no longer than a stale "yes". A
  * day would be safe for `/credentials` and wrong for a link pasted seconds after its upload, if oEmbed is
- * ever late to a new video (not measured). Expiry costs one keyless GET and one Innertube ask.
+ * ever late to a new video. It was not on 2026-12-23 for 17 uploads between 9 and 72 minutes old; younger
+ * ones are not measured. Expiry costs one keyless GET and one Innertube ask.
  *
  * NOT IN R2, where the give-up marks live: the key is whatever a scanner asks for, and an R2 object would
  * stay for the bucket's 60 days.
@@ -2211,7 +2212,7 @@ async function serveMuxed(
      * mux this isolate does not hold, the head render's isolate is almost certainly producing it
      * right now on the same one-vCPU container slot — a second yt-dlp there is the CPU that decides
      * whether either finishes in time. So poll the bucket first, and dispatch only if the poll
-     * expires (`video_dispatch`: rare, or the T0 dispatch is not reaching the proxy's isolate).
+     * expires (`video_dispatch`: rare, or the head's early dispatch is not reaching the proxy's isolate).
      * Bounded to yt + page: for every other platform and source this route is the only dispatcher.
      */
     if (!head && !held && ref.p === 'yt' && source.page) {
@@ -6380,8 +6381,9 @@ async function renderPostRoute(
    * post-cache gate above gave yt nothing: normalizeYouTube drew a card for any 11 characters, so settleMux
    * was going to dispatch for them anyway. That was true, and it is how `/credentials` became container
    * downloads carrying the YT_ACCOUNTS jar. The yt arm of liveFetchPost now returns no Post for an id YouTube
-   * says does not exist, so the wait buys something, and it is the length of one oEmbed call (0.15 s
-   * residentially, not measured from production) rather than the ~1.7 s of getPost that T0 was built to save.
+   * says does not exist, so the wait buys something, and it is the length of one oEmbed call rather than the ~1.7 s of getPost
+   * that T0 was built to save. From production its refusals take 26 to 167 ms; a 200 cannot be timed there,
+   * because the analytics do not tell it from an Innertube 200 (0.15 s residentially).
    * Any answer but "no such video", a failure included, starts it.
    */
   const early = pre && ref.p === 'yt' ? startNow : undefined
