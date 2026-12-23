@@ -110,13 +110,61 @@ export { uploadDateFrom } from '../uploaddate.ts'
  * This is the gate on the container call for the date (worker.ts): it costs nothing extra (oembed
  * already ran), it is a CONTENT assertion rather than a status check, and it SURVIVES the post cache
  * because it is derived from the cached Post. It is strictly stronger than the post-cache-hit gate the
- * yt mux prewarm uses, which is weak on this platform precisely because normalizeYouTube never returns
- * null — `GET /shorts/<any 11 legal chars>` produces a post-cache entry on request #1.
+ * yt mux prewarm uses, which is weaker on this platform because normalizeYouTube never returns null: an
+ * id YouTube refused to answer about still produces a post-cache entry on request #1. One it denied does
+ * not (oembedSaysGone below).
  */
 export function youtubeVouched(post: Post): boolean {
   const p = (post as { ref?: { p?: string } } | undefined)?.ref?.p
   const url = (post as { author?: { url?: unknown } } | undefined)?.author?.url
   return p === 'yt' && typeof url === 'string' && url !== YT_FALLBACK_AUTHOR_URL
+}
+
+/** Could YouTube have issued this id? False is certain, true is only possible. See oembedSaysGone. */
+export const mintable = (id: string): boolean => /[AEIMQUYcgkosw048]$/.test(id)
+
+/**
+ * DOES THIS oEmbed ANSWER SAY THERE IS NO SUCH VIDEO? Only YouTube saying so counts; everything else is
+ * "not known", which renders and muxes exactly as it did before this existed.
+ *
+ * WHY IT EXISTS, measured on production 2026-12-23. A bare 11-character path is read as a YouTube id (the
+ * youtu.be shape), and secret scanners ask for `/credentials`, `/configprops`, `/requestlogs`,
+ * `/Jenkinsfile` and `/vault-token`. normalizeYouTube draws a card for any id, so each of those became
+ * container muxes, alarm retries until the give-up, and the YT_ACCOUNTS jar sent on every one.
+ *
+ * WHAT oEmbed ANSWERS. Measured 2026-12-23 from a residential address on 134 ids: yt-dlp's own test list
+ * (private, age-restricted, embedding off, region-locked, removed, live), every id in this repo's
+ * fixtures and tests, the five words above and three controls. Innertube was asked about each as well.
+ *
+ *   200  a video, age-restricted ones included      Innertube had its details every time
+ *   401  "Unauthorized"  embedding disabled         Innertube had its details
+ *   403  "Forbidden"     private, or removed for    Innertube: LOGIN_REQUIRED or ERROR. Not proof of
+ *                        breaking YouTube's terms   anything, so it is treated as "not known"
+ *   404  "Not Found"     deleted, or never existed  Innertube: ERROR and no details, every time
+ *   400  "Bad Request"   an id that cannot exist    the same, and none of them is `mintable` (below)
+ *
+ * PRODUCTION'S EGRESS GETS THE SAME ANSWERS, bodies included. /_stock was asked about the five words that
+ * day, and the subrequest analytics (workersSubrequestsAdaptiveGroups, which carries size and status)
+ * logged 400s and 404s for that minute. Over the 14 days to 2026-12-23, in seven colos, every 404 from
+ * www.youtube.com was 9 bytes, every 400 was 11, every 401 was 12 and every 403 was 9: the lengths of the
+ * four bodies above. They came back in 26 to 167 ms. No HTML 404 and no 429 appeared in that time.
+ *
+ * THE BODY AND THE TYPE ARE CHECKED, not the status alone. A path Google does not serve answers 404 with
+ * an HTML page, so on a status-only rule the day /oembed moves is the day every YouTube card goes blank.
+ *
+ * A 400 NEEDS THE ID TO BE IMPOSSIBLE TOO, because it is also what every id would get if YouTube changed
+ * the request format. An id is 64 bits written as 11 base64url characters (66 bits), so the last
+ * character carries four and only 16 values occur. All 84 ids YouTube did not deny obey it.
+ *
+ * AND THE 16 VALUES ARE NEVER USED ALONE, though they would answer `/vault-token` with no request. YouTube
+ * used to redirect an impossible id to the real one beside it (yt-dlp keeps a test for it, DJztXj2GPfl to
+ * DJztXj2GPfk). It did not on 2026-12-23, but that is YouTube's to change, so YouTube is asked.
+ */
+export function oembedSaysGone(id: string, status: number, contentType: string, body: string): boolean {
+  if (!contentType.includes('json')) return false
+  const said = body.trim()
+  if (status === 404) return said === 'Not Found'
+  return status === 400 && said === 'Bad Request' && !mintable(id)
 }
 
 /**

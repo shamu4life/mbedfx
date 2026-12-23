@@ -180,8 +180,9 @@ export const MUX_TOTAL_HORIZON_MS =
  * SO (1.15.0): the head stands the stock player down when a mux it can VOUCH for is in flight and
  * keeps the activity link; the yt activity document answers at the floor and KEEPS the video
  * attachment (`card_promised`); /_media waits for the mux and Discord waits ~9s for /_media. The mux
- * is dispatched at T0. Conversion = the share of promised videos whose mux lands inside that window:
- * `video_ok / card_promised` in the counters, readable within an hour of any deploy with no paste.
+ * is dispatched as soon as oEmbed has answered (at T0 until 2026-12-23). Conversion = the share of
+ * promised videos whose mux lands inside that window: `video_ok / card_promised` in the counters,
+ * readable within an hour of any deploy with no paste.
  *
  * THE VOUCH IS THE SAFETY VALVE. A promise that cannot be kept is frozen in Discord's message forever
  * (it re-crawls successful cards, never failed ones), so a promise is made only when the duration is
@@ -195,7 +196,7 @@ export const MUX_TOTAL_HORIZON_MS =
  * `card_promised` rows (double2 = duration) against `video_ok` say longer videos convert too.
  *
  * YT_PROMISE = false is the rollback: it restores the 1500ms head wait, the 4000ms document wait and
- * the stock gate in one build, and keeps every counter and the T0 dispatch so the instrument
+ * the stock gate in one build, and keeps every counter and the early dispatch so the instrument
  * survives the retreat. It heals nothing already pasted.
  *
  * KEPT AS A MASTER SWITCH since the var became opt-in (2026-11-25), and it still has a job the var

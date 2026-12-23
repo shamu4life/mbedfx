@@ -466,7 +466,7 @@ export type Outcome2 =
    *                  3 = already in R2, 0 = this isolate holds the mux, 1 = no mux here, polling for
    *                  another isolate's bytes. blob3 reads `human` for Discord's media proxy, which
    *                  wears a browser UA on purpose (src/classify.ts).
-   *   video_dispatch the poll expired and this isolate started its own mux. Rare, or the T0 dispatch
+   *   video_dispatch the poll expired and this isolate started its own mux. Rare, or the early dispatch
    *                  is not reaching the isolate the proxy lands on.
    *   video_ok       the bytes were served. double2 is the wall clock the client waited, in ms —
    *                  the number Discord's ~10s per-card budget is spent on.

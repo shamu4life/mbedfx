@@ -89,14 +89,16 @@ export class MuxRunner extends DurableObject<Env> {
       return
     }
     const attempt = (await this.ctx.storage.get<number>(ATTEMPT)) ?? 0
-    let done = false
+    // 'gone' ends the job as finished: YouTube confirms there is no video to make (see runMuxJob).
+    let done: boolean | 'gone' = false
     let threw = false
     try {
       done = await runMuxJob(this.env, job)
     } catch {
-      // A throw here is our own bug or a binding that vanished; either way it is not evidence about
-      // the video, and it is handled exactly like a failed mux — see the docstring. It is remembered
-      // only so a final throw leaves no give-up mark (see recordMuxGiveUp).
+      // A throw here is our own bug, a binding that vanished, or runMuxJob declining to mux an id YouTube
+      // denied without confirmation; none of them is evidence about the video, and each is handled
+      // exactly like a failed mux — see the docstring. It is remembered only so a final throw leaves no
+      // give-up mark (see recordMuxGiveUp).
       done = false
       threw = true
     }

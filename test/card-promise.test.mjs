@@ -142,22 +142,36 @@ test('promisable(): a known duration under the ceiling, never live, never blind'
   assert.equal(promisable(null, ON), false)
 })
 
-test('THE MUX IS DISPATCHED AT T0, BEFORE THE POST FETCH RETURNS — every second before the first byte is a point of conversion', async () => {
-  // getPost costs ~1.7s at the production median (Innertube's race), and the mux used to start after
-  // it. The video id is in the url and normalizeYouTube never fails, so the prewarm gate that
-  // required a post-cache hit bought yt nothing but the overlap it forbade.
+test('THE MUX IS DISPATCHED AS SOON AS YOUTUBE HAS NOT DENIED THE ID, BEFORE THE POST FETCH RETURNS — every second before the first byte is a point of conversion', async () => {
+  // getPost costs ~1.7s at the production median (Innertube's race), and the mux used to start after it.
+  //
+  // REWRITTEN 2026-12-23. This pinned a dispatch at T0, before anything had been asked, on the grounds that
+  // normalizeYouTube never fails and so the wait bought nothing. It bought scanners a jarred download of
+  // `/credentials`. The fetcher now reports the moment oEmbed has answered without saying "no such video"
+  // (FetchReport.onNotGone), and that is when the mux starts: still far ahead of the fetch returning, which
+  // is what this test is for. The "never" half is test/youtube-gone.test.mjs, through the real fetcher.
   //
   // FIRST IN THIS FILE, deliberately: the prewarm is also bounded by SPECULATIVE_MUX_CAP on the
   // module-level muxInflight map, and every later test parks a never-answering mux in it.
   const resolver = countingResolver()
   const ref = ytRef('promise0012')
+  let askedAt = 0
   let fetchReturnedAt = 0
+  const wait = ms => new Promise(res => setTimeout(res, ms))
   const deps = {
     ...depsFor(ytPost),
-    fetchPost: async r => { await new Promise(res => setTimeout(res, 300)); fetchReturnedAt = Date.now(); return ytPost(r) },
+    fetchPost: async (r, _env, _client, report) => {
+      await wait(50)
+      askedAt = Date.now()
+      report.onNotGone()
+      await wait(300)
+      fetchReturnedAt = Date.now()
+      return ytPost(r)
+    },
   }
   await handle(bot(headUrl(ref)), envWith({ resolver }), retainingCtx(), deps)
   assert.ok(resolver.calls.length >= 1, 'the container was asked')
+  assert.ok(resolver.calls[0] >= askedAt, 'and not before the fetcher said the id was not denied')
   assert.ok(resolver.calls[0] < fetchReturnedAt, `dispatched at ${resolver.calls[0] - fetchReturnedAt}ms relative to the fetch returning — must be before`)
 })
 

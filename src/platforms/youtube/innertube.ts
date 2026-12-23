@@ -280,17 +280,48 @@ export function parseInnertube(body: unknown): InnertubeMeta | null {
 }
 
 /**
- * Ask YouTube's player API about one video id. Null on ANY failure — a throw, a timeout, a non-2xx,
- * a body that does not parse, or a body carrying nothing we can use.
+ * DOES THIS ANSWER SAY WHETHER THE VIDEO IS THERE? true, false, or undefined for an answer about something
+ * else. It exists for one reader, fetchYouTube, deciding how far to believe an oEmbed "Not Found".
+ *
+ * `ERROR` WITH NOTHING BESIDE IT IS THE ONLY NO. Measured 2026-12-23 from a residential address on 50 ids
+ * oEmbed denied and by review on 10 more: every one was `ERROR` with no `videoDetails` and no microformat.
+ * Production is INFERRED to get that answer, from sizes, since the analytics carry no body: /_stock asked
+ * about three of the scanner words four times that day, and the two clients' answers averaged 1834 to 1835
+ * bytes each time, as the residential pair (2361 and 1308) does. A fourth word did not match (vault-token,
+ * 2083 against 1586). Nothing rests on it: without an ERROR a denied id is still refused, only not remembered.
+ * The bot wall this egress meets on an ordinary video is `LOGIN_REQUIRED`, also with neither, and that is
+ * the difference parseInnertube's null throws away. `ERROR` is not a no on its own: a video removed for
+ * breaking YouTube's terms answers it as well (and oEmbed 403 rather than 404).
+ *
+ * ANY SIGN OF THE VIDEO IS A YES, a bare `isLive` included. parseInnertube calls that a miss on purpose, so
+ * that the second client is still asked, but a broadcast YouTube describes as live is certainly there.
+ */
+export function innertubeKnows(body: unknown): boolean | undefined {
+  const d = obj(body)
+  const details = obj(d?.videoDetails)
+  if (str(details?.videoId) || details?.isLive === true || obj(obj(d?.microformat)?.playerMicroformatRenderer)) return true
+  return str(obj(d?.playabilityStatus)?.status) === 'ERROR' ? false : undefined
+}
+
+/** The card's fields alone, for the callers that have no question about existence. */
+export async function fetchInnertube(id: string, fetchImpl: typeof fetch = fetch): Promise<InnertubeMeta | null> {
+  return (await askInnertube(id, fetchImpl)).meta
+}
+
+/**
+ * Ask YouTube's player API about one video id. `meta` is null on ANY failure — a throw, a timeout, a
+ * non-2xx, a body that does not parse, or a body carrying nothing we can use. `exists` is innertubeKnows
+ * over both clients: a yes from either wins, and one client's no outlives the other's wall.
  *
  * TOTAL BY CONSTRUCTION, because the caller is on the render path and a YouTube link must always
  * produce a card. Every failure here degrades to exactly the behaviour that shipped before this file
  * existed; none of them can fail the fetch that owns the title.
  */
-export async function fetchInnertube(
+export async function askInnertube(
   id: string,
   fetchImpl: typeof fetch = fetch,
-): Promise<InnertubeMeta | null> {
+): Promise<{ meta: InnertubeMeta | null; exists: boolean | undefined }> {
+  let exists: boolean | undefined
   // SEQUENTIAL, NOT PARALLEL. The second client is only worth a round trip when the first produced
   // nothing, and firing both every time would double this endpoint's traffic to buy nothing on the
   // ~half of requests that already succeed. The shared deadline below is what bounds the pair.
@@ -321,13 +352,16 @@ export async function fetchInnertube(
         signal: AbortSignal.timeout(left),
       })
       if (!res.ok) continue
-      const got = parseInnertube(await res.json())
-      if (got) return got
+      const body = await res.json()
+      const got = parseInnertube(body)
+      if (got) return { meta: got, exists: true }
+      const knows = innertubeKnows(body)
+      if (knows !== undefined) exists = exists || knows
     } catch {
       // A throw on one client says nothing about the next: the whole reason there IS a next is that
       // they are refused independently. Fall through rather than giving up here.
       continue
     }
   }
-  return null
+  return { meta: null, exists }
 }

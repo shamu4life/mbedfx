@@ -212,7 +212,12 @@ test('THE ALARM NEVER CLAIMS — a Durable Object must not call itself from its 
   const resolver = countingResolver()
   const runner = runnerAnswering(false)
   const ref = ytRef('claim000003')
-  await runMuxJob(envWith({ resolver, runner }), { key: `mux/${refKey(ref)}/0`, slotKey: refKey(ref), source: { page: `https://www.youtube.com/watch?v=${ref.id}` } })
+  // Stubbed since 2026-12-23: the alarm asks YouTube whether the video exists before it muxes (runMuxJob),
+  // and without this the test asked the real one, which denies this made-up id.
+  const restore = stubYouTube(null)
+  try {
+    await runMuxJob(envWith({ resolver, runner }), { key: `mux/${refKey(ref)}/0`, slotKey: refKey(ref), source: { page: `https://www.youtube.com/watch?v=${ref.id}` } })
+  } finally { restore() }
   assert.equal(resolver.calls.length, 1, 'the alarm attempt runs the mux')
   assert.ok(!runner.calls.includes('claim'), 'and never asks the object it is running inside')
 })

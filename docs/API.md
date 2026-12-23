@@ -468,7 +468,8 @@ That column records where a link came from. Routing never reads it.
   ids give the same `["x","ig"]`. The id was changed anyway, because a published example that 404s
   sends a reader debugging a problem that isn't there.
 - The ones that do work carry their own shape, and each is resolved with the hop a pasted link gets:
-  `youtu.be/dQw4w9WgXcQ` (an 11-character segment is a YouTube id outright),
+  `youtu.be/dQw4w9WgXcQ` (an 11-character segment is a YouTube id outright, and one YouTube says has
+  no video answers `fetch_fail`),
   `tiktok.com/t/ZTSw2mYwR`, `reddit.com/r/{sub}/s/{code}`, and Meta's `/share/…` codes.
 - `pin.it/{code}` sent whole is one of the bare ones: `?url=https://pin.it/{code}` loses its host,
   becomes `/{code}`, and gets the `["x","ig"]` chooser. Send `?url=/pin.it/{code}` instead, with the
@@ -578,24 +579,28 @@ The three activity-document budgets race in one `Promise.all`, so that response 
 of them plus its own serialisation, not at their sum. Both YouTube arms are 4000 ms, so YouTube's
 activity document ends at about 4 s plus serialisation.
 
-The upstream fetch is unbounded on fourteen of the seventeen platforms, and since 1.11.0 it can be
+The upstream fetch is unbounded on thirteen of the seventeen platforms, and since 1.11.0 it can be
 two requests rather than one. `askTwice` (`src/fetchretry.ts`) asks a second time when the first was
 refused with 408, 425, 429 or a 5xx, or threw, which is the shape of a Cloudflare-egress refusal
 rather than of a verdict. Every other status is an answer about the post, 404, 403 and 410 included,
-so a dead link still costs exactly one request. 1.12.0 widened the retry to the YouTube oembed leg,
+so a dead link still costs exactly one request, except on YouTube, where a 404 that nothing else
+confirms is asked once more (see below). 1.12.0 widened the retry to the YouTube oembed leg,
 where a single refusal costs the vouch and leaves the card without a date, and to both Threads
 fetches, which the retry lint could not see because they are `fetch(…).then(…)` inside a
 `Promise.all`.
 
-Several calls in `src/` set an `AbortSignal`, and none of them changes that count, because each
-bounds one optional leg rather than the post fetch. `fetchInnertube`
+Several calls in `src/` set an `AbortSignal`. YouTube's pair bounds its whole post fetch, and every
+other one bounds an optional leg, so only YouTube is missing from that count. `fetchInnertube`
 (`src/platforms/youtube/innertube.ts`) caps its YouTube player-API request at
 `INNERTUBE_TIMEOUT_MS`, 2500 ms shared across the two clients it tries in turn. A metadata answer
 arriving after the card is drawn has nobody to take it, and releasing the connection is better than
-leaving it holding the isolate. That bounds one leg, not the fetch: `fetchYouTube`
-(`src/platforms/youtube/fetch.ts`) races Innertube against the oembed call in one `Promise.all`,
-oembed carries no signal, and the Innertube arm is total, so a timeout there returns null and the
-card is built without the date.
+leaving it holding the isolate. `fetchYouTube`
+(`src/platforms/youtube/fetch.ts`) races Innertube against the oembed call in one `Promise.all`, and
+the Innertube arm is total, so a timeout there returns null and the card is built without the date.
+The oembed call has 4500 ms (`OEMBED_ASK_MS`, since 2026-12-23). Past it the answer comes without the
+video's own title and author, with `pending: true`, and isn't cached. When oembed says the id has no
+video and Innertube gave no answer about it, oembed is asked again with 1000 ms (`OEMBED_RECHECK_MS`)
+or whatever is left of the 4500, so a YouTube fetch ends within 4.5 s.
 
 `src/platforms/reddit/fetch.ts` bounds four optional legs: the GIF size read
 (`GIF_HEAD_TIMEOUT_MS`, 1000 ms), the caption sources (`CAPTION_BUDGET_MS`, 2000 ms), the archive
@@ -609,7 +614,7 @@ HTTP-triggered Worker ([Workers limits](https://developers.cloudflare.com/worker
 "No limit … as long as the client remains connected"). Only CPU time is capped, and this endpoint
 spends almost none.
 
-Dailymotion and Streamable are the two exceptions, because their "upstream fetch" is a `yt-dlp`
+Dailymotion and Streamable are the other two exceptions, because their "upstream fetch" is a `yt-dlp`
 extract inside our own container rather than a request to the site. Imgur was a third until
 2026-08-16, when its own JSON API took that job (`fetchImgur`, `src/platforms/imgur/fetch.ts`). The
 container is still its fallback, so the bound below still applies to it. That call is bounded
@@ -676,6 +681,8 @@ half-answer out of any cache in between.
   poster or gallery slides (`media` is empty for now), or Reddit's stripped render (no body, author
   or counts), which a link without the post's own subreddit gets when the second ask, under that
   subreddit, failed. Nothing of that answer is cached, so a re-request asks again.
+- `pending: true` on a YouTube post can mean YouTube took too long to name the video. The title is then
+  "YouTube video" and the author "YouTube", and a re-request asks again.
 
 Neither is an error, and an answer that ignores them is still correct. `muxing` clears on its own.
 `pending` does when a translation is still being written. Otherwise only a new request can clear it,
@@ -733,7 +740,8 @@ Until 2026-08-04 (`3a2406f`) both were absent on `no_url`, `unparseable` and `me
 `candidates` appears on `ambiguous` and nowhere else.
 
 No failure is cached, not even `private`: accounts go public, gates lift, and a deleted post can
-come back as somebody's repost.
+come back as somebody's repost. There is one thing mbedfx remembers instead of asking again. Once
+YouTube has confirmed that an id has no video, that id answers `fetch_fail` for the next 15 minutes.
 
 #### A TikTok `/t/{code}` answers what it renders
 

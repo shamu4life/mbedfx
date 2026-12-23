@@ -245,8 +245,8 @@ test('THE SECURITY PIN: an UNVOUCHED post costs ZERO container calls and renders
   /**
    * The sibling of facebook-meta's "PREWARM SCOPE: an unknown, never-fetched ref costs ZERO container
    * muxes". The post-cache gate the yt mux prewarm uses is WEAK on this platform — normalizeYouTube
-   * never returns null, so `GET /shorts/<any 11 legal chars>` earns a post-cache entry on request #1.
-   * oembed answering for the id is the cheap, strictly stronger check, and it is free: oembed already ran.
+   * never returns null, so an id YouTube would not answer about earns a post-cache entry on request #1.
+   * (One it DENIES has had no Post since 2026-12-23, test/youtube-gone.test.mjs.) oembed answering for the id is the cheap, strictly stronger check, and it is free: oembed already ran.
    */
   const ref = ytRef('9bZkp7q19f0')
   const { seen, binding } = fakeResolver()

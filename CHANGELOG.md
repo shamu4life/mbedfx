@@ -228,6 +228,19 @@ Nobody else has anything to do.
 
 ### Fixed
 
+- **Paths like `/credentials` no longer start YouTube downloads.** An 11-character path is read as a
+  YouTube id, the way `youtu.be` links are. On 2026-12-23 something that looks like a secret scanner
+  asked mbedfx.app for `/credentials`, `/configprops` and `/requestlogs`, and each one sent the
+  container to download a video that doesn't exist, several times, with the `YT_ACCOUNTS` cookies
+  attached. For a link it has no recent card for, mbedfx now asks YouTube's oEmbed before it starts
+  a download. When YouTube says there is no such video, the link gets the usual "Couldn't load this
+  YouTube post" card. So does a deleted video, except some that YouTube took down itself: those
+  answer the way a private video does and still draw a card. Once YouTube's player API agrees, or if
+  the id is one YouTube could never issue, new links to it aren't checked again for 15 minutes in
+  that Cloudflare location. An unclear answer changes nothing. If oEmbed is slow, the download
+  starts after 2.5 seconds without it, and the card waits up to 4.5 for the title. A card that still
+  has none isn't cached, so the next paste can get it. Files mbedfx has already stored keep playing
+  in the messages they were pasted in, even after YouTube deletes the video.
 - **More foreign posts should be translated on the first paste.** Google's translator refuses about a
   third of mbedfx.app's requests (420 of 1347 in the four weeks to 2026-12-23), and the Workers AI
   model behind it took a median of 13 seconds to answer, because it reasoned before replying. The card

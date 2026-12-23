@@ -13,7 +13,7 @@ import { AGE_NOTE, normalizeYouTube, withAgeNote, ytWalled } from '../src/platfo
  * "🔞 Age-restricted on YouTube. Sign-in required, so no preview here." with no og:video. Through
  * production's own /_media route, `/_media/yt%3AG0sORVBL4kM/0` answered a 32-byte range request with
  * `ftyp mp42`, content-range `bytes 0-31/10740562`, and the movie header read 176.54 s with one video
- * and one sound track. So the jarred page mux (the T0 prewarm sends the jar on every yt dispatch) had
+ * and one sound track. So the jarred page mux (the early mux sends the jar on every yt dispatch) had
  * already played the video, and the card kept refusing it.
  *
  * THE CAUSE: normalizeYouTube gated on `age_limit > 0`, and yt-dlp sets age_limit from the video's

@@ -470,11 +470,9 @@ export type SmokeResult = {
  *   - a scheduled invocation is killed at 15 MINUTES of wall clock, and
  *   - "There is no set time limit on individual subrequests".
  *
- * EXACTLY ONE call in this repo's platform fetchers passes an AbortSignal — fetchInnertube, on one
- * leg of the YouTube fetch — and its sibling oembed leg does not. So on YouTube and on all sixteen
- * other platforms, an upstream that accepts a connection and then says nothing stalls its render for
- * as long as the invocation lives. (The blanket claim stood here until 2026-08-29 and the argument
- * survives it: one bounded leg out of seventeen platforms bounds nothing.) A serial
+ * YOUTUBE'S IS THE ONLY POST FETCH BOUNDED END TO END (both legs since 2026-12-23, fetchInnertube's alone
+ * before that). On most of the others an upstream that accepts a connection and then says nothing stalls
+ * its render for as long as the invocation lives, and one bounded platform bounds no list. A serial
  * list with no per-check bound therefore has NO bound at all: ONE hung upstream can consume the
  * whole invocation, the runtime kills it part-way down the list, and every check after the hang goes
  * uncounted — which docs/METRICS.md says reads exactly like "the cron is not running". A monitor
