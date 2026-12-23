@@ -141,6 +141,20 @@ test('A TRANSLATION THAT LOST THE HEAD\'S RACE KEEPS TODAY\'S CARD, so the activ
   assert.equal(ai.calls, 1, 'the document and the second paste read R2; only the first head asked the model')
 })
 
+test('NOR DOES IT DRAW THE GALLERY CARD WHEN THE MODEL CAME BACK EMPTY — the document may still get an answer', async () => {
+  // Added 2026-12-23. An empty reply inside the budget counted as "nothing to translate", so the gallery card
+  // went out with the original in it and took the place of the document, which would have asked again.
+  let calls = 0
+  const ai = { async run() { return { response: ++calls === 1 ? '' : EN } } }
+  const env = envWith(ai)
+  const { ctx } = trackingCtx()
+  const d = { cache: fakeCache(), fetchPost: async ref => igSix(ref) }
+  const html = await (await handle(ask('/p/GaLPend00009'), env, ctx, d)).text()
+  assert.equal(scriptOf(html), null)
+  const doc = await documentFor(html, env, ctx, d)
+  assert.ok(String(doc.content).includes(EN), 'and it did')
+})
+
 test('A TRANSLATION THAT LANDED IN TIME GOES INTO THE GALLERY CARD', async () => {
   const env = envWith(model(0))
   const { ctx } = trackingCtx()

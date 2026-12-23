@@ -357,9 +357,21 @@ const FALLBACK_MODEL = '@cf/google/gemma-4-26b-a4b-it'
  * refused posts in those four weeks had nothing in R2 45 s after the ask: 46 had a call at its token cap,
  * the other 15 a call that errored. The next paste of such a post starts over, with Google first.
  *
- * WHAT IS NOT MEASURED: these prompts with the switch off. The bake-off above ran with reasoning on. If
- * translations read worse after this, that is the thing to put back, and the counters to watch are in
- * docs/METRICS.md ("Reading `translate_pending`").
+ * WITH THE SWITCH OFF, measured 2026-12-23 with these prompts and token caps through the Workers AI REST
+ * API, so NOT from this Worker: one run of each input each way, five at a time.
+ *
+ *     11 translations   off  0.69-2.64 s, median 1.17 s, 11-100 output tokens, none empty
+ *                       on   5.9-30.5 s, median 13.6 s, 306-1024 tokens, 2 hit the cap and came back empty
+ *      9 detections     off  0.37-2.59 s, median 0.46 s, 2 tokens, 9 right
+ *                       on   1.5-5.7 s, 86-153 tokens, 9 right
+ *
+ * The translations were Japanese (4), Korean, Chinese, Spanish, Portuguese, Arabic, Russian and Thai, with
+ * slang, emoji, line breaks and one long post among them. One reader compared them by hand and found them
+ * no worse without reasoning: idioms held, and so did the Korean question that granite dropped above. None
+ * of the 40 raw answers carried thinking markup. Eleven texts and one reader is a small sample.
+ *
+ * TURNING IT BACK ON NEEDS AN XLATE_GENERATION BUMP (src/worker.ts). Turning it off did not get one, and
+ * the note there says why; the other way round, the answers this wrote would outlive the change.
  */
 const NO_REASONING = { chat_template_kwargs: { enable_thinking: false } } as const
 
@@ -414,6 +426,25 @@ export async function translateToEnglish(
   text: string,
   source: string,
 ): Promise<string | null> {
+  const got = await askModel(ai, text, source)
+  return got === DECLINED ? null : got
+}
+
+/**
+ * THE ENGINE ANSWERED, AND THERE IS NO TRANSLATION TO HAVE: it gave the author's own words back. As against
+ * null, which is an engine that gave us nothing (an error, an empty reply, a shape we do not recognise, a
+ * refusal).
+ *
+ * THE CARD NEEDS OPPOSITE THINGS FROM THE TWO. A decline is final: the next ask gets the same words, so the
+ * card is response-cached as it stands. Nothing is worth asking about again, so the card must not be: read
+ * as final, a model that answers in a second and answers nothing would pin the original for RESP_TTL, and
+ * on a post with six pictures the gallery card would then replace the document that had a second chance.
+ */
+export const DECLINED: unique symbol = Symbol('nothing to translate')
+
+async function askModel(
+  ai: Translator | undefined, text: string, source: string,
+): Promise<string | typeof DECLINED | null> {
   if (!ai || typeof ai.run !== 'function') return null
   /**
    * URLS ARE STRIPPED BEFORE THE MODEL SEES THEM, not just before detection.
@@ -456,7 +487,7 @@ export async function translateToEnglish(
   const got = unwrap(answerOf(out))
   if (!got) return null
   // A "translation" identical to the input is the model declining, not a result worth a marker.
-  return got === input.trim() ? null : got
+  return got === input.trim() ? DECLINED : got
 }
 
 /** How the marker reads. Named once so the renderer and the tests cannot disagree about it. */
@@ -591,7 +622,7 @@ const GOOGLE = 'https://clients5.google.com/translate_a/t'
 /** A translation response is small; anything large is not one, and must not be read into memory. */
 const MAX_RESPONSE = 64 * 1024
 
-/** Google would not serve us (any status but 200), as against answering with nothing we can use (null). */
+/** Google did not answer (any status but 200, or no connection), as against answering with nothing usable (null). */
 const REFUSED = Symbol('google refused')
 
 /**
@@ -630,7 +661,7 @@ async function askGoogle(
     // round trip out of the reader's budget and one more hit on the page that says we ask too often.
     res = await fetch(url, { headers: { accept: 'application/json' }, redirect: 'manual' })
   } catch {
-    return null
+    return REFUSED
   }
   if (res.status !== 200) {
     void res.body?.cancel()
@@ -735,12 +766,15 @@ export async function detectLanguage(ai: Translator | undefined, text: string): 
 /**
  * The best translation available, and WHICH SOURCE GAVE IT — the caller counts that, because a silent
  * fall back to the weaker model is the failure mode this whole arrangement has to make visible.
+ *
+ * DECLINED and null are both "no translation", and the caller must not treat them alike. See DECLINED.
  */
 export async function translateBest(
   text: string,
   source: string,
   opts: { ai?: Translator; google?: boolean },
-): Promise<{ text: string; via: 'google' | 'ai'; lang: string } | null> {
+): Promise<{ text: string; via: 'google' | 'ai'; lang: string } | typeof DECLINED | null> {
+  if (!modelInput(text)) return null
   let refused = false
   if (opts.google !== false) {
     const g = await askGoogle(text, source)
@@ -749,6 +783,10 @@ export async function translateBest(
     // cache the negative and stop asking about this text forever.
     if (g && g !== REFUSED && g.lang === 'en') return { text: '', via: 'google', lang: 'en' }
     if (g && g !== REFUSED) return { text: g.text, via: 'google', lang: g.lang }
+    // GOOGLE ANSWERED WITHOUT A TRANSLATION AND THERE IS NOBODY ELSE TO ASK (no Workers AI: the Node
+    // adapter, or a deployment without the binding). Its answer to the same words will not change, so this
+    // is final; null here would render that post uncached for ever. A refusal is not an answer and stays null.
+    if (g === null && typeof opts.ai?.run !== 'function') return DECLINED
   }
   /**
    * NO MODEL FALLBACK WHEN WE DO NOT KNOW THE LANGUAGE, and this is the load-bearing half of the
@@ -784,9 +822,9 @@ export async function translateBest(
       if (g2 && g2.lang === 'en') return { text: '', via: 'google', lang: 'en' }
       if (g2) return { text: g2.text, via: 'google', lang: g2.lang }
     }
-    const a2 = await translateToEnglish(opts.ai, text, detected)
-    return a2 ? { text: a2, via: 'ai', lang: detected } : null
+    const a2 = await askModel(opts.ai, text, detected)
+    return typeof a2 === 'string' ? { text: a2, via: 'ai', lang: detected } : a2
   }
-  const a = await translateToEnglish(opts.ai, text, source)
-  return a ? { text: a, via: 'ai', lang: source } : null
+  const a = await askModel(opts.ai, text, source)
+  return typeof a === 'string' ? { text: a, via: 'ai', lang: source } : a
 }

@@ -283,17 +283,19 @@ export type Outcome2 =
    * two. So since that day `blob4` names the render (TranslateSeam), and the two rows below
    * count the other two cases. The document (`activity`) is what Discord draws a post with media from.
    *
-   * Since the same day it also counts a render whose model ERRORED inside the budget: that card goes out
-   * untranslated and uncached too.
+   * Since the same day it also counts a render whose engines gave NOTHING inside the budget (an error, an
+   * empty reply, a refusal with no model behind it): that card goes out untranslated and uncached too.
    */
   | 'translate_pending'
   /**
-   * `translate_pending_en`: a `translate_pending` that turned out to be English, so its card was missing
-   * nothing. Take it out of `translate_pending` on the same `blob4` before reading that as a loss.
+   * `translate_pending_en`: a `translate_pending` that turned out to have nothing to translate, because the
+   * post was English or the model gave the author's own words back. Its card was missing nothing, so take
+   * it out of `translate_pending` on the same `blob4` before reading that as a loss.
    *
-   * `translate_none`: the engines finished and there is no translation, because the model errored or answered
-   * with nothing usable. Nothing is stored, so the next paste asks again. Google was always tried first,
-   * unless it is switched off. Before it, a paste with no translation coming looked like one that was late.
+   * `translate_none`: an ENGINE CALL that came back with nothing: the model errored, replied with no text or
+   * in a shape we do not read, or Google refused and there is no model. Nothing is stored and the card is not
+   * cached, so the next paste asks again. Google was always tried first, unless it is switched off. It says
+   * nothing about the card: the document can write it and still be translated, from the head's answer.
    */
   | 'translate_pending_en' | 'translate_none'
   /**
@@ -738,6 +740,17 @@ export interface Env {
 }
 
 /**
+ * WHICH RENDER ASKED FOR A TRANSLATION, `blob4` on every `translate*` row since 2026-12-23 and empty on
+ * the older ones. `head` is the HTML head (any crawler), `activity` the document Discord draws a post with
+ * media from, `card` the converter preview and /_api/v1.
+ *
+ * It exists because one paste is a head and then a document, and for a post with media only the document's
+ * result is what the reader got: a head that lost its race in front of a document that found the answer in
+ * R2 is a translated card.
+ */
+export type TranslateSeam = 'head' | 'activity' | 'card'
+
+/**
  * Counters only. No URLs, no post IDs, no IPs, no verbatim user agents.
  *
  * The historically demonstrated way a fixer dies is not lawyers — it is logging.
@@ -755,17 +768,6 @@ export interface Env {
  * again, so treat the two as one decision: the honest version of "we have nothing to
  * leak" is "nothing here writes one, AND nothing under us is storing one either".
  */
-/**
- * WHICH RENDER ASKED FOR A TRANSLATION, `blob4` on every `translate*` row since 2026-12-23 and empty on
- * the older ones. `head` is the HTML head (any crawler), `activity` the document Discord draws a post with
- * media from, `card` the converter preview and /_api/v1.
- *
- * It exists because one paste is a head and then a document, and for a post with media only the document's
- * result is what the reader got: a head that lost its race in front of a document that found the answer in
- * R2 is a translated card.
- */
-export type TranslateSeam = 'head' | 'activity' | 'card'
-
 export function count(
   env: Env, platform: Platform | 'none', outcome: Outcome2, client: ClientClass, double2?: number,
   mark?: ProbeMark | TranslateSeam,

@@ -24,11 +24,10 @@ account for them:
 `toStartOfHour()` and `quantileExactWeighted()` all work; `toStartOfInterval(timestamp, INTERVAL 30
 MINUTE)` does not. If a query here comes back wrong, correct it.
 
-**`_sample_interval * (blob2 = '…')` stopped working** some time between 2026-08-29 and 2026-12-23. The
-SQL API answers HTTP 422, `cannot combine the Integer and Boolean types with the * operator`. Write
-`SUM(_sample_interval * (condition))` as `sumIf(_sample_interval, condition)`, which was checked against
-the live dataset. Only the two translation queries here have been converted, so the others need the same
-edit before they run.
+**Conditional sums are written `sumIf(_sample_interval, blob2 = '…')`.** They were
+`SUM(_sample_interval * (blob2 = '…'))` until 2026-12-23. Some time after 2026-08-29 the SQL API began
+to answer that form with HTTP 422, `cannot combine the Integer and Boolean types with the * operator`.
+Every query in this file was run against the live dataset after the change.
 
 ---
 
@@ -98,7 +97,7 @@ stricter, and it stays strict if Cloudflare changes which fields the record carr
 ## What the Worker writes
 
 ```ts
-// count(), src/analytics.ts. `mark` is set only by the account-pool probe's own reads.
+// count(), src/analytics.ts. `mark` is blob4: set on the account-pool probe's reads and the translate rows.
 env.AE?.writeDataPoint({ blobs: mark ? [platform, outcome, client, mark] : [platform, outcome, client], doubles: [1] })
 ```
 
@@ -581,9 +580,9 @@ Most of these mean nothing as absolute numbers, and several mislead when read al
 | `link_ok` / `link_fail` / `link_pending` | A Reddit link post's linked post, per render (`linkedFor`, `src/worker.ts`): its media went on the card, it came back empty, or it missed the render's budget. Either of the last two leaves the card uncached unless the linked post is behind a private or age wall, so the next render asks again. A composed card's `card_degraded` is counted under `rd`, beside its `ok`; its `card_promised` under the video's platform, beside `video_ok`. | each other; `link_pending` against `link_ok` is the share of first pastes that lose the video to the extra fetch |
 | `translated` / `translate_fallback` | Which engine served a translation, Google or Workers AI as the fallback. One row per engine answer, so one paste can write two. Since 2026-12-23 `blob4` says which render asked. | each other |
 | `smoke_ok` / `smoke_fail` | The scheduled self-check: did a known post on this platform still render a real card (and, on `yt` and `th`, one with a player in it)? Read per platform. | each other |
-| `translate_pending` | A render whose translation lost its deadline race or, since 2026-12-23, whose model errored inside it. That document went out untranslated and uncached, so every unfurl of that post re-runs the full render until the R2 entry lands. It counts renders, and a paste is two. | [its own section](#reading-translate_pending), split by `blob4` |
-| `translate_pending_en` | A `translate_pending` that turned out to be an English post, so nothing was missing from its card. Since 2026-12-23. | Subtract it from `translate_pending` on the same `blob4` |
-| `translate_none` | Every engine was asked and none gave a translation: the model errored, or answered with nothing usable. Nothing is stored, so the next paste asks again. Since 2026-12-23. | `translated` + `translate_fallback`. Before the model stopped reasoning first, 61 of about 290 refused posts ended this way |
+| `translate_pending` | A render whose translation lost its deadline race or, since 2026-12-23, whose engines gave nothing by then. That document went out untranslated and uncached, so every unfurl of that post re-runs the full render until the R2 entry lands. It counts renders, and a paste is two. | [its own section](#reading-translate_pending), split by `blob4` |
+| `translate_pending_en` | A `translate_pending` that turned out to have nothing to translate (the post was English, or the model gave the author's words back unchanged), so nothing was missing from its card. Since 2026-12-23. | Subtract it from `translate_pending` on the same `blob4` |
+| `translate_none` | An engine call that came back with nothing: the model errored, replied with no text or in a shape the code doesn't read, or Google refused and there is no model. Nothing is stored and the card isn't cached, so the next paste asks again. It counts calls and says nothing about the card. Since 2026-12-23. | `translated` + `translate_fallback`. Before the model stopped reasoning first, 61 of about 290 refused posts ended this way |
 
 ### `pool_unused` by platform
 
@@ -671,10 +670,13 @@ WHERE timestamp > NOW() - INTERVAL '7' DAY
 ```
 
 `untranslated / cold_posts` is roughly the share of first pastes that went out in the original
-language. It leaves out a document whose engines finished in time with nothing usable, because that
-card isn't waiting for anything: those rows are `translate_none` on `activity` with no
-`translate_pending` beside them. A model error inside the deadline writes both. `head` counts every
-crawler, so Telegram's cards are in `cold_posts` with no document behind them.
+language. `head` counts every crawler, so Telegram's cards are in `cold_posts` with no document behind
+them.
+
+Judge a card by `translate_pending` and leave `translate_none` for judging the engines. A document can
+pick up the head's answer from R2 while its own call is still running, and if that call then comes back
+with nothing, it writes `translate_none` on `activity` for a card that was translated. A document that
+goes out missing a translation always writes `translate_pending`.
 
 Whether Discord also draws a post without media from the document isn't settled here. `CLAUDE.md` says
 it uses the head for those, and the `v3` note in `src/render/discord.ts` says it prefers the document
@@ -686,15 +688,15 @@ They have an empty `blob4`, and this section used to say to divide all of them b
 `translate_fallback`, with a few percent as healthy. That share sat near half from October to
 December, and it mixed three cases. One refused paste wrote two rows. English posts wrote rows with
 nothing on the other side: 91 of them against 127 foreign ones in the four weeks to 2026-12-23. Pastes
-no engine answered wrote rows with nothing on the other side too. Don't compare the old share with the query above.
+no engine answered did the same. Don't compare the old share with the query above.
 
 The first-paste rate for those four weeks came from Cloudflare's own records instead: the Worker's
 requests to `clients5.google.com` (`workersSubrequestsAdaptiveGroups`), its model calls
 (`aiInferenceAdaptiveGroups`), and the times of the `xlate/` objects in R2, matched up by time.
 Between 20% and 27% of cold foreign posts went out untranslated. That is inferred from posts with no
 other translation request within a minute, and nobody looked at the cards. The upper figure counts 61
-refused posts that had nothing stored 45 s later, so their language isn't known. By week, Google refused 41%, 30%, 12% and 43% of first
-asks.
+refused posts that had nothing stored 45 s later, so their language isn't known. By week, Google
+refused 41%, 30%, 12% and 43% of first asks.
 
 The R2 writes were fine throughout. 2,592 answers were in the bucket, back to 2026-10-24, all under
 the current generation.
@@ -728,8 +730,8 @@ have reported perfect health for the whole week Facebook was down.
 
 ```sql
 SELECT blob1 AS platform,
-       SUM(_sample_interval * (blob2 = 'smoke_ok'))   AS ok,
-       SUM(_sample_interval * (blob2 = 'smoke_fail')) AS fail
+       sumIf(_sample_interval, blob2 = 'smoke_ok')   AS ok,
+       sumIf(_sample_interval, blob2 = 'smoke_fail') AS fail
 FROM mbedfx_counters
 WHERE timestamp > NOW() - INTERVAL '24' HOUR
   AND blob2 IN ('smoke_ok', 'smoke_fail')
@@ -1009,10 +1011,10 @@ A platform can also be missing because it fell below the `LIMIT 200` cut.
 
 ```sql
 SELECT blob1 AS platform,
-       SUM(_sample_interval * (blob2 = 'ok')) AS ok,
-       SUM(_sample_interval * (blob2 = 'assert_fail')) AS assert_fail,
-       SUM(_sample_interval * (blob2 = 'meta_timeout')) AS meta_timeout,
-       SUM(_sample_interval * (blob2 = 'fetch_fail')) AS fetch_fail
+       sumIf(_sample_interval, blob2 = 'ok') AS ok,
+       sumIf(_sample_interval, blob2 = 'assert_fail') AS assert_fail,
+       sumIf(_sample_interval, blob2 = 'meta_timeout') AS meta_timeout,
+       sumIf(_sample_interval, blob2 = 'fetch_fail') AS fetch_fail
 FROM mbedfx_counters
 WHERE timestamp > NOW() - INTERVAL '1' DAY
 GROUP BY platform
@@ -1036,27 +1038,23 @@ Run after filling a secret.
 ```sql
 SELECT blob1 AS platform,
        blob4 = 'pool_probe' AS probe,
-       SUM(_sample_interval * (blob2 = 'pool_unused')) AS pool_unused,
-       SUM(_sample_interval * (blob2 = 'age_restricted')) AS age_restricted,
-       SUM(_sample_interval * (blob2 = 'private')) AS private,
-       SUM(_sample_interval * (blob2 = 'reel_age_gated')) AS reel_age_gated,
-       SUM(_sample_interval * (blob2 = 'login_recovered')) AS login_recovered,
-       SUM(_sample_interval * (blob2 = 'login_dead')) AS login_dead,
-       SUM(_sample_interval * (blob2 = 'login_miss')) AS login_miss,
-       SUM(_sample_interval * (blob2 = 'login_capped')) AS login_capped,
-       SUM(_sample_interval * (blob2 = 'login_late')) AS login_late,
-       SUM(_sample_interval * (blob2 = 'login_nojar')) AS login_nojar,
-       SUM(_sample_interval * (blob2 = 'login_withheld')) AS login_withheld,
-       SUM(_sample_interval * (blob2 = 'login_benched')) AS login_benched
+       sumIf(_sample_interval, blob2 = 'pool_unused') AS pool_unused,
+       sumIf(_sample_interval, blob2 = 'age_restricted') AS age_restricted,
+       sumIf(_sample_interval, blob2 = 'private') AS private,
+       sumIf(_sample_interval, blob2 = 'reel_age_gated') AS reel_age_gated,
+       sumIf(_sample_interval, blob2 = 'login_recovered') AS login_recovered,
+       sumIf(_sample_interval, blob2 = 'login_dead') AS login_dead,
+       sumIf(_sample_interval, blob2 = 'login_miss') AS login_miss,
+       sumIf(_sample_interval, blob2 = 'login_capped') AS login_capped,
+       sumIf(_sample_interval, blob2 = 'login_late') AS login_late,
+       sumIf(_sample_interval, blob2 = 'login_nojar') AS login_nojar,
+       sumIf(_sample_interval, blob2 = 'login_withheld') AS login_withheld,
+       sumIf(_sample_interval, blob2 = 'login_benched') AS login_benched
 FROM mbedfx_counters
 WHERE timestamp > NOW() - INTERVAL '7' DAY
   AND blob1 IN ('x', 'ig', 'yt')
 GROUP BY platform, probe
 ```
-
-Not yet run against the live dataset: the `probe` column and its `GROUP BY` were added on 2026-12-05
-with the probe, before it had written a point. If Analytics Engine refuses a comparison as a grouped
-column, group by `blob4` instead and read `pool_probe` against the empty string.
 
 `probe` = 1 is the account-pool probe's own reads, at most four a day per pool, and `probe` = 0 is
 readers. Read the readers' rows for how the pool is doing in use, and `/_health` for whether each
@@ -1092,13 +1090,13 @@ Emitted by the `count(env, 'ig', …)` calls in `src/worker.ts` that name `copyr
 them), `copyright_recovered` and `copyright_remux`.
 
 ```sql
-SELECT SUM(_sample_interval * (blob2 = 'copyright_gql')) AS gql,
-       SUM(_sample_interval * (blob2 = 'copyright_recovered')) AS feed,
-       SUM(_sample_interval * (blob2 = 'copyright_remux')) AS container,
-       SUM(_sample_interval * (blob2 = 'fullpage_recovered')) AS fullpage,
-       SUM(_sample_interval * (blob2 = 'graphql_recovered')) AS graphql,
-       SUM(_sample_interval * (blob2 = 'fetch_fail')) AS fetch_fail,
-       SUM(_sample_interval * (blob2 = 'ok')) AS ok
+SELECT sumIf(_sample_interval, blob2 = 'copyright_gql') AS gql,
+       sumIf(_sample_interval, blob2 = 'copyright_recovered') AS feed,
+       sumIf(_sample_interval, blob2 = 'copyright_remux') AS container,
+       sumIf(_sample_interval, blob2 = 'fullpage_recovered') AS fullpage,
+       sumIf(_sample_interval, blob2 = 'graphql_recovered') AS graphql,
+       sumIf(_sample_interval, blob2 = 'fetch_fail') AS fetch_fail,
+       sumIf(_sample_interval, blob2 = 'ok') AS ok
 FROM mbedfx_counters
 WHERE timestamp > NOW() - INTERVAL '7' DAY AND blob1 = 'ig'
 ```
@@ -1118,12 +1116,12 @@ Emitted by the Instagram arm of `liveFetchPost` (`src/worker.ts`), once per post
 and `gql_loggedout` exist since 2026-11-26, so a window reaching back past that day reads them as zero.
 
 ```sql
-SELECT SUM(_sample_interval * (blob2 = 'embed_ok')) AS embed,
-       SUM(_sample_interval * (blob2 = 'assert_fail')) AS assert_fail,
-       SUM(_sample_interval * (blob2 = 'graphql_recovered')) AS graphql,
-       SUM(_sample_interval * (blob2 = 'copyright_gql')) AS copyright_gql,
-       SUM(_sample_interval * (blob2 = 'gql_loggedout')) AS logged_out,
-       SUM(_sample_interval * (blob2 = 'fullpage_recovered')) AS fullpage
+SELECT sumIf(_sample_interval, blob2 = 'embed_ok') AS embed,
+       sumIf(_sample_interval, blob2 = 'assert_fail') AS assert_fail,
+       sumIf(_sample_interval, blob2 = 'graphql_recovered') AS graphql,
+       sumIf(_sample_interval, blob2 = 'copyright_gql') AS copyright_gql,
+       sumIf(_sample_interval, blob2 = 'gql_loggedout') AS logged_out,
+       sumIf(_sample_interval, blob2 = 'fullpage_recovered') AS fullpage
 FROM mbedfx_counters
 WHERE timestamp > NOW() - INTERVAL '7' DAY AND blob1 = 'ig'
 ```
@@ -1199,10 +1197,10 @@ This is the ratio the spec's fetch-amplification alert watches. `handle()` write
 `/_media/` and `/_api/v1` arms, and `serveDirectMedia` writes it too.
 
 ```sql
-SELECT SUM(_sample_interval * (blob2 = 'media_hit')) AS media_hit,
-       SUM(_sample_interval * (blob2 = 'media_miss')) AS media_miss,
-       SUM(_sample_interval * (blob2 = 'api_hit'))   AS api_hit,
-       SUM(_sample_interval * (blob2 = 'api_miss'))  AS api_miss
+SELECT sumIf(_sample_interval, blob2 = 'media_hit') AS media_hit,
+       sumIf(_sample_interval, blob2 = 'media_miss') AS media_miss,
+       sumIf(_sample_interval, blob2 = 'api_hit')   AS api_hit,
+       sumIf(_sample_interval, blob2 = 'api_miss')  AS api_miss
 FROM mbedfx_counters
 WHERE timestamp > NOW() - INTERVAL '1' DAY
 ```
