@@ -217,8 +217,8 @@ export const POOL_ITEM_PATHS: ReadonlySet<string> = new Set([
  * reads count under their usual `login_*` outcomes, because they are real reads that spend the account and
  * meet the same ceilings; this word is what tells them from a reader's in docs/METRICS.md's pool recipe. A
  * fixed word, like every blob there: no post, no account. A reader's rows have no fourth blob, which
- * Analytics Engine reads back as ''. The `stage_times` row uses blob4 for its route and is told apart by its
- * own blob2.
+ * Analytics Engine reads back as ''. The `stage_times` row uses blob4 for its route, and the `translate*`
+ * rows for the render that asked; both are told apart by their own blob2.
  *
  * DEFINED HERE AND NOT IN analytics.ts, because test/pipeline.test.mjs refuses the substring that ends this
  * word in worker.ts and analytics.ts: it is the hazard-scoped guard against a debug egress endpoint

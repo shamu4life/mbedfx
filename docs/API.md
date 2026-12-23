@@ -667,19 +667,24 @@ half-answer out of any cache in between.
   instead, first at 35 s where the source is a page and 140 s where it is separate tracks, then again
   at +2 min and +20 min (`MUX_RETRY_MS`, `src/muxpolicy.ts`). Each attempt may itself run to the
   container's wall, 360 s on a page mux. For a cold long video, expect minutes rather than seconds.
-- `pending: true`: a translation lost its race and `text` is the original. The translation is still
-  being written, and a re-request carries it. `pending` is also set when a Reddit link post's linked
-  post (see [Media urls](#media-urls)) did not load in time, or came back empty without a private or
-  age-restricted wall, and `media` is empty for now; a re-request asks for it again. That case is the
-  one exception to "both clear on their own" below: a linked post that is gone for good cannot be
-  told from one that failed once, so it keeps `pending` set. Ask again once, not in a loop. It is
+- `pending: true`: `text` is the original and should have come with a translation. Usually the
+  translation lost its race and is still being written, and a re-request carries it. It can also mean
+  that nothing translated the post this time: Google refused, and the model behind it returned an
+  error or an empty answer. Nothing is running then, and a re-request starts over. A post whose
+  translation fails every time answers `pending: true` every time.
+- `pending: true` on a Reddit post can also be about its media. A link post's linked post (see
+  [Media urls](#media-urls)) did not load in time, or came back empty without a private or
+  age-restricted wall, and `media` is empty for now; a re-request asks for it again. A linked post
+  that is gone for good can't be told from one that failed once, so it keeps `pending` set too. It is
   also set when a Reddit post loaded with a part Reddit did not answer for: a crosspost's video
   poster or gallery slides (`media` is empty for now), or Reddit's stripped render (no body, author
   or counts), which a link without the post's own subreddit gets when the second ask, under that
   subreddit, failed. Nothing of that answer is cached, so a re-request asks again.
 
-Neither is an error. Both clear on their own, and an answer that ignores them is still correct. The
-work behind them runs in two different places, which sets the horizons above. A translation runs on
+Neither is an error, and an answer that ignores them is still correct. `muxing` clears on its own.
+`pending` does when a translation is still being written. Otherwise only a new request can clear it,
+and it stays set for as long as those keep failing, so ask again once and not in a loop. The work
+runs in two different places, which sets the horizons above. A translation runs on
 `ctx.waitUntil`, which Cloudflare cancels 30 s after the response, while a mux is handed to a Durable
 Object alarm (`MuxRunner`, `src/muxrunner.ts`) and gets fifteen minutes. That alarm is armed before
 the race rather than after it, because the videos needing longer than the `waitUntil` ceiling are
