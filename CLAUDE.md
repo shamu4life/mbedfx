@@ -20,8 +20,9 @@ plays inline.
   wall, an empty shell, a 599 KB page with no post in it. `res.ok` proves nothing. Check for the
   thing you actually need.
 - Measure from a Worker, and say in the comment where you measured. A datacenter IP and a
-  residential one get different bytes from the same URL. Facebook's 302, Reddit's anonymous reads
-  and Google Translate's `sl=auto` each worked from a laptop and did nothing in production.
+  residential one get different bytes from the same URL. Facebook's 302 and Reddit's anonymous reads
+  each worked from a laptop and did nothing in production, and Google Translate answers a laptop but
+  refuses the Worker about a third of the time.
 - Comment the why, not the what. Record what can't be recovered later: what was measured, what was
   tried and failed, and what breaks if this gets "simplified". A comment calling a rule deliberate
   should say what goes wrong without it.

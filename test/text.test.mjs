@@ -489,11 +489,15 @@ test('A CAPPED TRANSLATION KEEPS THE ENGLISH, because translation puts it first'
    *
    * The English is longer than the cap since 2026-10-11: at 500 characters a 288-character English
    * body now fits with part of the original after it, which is the cap working, not this rule failing.
+   *
+   * REWRITTEN 2026-12-23: the card used to end in the cut English, with the label gone, and this test pinned
+   * that. A machine translation with no label reads as the author's words, so the label now ends the body and
+   * the "..." sits on the English before it (clampText). What this test was for is unchanged.
    */
   const english = 'The weather is far too hot today and the barber has opinions about it. '.repeat(8)
   const post = { ...cap, text: `${english}\n\n🌐 Translated from Chinese\n${'中'.repeat(500)}` }
   const plain = buildPlainText(post)
   assert.ok(plain.startsWith('The weather is far too hot'), 'the English survives')
   assert.ok(!plain.includes('中'), 'the original is what gets dropped, not the translation')
-  assert.ok(plain.endsWith('...'), 'and it says it was cut')
+  assert.ok(plain.endsWith('...\n\n🌐 Translated from Chinese'), 'it says it was cut, and that it is a translation')
 })

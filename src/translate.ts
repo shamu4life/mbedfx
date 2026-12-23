@@ -134,6 +134,27 @@ export function splitNotes(text: unknown): { notes: string; body: string; tail: 
 const FOREIGN_RATIO = 0.15
 
 /**
+ * JAPANESE WRITTEN MOSTLY IN KANJI, which SCRIPTS alone calls Chinese: a news headline drops its particles,
+ * so its kana fall under FOREIGN_RATIO and the Han rule answers next. Found 2026-12-23 on a live card. An
+ * Asahi headline (4 kana in 27 letters) was labelled "Translated from Chinese", and Google, told sl=zh,
+ * returned "When Japan's productivity is the lowest in the past". The name is also the question asked, so a
+ * wrong one costs the translation as well as the label.
+ *
+ * HIRAGANA, WITHOUT の, because Chinese borrows the rest: の on shop signs and brand names (鲜の味), and
+ * katakana in names and titles. Hiragana is where Japanese keeps its grammar.
+ *
+ * TWO OF THEM AND 8% OF THE LETTERS, so a kaomoji in a Chinese post (つ, へ) or ドラえもん named once in a
+ * long one does not turn it Japanese. The cost: a headline with a single such kana still reads as Chinese.
+ */
+const GRAMMAR_KANA = /[\u3041-\u306d\u306f-\u3096]/g
+const GRAMMAR_KANA_MIN = 2
+const GRAMMAR_KANA_RATIO = 0.08
+function readsJapanese(letters: string): boolean {
+  const n = (letters.match(GRAMMAR_KANA) || []).length
+  return n >= GRAMMAR_KANA_MIN && n / letters.length >= GRAMMAR_KANA_RATIO
+}
+
+/**
  * The source language, or null when the post is (as far as script can tell) already readable.
  *
  * THE RATIO IS WHAT STOPS AN ENGLISH POST WITH ONE EMOJI OR ONE KANJI FROM BEING "JAPANESE". Emoji
@@ -237,7 +258,8 @@ export function sourceLanguage(text: unknown): string | null {
   for (const [lang, re] of SCRIPTS) {
     if (!re.test(meaningful)) continue
     const hits = (meaningful.match(new RegExp(re.source, 'gu')) || []).length
-    if (hits / meaningful.length >= FOREIGN_RATIO) return lang
+    if (hits / meaningful.length < FOREIGN_RATIO) continue
+    return lang === 'zh' && readsJapanese(meaningful) ? 'ja' : lang
   }
   /**
    * LATIN SCRIPT — WE CANNOT TELL, SO WE ASK. Extended 2026-08-01 at the owner's request, after an
