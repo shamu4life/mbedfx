@@ -328,26 +328,48 @@ const LANGUAGE_NAME: Record<string, string> = {
  * dropping the question entirely, which is the one failure mode a reader cannot detect. qwen3 matched
  * Gemma's quality at up to 9.6s.
  *
- * GEMMA IS SLOW (3.4-7.0s) AND THAT IS AFFORDABLE HERE, because of two properties this file did not
- * have when m2m100 was chosen:
+ * THIS COMMENT ALSO USED TO SAY THAT GEMMA'S 3.4-7.0s WAS AFFORDABLE, for two reasons, and both were
+ * wrong in production (measured 2026-12-23, see NO_REASONING and googleTranslate):
  *
- *   1. GOOGLE ANSWERS FIRST, in 13-16ms, and is free. This model runs only when Google declines — a
- *      429 burst — so it is the rare path, not the common one.
- *   2. A LOST RACE STILL CACHES. withTranslated hands the attempt to ctx.waitUntil with the R2 write
- *      INSIDE the raced work, and reports `pending` so the untranslated card is not response-cached.
- *      Missing the 1500ms deadline therefore costs the FIRST render a marker, not the translation.
+ *   1. "Google declines only on a burst, so this is the rare path." Google refused 31% of first asks
+ *      over the four weeks to that day, so this model is what about a third of cold posts depend on.
+ *   2. "A late translation repairs itself." It does in R2, and the NEXT paste is translated. Discord
+ *      keeps the embed it built for the message it is in, so the paste that lost the race never is.
  *
- * A wrong translation is permanent and invisible; a late one repairs itself. That trade is why the
- * slowest good model beats the fastest bad one in this slot.
+ * What still holds is the choice of model. A wrong translation is permanent and invisible, which is why
+ * the time was taken out of this one instead of moving to a faster, worse one.
  */
 const FALLBACK_MODEL = '@cf/google/gemma-4-26b-a4b-it'
 
 /**
- * ROOM TO ANSWER. Gemma reasons before replying, and the first bake-off run capped it at 400 — it
- * spent the entire budget thinking, got cut off before emitting a word, and reported an EMPTY response
- * while still billing for 412 output tokens. That read as "the model is broken" when it meant "the
- * ceiling is too low", and it nearly eliminated the winning candidate. modelInput caps the prompt at
- * 600 characters, so this bounds the answer, not the question.
+ * NO REASONING BEFORE THE ANSWER, on both questions this file asks the model. Gemma 4 reasons by default
+ * on Workers AI (`enable_thinking` defaults to true in the model's schema) and nothing here had ever said
+ * not to, so a one-line caption was paid for with hundreds of tokens nobody reads.
+ *
+ * MEASURED 2026-12-23 on production, from Cloudflare's own record of the Worker's AI calls (GraphQL
+ * aiInferenceAdaptiveGroups, 940 calls over 30 days): the time is about 1.1 s plus 20 ms per OUTPUT
+ * token. The median call wrote about 300 tokens, one in five ran into MAX_OUTPUT_TOKENS, and the 20 calls
+ * that wrote under 60 tokens took 1.2 s at the median. After a refusal the first translation landed a
+ * median of 13 s after the first ask (130 posts, four weeks), against a 1500 ms budget. One of the 130
+ * landed within 3.5 s, which is about when the last document Discord asks for has to answer.
+ *
+ * SOME POSTS GOT NOTHING AT ALL. A call that spends the whole cap reasoning answers with no text. 61
+ * refused posts in those four weeks had nothing in R2 45 s after the ask: 46 had a call at its token cap,
+ * the other 15 a call that errored. The next paste of such a post starts over, with Google first.
+ *
+ * WHAT IS NOT MEASURED: these prompts with the switch off. The bake-off above ran with reasoning on. If
+ * translations read worse after this, that is the thing to put back, and the counters to watch are in
+ * docs/METRICS.md ("Reading `translate_pending`").
+ */
+const NO_REASONING = { chat_template_kwargs: { enable_thinking: false } } as const
+
+/**
+ * ROOM TO ANSWER. The first bake-off run capped Gemma at 400 while it was still reasoning — it spent
+ * the entire budget thinking, got cut off before emitting a word, and reported an EMPTY response while
+ * still billing for 412 output tokens. That read as "the model is broken" when it meant "the ceiling is
+ * too low", and it nearly eliminated the winning candidate. 1024 had the same failure on one call in
+ * five until NO_REASONING. modelInput caps the prompt at 600 characters, so what this bounds now is the
+ * answer alone.
  */
 const MAX_OUTPUT_TOKENS = 1024
 
@@ -423,6 +445,7 @@ export async function translateToEnglish(
         { role: 'user', content: `Translate this ${language} text to English:\n\n${input}` },
       ],
       max_tokens: MAX_OUTPUT_TOKENS,
+      ...NO_REASONING,
     })
   } catch {
     return null
@@ -548,13 +571,28 @@ export function withTranslation(post: Post, translated: unknown, source: string)
  * MEASURED 2026-07-31, from a Worker, which is the only place this question can be settled: Google
  * answers in 13-16ms and is NOT blocked from Cloudflare's egress. It does rate-limit BURSTS — a
  * bake-off firing ~30 requests in a few seconds drew HTTP 429 on every one, and the same endpoint
- * answered instantly once spaced out. Production traffic is spread and cached, so the ratio should
- * sit near zero; a sustained climb means something changed, not that a burst happened.
+ * answered instantly once spaced out.
+ *
+ * AND IT REFUSES US WITHOUT A BURST. Measured 2026-12-23 on production, from Cloudflare's record of the
+ * Worker's own subrequests (GraphQL workersSubrequestsAdaptiveGroups), 2026-11-26 to 12-23: 420 of 1347
+ * first asks (31%) got a 302 to Google's "unusual traffic" page, between 1 in 43 and 29 in 38 on a given
+ * day, in every busy location, with sl=auto and named languages alike. An answer took 317 ms at the
+ * median and 1.2 s at p95. The "13-16ms" and "the ratio should sit near zero" this comment used to give
+ * came from one afternoon.
+ *
+ * DO NOT ADD A RETRY. Of 284 posts whose document asked again about 2 s after the head was refused, in the
+ * same location, 282 were refused again. Of 39 whose language the model then named, so that Google was
+ * asked once more ~6 s later with a different `sl`, 2 got its answer. Four refused texts asked from a
+ * laptop were all answered, so it is not the text alone. What decides it was not determined; the address
+ * the request leaves from is the likely thing.
  */
 const GOOGLE = 'https://clients5.google.com/translate_a/t'
 
 /** A translation response is small; anything large is not one, and must not be read into memory. */
 const MAX_RESPONSE = 64 * 1024
+
+/** Google would not serve us (any status but 200), as against answering with nothing we can use (null). */
+const REFUSED = Symbol('google refused')
 
 /**
  * Translate, and say WHICH LANGUAGE it was.
@@ -575,18 +613,28 @@ const MAX_RESPONSE = 64 * 1024
 export async function googleTranslate(
   text: string, source: string,
 ): Promise<{ text: string; lang: string } | null> {
+  const got = await askGoogle(text, source)
+  return got === REFUSED ? null : got
+}
+
+async function askGoogle(
+  text: string, source: string,
+): Promise<{ text: string; lang: string } | typeof REFUSED | null> {
   const input = modelInput(text)
   if (!input) return null
   const url = `${GOOGLE}?client=dict-chrome-ex&sl=${encodeURIComponent(source)}&tl=en&q=${encodeURIComponent(input)}`
   let res: Response
   try {
-    res = await fetch(url, { headers: { accept: 'application/json' } })
+    // NOT FOLLOWED. A refusal is a 302 to www.google.com/sorry, which then answers 429 (419 of 419,
+    // measured on production 2026-12-23). The 302 is the whole answer, and the page behind it is one more
+    // round trip out of the reader's budget and one more hit on the page that says we ask too often.
+    res = await fetch(url, { headers: { accept: 'application/json' }, redirect: 'manual' })
   } catch {
     return null
   }
   if (res.status !== 200) {
     void res.body?.cancel()
-    return null
+    return REFUSED
   }
   let body: string
   try {
@@ -641,10 +689,10 @@ export async function googleTranslate(
  * NAME THE LANGUAGE. Detection only — it never translates, and that distinction is the entire reason
  * this is allowed to exist in a file that refuses to let a model decide what English is.
  *
- * WHY IT IS NEEDED. Google's sl=auto answers a laptop and gives our Worker NOTHING — proven not by
- * guessing but by the absence of a cache record for a post that should have written one, with no
- * exception logged. Every measurement behind the auto path was residential, which is the exact gap
- * this project has been bitten by three times.
+ * WHY IT IS NEEDED. Google refuses our Worker about a third of the time (see GOOGLE), and an sl=auto
+ * question it refused has no language attached. This comment used to say sl=auto gives our Worker
+ * NOTHING, from one post with no cache record. That was a refusal like any other: over the four weeks to
+ * 2026-12-23 sl=auto was refused about as often as a named language.
  *
  * WHY IT IS SAFE, when "let the model translate an unknown post" is not. A model asked to TRANSLATE
  * English returns a fluent paraphrase and nothing marks it as wrong — that is the failure the auto
@@ -671,6 +719,7 @@ export async function detectLanguage(ai: Translator | undefined, text: string): 
         { role: 'user', content: input },
       ],
       max_tokens: 300,
+      ...NO_REASONING,
     })
   } catch {
     return null
@@ -692,12 +741,14 @@ export async function translateBest(
   source: string,
   opts: { ai?: Translator; google?: boolean },
 ): Promise<{ text: string; via: 'google' | 'ai'; lang: string } | null> {
+  let refused = false
   if (opts.google !== false) {
-    const g = await googleTranslate(text, source)
+    const g = await askGoogle(text, source)
+    refused = g === REFUSED
     // English: settled, and settled NEGATIVELY. Returned rather than swallowed so the caller can
     // cache the negative and stop asking about this text forever.
-    if (g && g.lang === 'en') return { text: '', via: 'google', lang: 'en' }
-    if (g) return { text: g.text, via: 'google', lang: g.lang }
+    if (g && g !== REFUSED && g.lang === 'en') return { text: '', via: 'google', lang: 'en' }
+    if (g && g !== REFUSED) return { text: g.text, via: 'google', lang: g.lang }
   }
   /**
    * NO MODEL FALLBACK WHEN WE DO NOT KNOW THE LANGUAGE, and this is the load-bearing half of the
@@ -720,11 +771,15 @@ export async function translateBest(
      * existing protections come back with it.
      *
      * An English verdict is a clean negative and is cached as one, exactly as Google's would be.
+     *
+     * GOOGLE IS ASKED AGAIN ONLY IF IT ANSWERED THE FIRST TIME, with something unusable. After a REFUSAL
+     * the second ask came back empty too on 37 of 39 posts (production, four weeks to 2026-12-23), and its
+     * ~400 ms came out of a budget the reader is waiting on. See GOOGLE, "do not add a retry".
      */
     const detected = await detectLanguage(opts.ai, text)
     if (!detected) return null
     if (detected === 'en') return { text: '', via: 'ai', lang: 'en' }
-    if (opts.google !== false) {
+    if (opts.google !== false && !refused) {
       const g2 = await googleTranslate(text, detected)
       if (g2 && g2.lang === 'en') return { text: '', via: 'google', lang: 'en' }
       if (g2) return { text: g2.text, via: 'google', lang: g2.lang }

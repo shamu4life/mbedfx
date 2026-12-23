@@ -14,6 +14,7 @@ import { proxyableVideoUrl, serveDirectVideo } from './mediaproxy.ts'
 import { PIN_ID, parseRefKey, refKey } from './refkey.ts'
 import {
   count, countWait, countMux, countStage, type Env, type GateReason, type MuxOutcome, type MuxStage, type Outcome2,
+  type TranslateSeam,
 } from './analytics.ts'
 import { MUX_GAVE_UP_NOTE, gaveUpIsFresh, muxFailKey, promisable, ytPromiseOn } from './muxpolicy.ts'
 import { runSmoke, smokeOutcome, SMOKE_CHECKS, SMOKE_CLIENT, type SmokeResult } from './smoke.ts'
@@ -5329,6 +5330,11 @@ async function loadPost(
  * engines, so the switch to Gemma exists precisely to stop serving lines like "White is delicious." —
  * and leaving the generation at x2 would have kept serving them from cache, making the change a no-op
  * on every post that had already been translated. Exactly the bug the x1→x2 note above records.
+ *
+ * NOT BUMPED 2026-12-23, when the fallback model stopped reasoning before it answered (translate.ts
+ * NO_REASONING). The model, the prompt and modelInput are the ones x3 names, and what x3 holds is Google's
+ * answers and that same model's slower ones, so there is no stale answer to get rid of. A bump would
+ * have sent ~2,600 remembered posts back to an endpoint that refuses a third of what it is asked.
  */
 const XLATE_GENERATION = 'x3'
 
@@ -5372,7 +5378,8 @@ async function sha256Hex(s: string): Promise<string> {
  * answer. It self-heals after one render, since the second reader hits the warm R2 entry.
  *
  * "THE MODEL DECLINED" IS NOT "PENDING", which is why the race uses a sentinel rather than testing for
- * null. A null result is final — a misdetected English post, or a model that will not translate this
+ * null. A null result is final (unless the model ERRORED, see `errored` below) — a misdetected English
+ * post, or a model that will not translate this
  * string — and reporting it as pending would defeat the response cache for that post FOREVER, on every
  * unfurl, for a translation that is never coming.
  */
@@ -5403,6 +5410,24 @@ const XLATE_WAIT_FLOOR_MS = 300
 export const XLATE_MAX_WAIT_MS = 1500
 
 /**
+ * HOW OFTEN A RENDER THAT IS WAITING LOOKS IN R2 AGAIN, for an answer another render started.
+ *
+ * ONE PASTE ASKS TWICE. The head's request and the activity document's reached Google about 2 s apart on
+ * production (2026-12-23), and nothing promises they share an isolate, so R2 is the one place they meet.
+ * The document read R2 once, before its own race, and then started the engines over from zero with
+ * 1500 ms on the clock. An answer the HEAD had started that landed during that wait went unseen, and a
+ * document whose head Google refused lost its own race as well.
+ *
+ * With this the document's wait covers the head's work too: about 2 to 3.5 s after the first ask. By the
+ * timings at translate.ts NO_REASONING, a refused short caption in a script we recognise should land inside
+ * that. A Latin-script one has its language named first and should land about 3 to 4 s in, so many of those
+ * still miss, and so do long captions. Those are estimates; nobody has timed the model without reasoning.
+ *
+ * A look is one R2 read, about five to a render at most, and only for a post with nothing stored yet.
+ */
+const XLATE_RELOOK_MS = 250
+
+/**
  * THE TRANSLATION FOR A POST, without applying it — so the Mastodon-spoof callback can fetch one
  * CONCURRENTLY with its mux wait and apply it last, the way the YouTube date and age note already do.
  *
@@ -5421,12 +5446,35 @@ export const XLATE_MAX_WAIT_MS = 1500
 async function translationFor(
   post: Post, env: Env, ctx: ExecutionContext, budgetMs: number,
 ): Promise<{ text: string; source: string } | null> {
-  const got = await withTranslated(post, env, ctx, budgetMs)
+  const got = await withTranslated(post, env, ctx, budgetMs, 'activity')
   return got.translated ? { text: got.translated, source: got.source } : null
 }
 
+/**
+ * A translation already in R2: its text, or '' for "we asked, and it was English". Null is a miss.
+ *
+ * AN EMPTY `t` IS A CACHED NEGATIVE, not a miss. It exists because the auto path asks about every
+ * Latin-script post, and the overwhelming majority of them are English. Without a stored negative, every
+ * English post on the site would buy a fresh upstream request on every single unfurl, forever. Older
+ * records only ever hold a non-empty string, so this is safe to read against them.
+ */
+async function storedTranslation(env: Env, key: string, source: string): Promise<{ text: string; lang: string } | null> {
+  try {
+    const hit = await env.MEDIA_CACHE?.get(key)
+    if (!hit) return null
+    const j = await hit.json() as { t?: unknown; l?: unknown }
+    if (typeof j?.t !== 'string') return null
+    // `l` is the language Google DETECTED; older records predate it and their key already names
+    // the script we asked about, so `source` is the right fallback rather than a guess.
+    return { text: j.t, lang: typeof j.l === 'string' && j.l ? j.l : source }
+  } catch {
+    // A cache miss and a cache FAILURE are the same thing here: ask the model.
+    return null
+  }
+}
+
 async function withTranslated(
-  post: Post, env: Env, ctx: ExecutionContext, budgetMs: number,
+  post: Post, env: Env, ctx: ExecutionContext, budgetMs: number, seam: TranslateSeam,
 ): Promise<{ post: Post; pending: boolean; translated?: string; source: string }> {
   // The author's words only: the notes this project prepends are English, and left in they hide the
   // post's language and come back inside the translation. See CARD_NOTES.
@@ -5454,45 +5502,51 @@ async function withTranslated(
   // THE WARM PATH, AND IT IS OUTSIDE THE RACE ON PURPOSE — see XLATE_WAIT_FLOOR_MS. One R2 get is the
   // whole cost of a translation that has already been paid for, and throwing it away to save 20ms
   // would buy a fresh inference on every unfurl of the most-shared posts we have.
-  if (env.MEDIA_CACHE) {
-    try {
-      const hit = await env.MEDIA_CACHE.get(key)
-      if (hit) {
-        const j = await hit.json() as { t?: unknown; l?: unknown }
-        if (typeof j?.t === 'string') {
-          /**
-           * AN EMPTY `t` IS A CACHED NEGATIVE, not a miss — "we asked, and it was English".
-           *
-           * It exists because the auto path asks about every Latin-script post, and the overwhelming
-           * majority of them are English. Without a stored negative, every English post on the site
-           * would buy a fresh upstream request on every single unfurl, forever. Older records only
-           * ever hold a non-empty string, so this is safe to read against them.
-           */
-          if (!j.t) return { post, pending: false, source }
-          // `l` is the language Google DETECTED; older records predate it and their key already names
-          // the script we asked about, so `source` is the right fallback rather than a guess.
-          const lang = typeof j.l === 'string' && j.l ? j.l : source
-          return { post: withTranslation(post, j.t, lang), pending: false, translated: j.t, source: lang }
-        }
-      }
-    } catch {
-      // A cache miss and a cache FAILURE are the same thing here: ask the model.
-    }
-  }
+  const stored = await storedTranslation(env, key, source)
+  if (stored) return settledTranslation(post, stored, source)
 
   // The inference runs to completion regardless of who wins the race below — waitUntil keeps it alive
   // past the response, and the R2 write is part of the same chain, so a translation this reader never
   // sees is still warm for the next one. The write is inside `work` rather than after the race for
   // exactly that reason: losing the race must not skip it.
-  const work = translateBest(text, source, { ai: env.AI, google: env.TRANSLATE_GOOGLE !== 'off' })
+  /**
+   * DID THE MODEL ERROR, as against declining? translateBest answers null for both, and they need opposite
+   * things: a decline is final, and an error is worth another ask on the next render. While an error took
+   * 10 to 34 s to arrive (production, 27 of them in the two weeks to 2026-12-23) it always lost the race
+   * and was `pending` by accident. A model that answers in about a second can fail in about a second too,
+   * and a null inside the budget would put the untranslated card in the response cache for RESP_TTL.
+   */
+  let errored = false
+  const ai = env.AI && {
+    async run(model: string, input: Record<string, unknown>) {
+      try {
+        return await env.AI!.run(model, input)
+      } catch (e) {
+        errored = true
+        throw e
+      }
+    },
+  }
+  let lost = false
+  const work = translateBest(text, source, { ai, google: env.TRANSLATE_GOOGLE !== 'off' })
     .then(async got => {
-      if (!got) return null
+      const platform = post?.ref?.p ?? 'none'
+      if (!got) {
+        // NOTHING CAME BACK, and until 2026-12-23 nothing said so: 61 refused posts in four weeks had
+        // nothing stored 45 s after the ask, and only an R2 listing showed it.
+        count(env, platform, 'translate_none', 'discord', undefined, seam)
+        return null
+      }
       // Counted here rather than at the call site so a translation that LOSES the deadline race is
       // still counted — the ratio is about which upstream answered, not about who saw the card.
       // A cached NEGATIVE is not a translation and must not be counted as one — otherwise the
       // English majority would swamp the ratio the counters exist to show.
       if (got.text) {
-        count(env, post?.ref?.p ?? 'none', got.via === 'google' ? 'translated' : 'translate_fallback', 'discord')
+        count(env, platform, got.via === 'google' ? 'translated' : 'translate_fallback', 'discord', undefined, seam)
+      } else if (lost) {
+        // The race below was counted lost before anyone knew the post was English, so its card was missing
+        // nothing. Counted here so that row can be taken back out: see Outcome2 `translate_pending_en`.
+        count(env, platform, 'translate_pending_en', 'discord', undefined, seam)
       }
       if (env.MEDIA_CACHE) {
         await env.MEDIA_CACHE.put(key, JSON.stringify({ t: got.text, l: got.lang })).catch(() => undefined)
@@ -5503,8 +5557,23 @@ async function withTranslated(
   ctx.waitUntil(work)
 
   const timeout = new Promise<typeof TIMED_OUT>(resolve => setTimeout(() => resolve(TIMED_OUT), budgetMs))
-  const raced = await Promise.race([work, timeout])
-  if (raced === TIMED_OUT) {
+  // AND THE OTHER RENDER'S ANSWER, if it gets to R2 before ours does. See XLATE_RELOOK_MS. It never settles
+  // on a miss, because "not there yet" is the timer's to call, and it stops looking once the race is over.
+  let over = false
+  const elsewhere = new Promise<{ text: string; lang: string }>(resolve => {
+    if (!env.MEDIA_CACHE) return
+    const look = async () => {
+      if (over) return
+      const hit = await storedTranslation(env, key, source)
+      if (hit) resolve(hit)
+      else if (!over) setTimeout(look, XLATE_RELOOK_MS)
+    }
+    setTimeout(look, XLATE_RELOOK_MS)
+  })
+  const raced = await Promise.race([work, elsewhere, timeout])
+  over = true
+  if (raced === TIMED_OUT || (raced === null && errored)) {
+    lost = true
     /**
      * THE LOSING HALF OF THE PAIR ABOVE, counted for the first time here.
      *
@@ -5516,23 +5585,31 @@ async function withTranslated(
      * 'discord' for the same reason its siblings hardcode it: this ratio is about the MODEL's latency
      * against the budget, not about who happened to be looking. Splitting it by client would divide
      * the signal across classes for no question anyone is asking of it.
+     *
+     * THE SEAM IS THE SPLIT THAT MATTERS, and it was missing until 2026-12-23. One paste of a refused post
+     * wrote two of these, the head's and the document's, and an English post wrote them as well, so the
+     * total said how often a render lost and nothing about what a reader saw. See TranslateSeam.
      */
-    count(env, post?.ref?.p ?? 'none', 'translate_pending', 'discord')
+    count(env, post?.ref?.p ?? 'none', 'translate_pending', 'discord', undefined, seam)
     return { post, pending: true, source }
   }
-  // Null here is FINAL, not late: the model declined or errored. See the sentinel note above.
+  // Null here is FINAL, not late: the engines answered and there is no translation in it. An engine that
+  // ERRORED went out through the branch above. See the sentinel note, and `errored`.
   if (!raced) return { post, pending: false, source }
-  /**
-   * AN EMPTY TEXT IS THE ENGLISH ANSWER, and it is FINAL rather than pending — the question is
-   * settled, so the card must be response-cached exactly as an untranslatable post always was.
-   */
-  if (!raced.text) return { post, pending: false, source: raced.lang }
-  return {
-    post: withTranslation(post, raced.text, raced.lang),
-    pending: false,
-    translated: raced.text,
-    source: raced.lang,
-  }
+  return settledTranslation(post, raced, source)
+}
+
+/**
+ * The answer, from an engine or from R2, as withTranslated returns it.
+ *
+ * AN EMPTY TEXT IS THE ENGLISH ANSWER, and it is FINAL rather than pending — the question is settled, so
+ * the card must be response-cached exactly as an untranslatable post always was.
+ */
+function settledTranslation(
+  post: Post, got: { text: string; lang: string }, source: string,
+): { post: Post; pending: boolean; translated?: string; source: string } {
+  if (!got.text) return { post, pending: false, source }
+  return { post: withTranslation(post, got.text, got.lang), pending: false, translated: got.text, source: got.lang }
 }
 
 /**
@@ -5850,6 +5927,7 @@ async function describeTarget(
     withTranslated(
       got.post, env, ctx,
       Math.max(XLATE_WAIT_FLOOR_MS, Math.min(XLATE_MAX_WAIT_MS, CARD_DEADLINE_MS - (Date.now() - started))),
+      'card',
     ),
   ])
 
@@ -6382,6 +6460,7 @@ async function renderPostRoute(
     withTranslated(
       post, env, ctx,
       Math.max(XLATE_WAIT_FLOOR_MS, Math.min(XLATE_MAX_WAIT_MS, HTML_DEADLINE_MS - (Date.now() - started))),
+      'head',
     ),
   ])
   const shown = link.linked ? withLinked(post, settled.post) : settled.post

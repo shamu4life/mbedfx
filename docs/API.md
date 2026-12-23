@@ -664,7 +664,8 @@ half-answer out of any cache in between.
   at +2 min and +20 min (`MUX_RETRY_MS`, `src/muxpolicy.ts`). Each attempt may itself run to the
   container's wall, 360 s on a page mux. For a cold long video, expect minutes rather than seconds.
 - `pending: true`: a translation lost its race and `text` is the original. The translation is still
-  being written, and a re-request carries it. `pending` is also set when a Reddit link post's linked
+  being written, and a re-request carries it. It is set too when the translation model returned an
+  error, and then a re-request asks again. `pending` is also set when a Reddit link post's linked
   post (see [Media urls](#media-urls)) did not load in time, or came back empty without a private or
   age-restricted wall, and `media` is empty for now; a re-request asks for it again. That case is the
   one exception to "both clear on their own" below: a linked post that is gone for good cannot be

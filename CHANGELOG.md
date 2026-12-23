@@ -228,6 +228,30 @@ Nobody else has anything to do.
 
 ### Fixed
 
+- **More foreign posts should be translated on the first paste.** Google's translator refuses about a
+  third of mbedfx.app's requests (420 of 1347 in the four weeks to 2026-12-23), and the Workers AI
+  model behind it took a median of 13 seconds to answer, because it reasoned before replying. The card
+  waits 1.5 seconds. So when Google refused, the first paste kept the original language, and Discord
+  doesn't redraw a card it has already posted. The model is now told not to reason
+  (`enable_thinking: false`), and the document Discord fetches second keeps checking for the answer the
+  first one started. Cards wait no longer than before. Short captions in scripts like Japanese or Korean
+  should gain the most. A refused Spanish or Portuguese caption has its language identified first, and
+  many of those will still miss. The new speed is an estimate from production
+  timings and hasn't been measured, and neither have the translations the model writes without
+  reasoning. Two waits are gone as well: a refused request no longer follows Google's redirect, and
+  Google isn't asked a second time once it has refused.
+- **Fewer translations should come back empty.** For about one refused post in five nothing was stored at
+  all, because the model spent its whole token limit reasoning or returned an error, and the next paste
+  had to start over. Turning reasoning off should fix the first kind. `translate_none` counts what's left.
+- **A quick translation error can't pin the untranslated card.** Errors used to take 10 seconds or more,
+  too late to be cached with the card. One that comes back in time now leaves the card out of the
+  15-minute cache, so the next paste tries again.
+- **`translate_pending` says which render lost.** It counted the page head and the document behind it as
+  two losses, and English posts as losses too, so it read about half when 20% to 27% of first pastes
+  were untranslated. Translation rows now carry `head`, `activity` or `card` in `blob4`,
+  `translate_pending_en` takes the English posts back out, and `docs/METRICS.md` has the query for the
+  real rate. It also notes that Analytics Engine now rejects the `_sample_interval * (condition)` form
+  most of that file's queries use.
 - **`yt-pool` no longer calls a working YouTube account walled because of one video.** YouTube walls
   some 18+ videos for a signed-in account one video at a time, and which ones changes. The first probe
   on mbedfx.app (2026-12-06) asked for one video, got nothing, and reported `walled`, while the same
