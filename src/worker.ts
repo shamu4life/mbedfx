@@ -2590,8 +2590,17 @@ const RESOLVER_SLOTS = 4
  * finished rollout does not move a running instance, and an image change needs this bump even when the
  * change is only a pin. This deploy changes nothing in container/. The marker is `ytdlp` in `/_clients`.
  * Every record is fine. Give-up marks written under g19 are retired with it.
+ *
+ * g20 -> g21, prepared 2026-12-25 AS THE SECOND DEPLOY of the YouTube client-list trial, g20's order: merge
+ * it only once the rollouts list says the image from the first deploy is `completed`. That image obeys the
+ * `clients` name on a logged-in mux and says which list ran (container/server.py, YT_MUX_CLIENTS). An
+ * instance on the old one ignores the name, runs `embed`, and names nothing, so its muxes work as before
+ * and `stage_times` files them under `unknown`: until this bump the trial collects slowly, never wrongly.
+ * The marker is `muxClients` in `/_clients`. This deploy changes nothing in container/. Every record is
+ * fine. Give-up marks written under g20 are retired with it, so videos YouTube's bot check wrote off in
+ * the last six hours get the instant second try on their next paste.
  */
-const RESOLVER_GENERATION = 'g20'
+const RESOLVER_GENERATION = 'g21'
 /**
  * THE STORED-RECORD HALF, pinned at the value the shared string had when it split, so the split
  * itself invalidates nothing. Read by metaCacheKey and by nothing else.
