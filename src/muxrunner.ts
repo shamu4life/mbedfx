@@ -86,6 +86,13 @@ export class MuxRunner extends DurableObject<Env> {
         if (await this.ctx.storage.get(JOB) === undefined) {
           await this.ctx.storage.put(JOB, job)
           await this.ctx.storage.put(DUE, Date.now() + firstMuxDelayMs(!!job.source?.page))
+        } else {
+          // THE ALARM THAT IS ARMED IS THE SCHEDULE, whatever `due` says. A job the code before this one left behind has
+          // none, or after a rollback an old one, and this run was then counted as the attempt it came ahead of: a
+          // video waiting for its last one got the give-up mark instead. NOT ONE IN THE PAST, which is a start() that
+          // brought the alarm forward and lost its object before the alarm went off.
+          const armed = await this.ctx.storage.getAlarm()
+          if (armed !== null && armed > Date.now()) await this.ctx.storage.put(DUE, armed)
         }
         await this.ctx.storage.setAlarm(Date.now())
         told = 'started'

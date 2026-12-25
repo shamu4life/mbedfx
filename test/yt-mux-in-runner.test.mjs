@@ -332,6 +332,46 @@ for (const [name, make] of [['the Durable Object', objects], ['the Node adapter'
   })
 }
 
+test('A JOB THE CODE BEFORE THIS ONE LEFT BEHIND KEEPS ITS SCHEDULE when a reader asks for it, with no due time and with an old one', async t => {
+  // Only the object: the Node runner's jobs are in memory and never outlive the code that made them.
+  t.mock.timers.enable({ apis: ['Date'], now: 1_800_000_000_000 })
+  const marks = d => [...d.env.MEDIA_CACHE.store.keys()].filter(k => k.startsWith('muxfail/')).length
+  for (const [i, [attempt, wait, due]] of [
+    [1, 100_000, undefined], [2, 900_000, undefined],
+    // Rolled back and forward again: the old code moved the alarm on and left `due` where it was.
+    [1, 100_000, -60_000], [2, 900_000, -60_000],
+  ].entries()) {
+    const id = `leftjob-a0${i}`
+    const d = deployment(fails('ERROR: [youtube] x: Video unavailable'))
+    const o = d.object(id)
+    const at = Date.now() + wait
+    o.kv.set('job', job(id)); o.kv.set('attempt', attempt)
+    if (due !== undefined) o.kv.set('due', Date.now() + due)
+    o.due = at
+    assert.equal(await o.runner.start(job(id)), 'started')
+    await o.runner.over(); await flush()
+    assert.deepEqual([d.say.calls.length, o.due, o.kv.get('attempt'), marks(d)], [1, at, attempt, 0], `case ${i}: still to come, and not spent`)
+    // And when its time comes it is the attempt it always was.
+    t.mock.timers.tick(wait)
+    await o.fire()
+    assert.deepEqual([d.say.calls.length, marks(d)], [2, attempt === 2 ? 1 : 0], `case ${i}`)
+    if (attempt === 1) assert.equal(o.due, Date.now() + MUX_RETRY_MS[1])
+  }
+})
+
+test('AN OBJECT LOST BEFORE ITS ALARM WENT OFF KEEPS ITS SCHEDULE TOO: an alarm in the past is not the schedule', async t => {
+  t.mock.timers.enable({ apis: ['Date'], now: 1_800_000_000_000 })
+  const id = 'leftjob-b01'
+  const d = deployment(fails('ERROR: [youtube] x: Video unavailable'))
+  const o = d.object(id)
+  const due = Date.now() + 30_000
+  o.kv.set('job', job(id)); o.kv.set('due', due)
+  o.due = Date.now() - 10
+  assert.equal(await o.runner.start(job(id)), 'started')
+  await o.runner.over(); await flush()
+  assert.deepEqual([d.say.calls.length, o.due, o.kv.has('attempt')], [1, due, false])
+})
+
 test('A STORAGE THAT FAILS LEAVES NOBODY WAITING for a run that is not coming', async () => {
   const d = deployment(video)
   const o = d.object('storage-a01')
