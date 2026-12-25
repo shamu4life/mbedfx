@@ -169,6 +169,10 @@ WHERE timestamp > NOW() - INTERVAL '24' HOUR
 GROUP BY platform, outcome ORDER BY platform, n DESC
 ```
 
+`mux_joined` isn't an attempt. It's a request that waited for a mux somebody else had started, and its
+`avg_ms` is the wait. Since 2026-12-25 a cold YouTube paste can write several, one for each request that
+found the download running, so leave it out when you count muxes.
+
 An average hides the shape of the distribution, and the shape decides whether a crawler budget can
 ever be met. Use `quantileExactWeighted`, which works here:
 
