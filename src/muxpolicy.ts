@@ -128,7 +128,7 @@ export function firstMuxDelayMs(hasPage: boolean): number {
  * at ~15 minutes. What is missing is a measurement of how often attempt three is the one that lands,
  * and this change had none. Cutting it is a separate decision with its own number to take first.
  *
- * EACH OF THESE IS A DISPATCH, AND ONE CAN BE TWO TRIES since 2026-12-25 (asksAgain below). They share the
+ * EACH OF THESE IS A DISPATCH, AND ONE CAN BE TWO TRIES since 2026-12-25 (MuxTurn below). They share the
  * 360 s, so the slot-seconds above still hold, spread over two slots.
  */
 export const MUX_RETRY_MS: readonly number[] = [120_000, 1_200_000]
@@ -174,37 +174,21 @@ export const MUX_TOTAL_HORIZON_MS =
  * MEASURED ON PRODUCTION, 2026-12-24 and 12-25. YouTube refuses the container's page muxes on and off with
  * "Sign in to confirm you're not a bot", with a working account's jar on every call: 13 of 23 attempts
  * between 18:19Z and 18:34Z on the 24th. It followed neither the video nor the container slot (two new
- * videos per slot, two rounds, and slot 2 went from 2 of 2 to 0 of 2). A refusal comes back in about 2 s
- * and a mux that works takes 7 to 35 s. So asking again works, and what was missing was asking soon: the
- * next try belonged to the alarm, 35 s away, then 2 min, then 20. An ordinary 94-second video took three
- * tries and more than two minutes.
+ * videos per slot, two rounds, and slot 2 went from 2 of 2 to 0 of 2). A refusal comes back in about 2 s,
+ * so asking again works, and what was missing was asking soon: the next try belonged to the alarm, 35 s away,
+ * then 2 min, then 20. An ordinary 94-second video took three tries and more than two minutes.
  *
- * SO ensureMuxed ASKS ONCE MORE AT ONCE, on the next container slot, inside the same dispatch. Inside, so
- * that everybody already waiting on the dispatch (muxInflight in this isolate, the claim's pollHead in the
- * others) gets the second answer without knowing there were two.
+ * SO ensureMuxed ASKS ONCE MORE AT ONCE, on the next container slot, inside the same run, and everybody already
+ * waiting on the run gets the second answer without knowing there were two.
  *
  * ONLY FOR THIS REFUSAL. A private, removed, too long or unselectable video answers the same thing two
  * seconds later, a timeout has already spent six minutes of a slot, and a session YouTube calls
  * rate-limited is one more request worse off. Those keep the alarm's schedule, which is also still behind
  * this one: the extra try replaces nothing.
  *
- * ONCE PER DISPATCH, because the jar is a real account. docs/CREDENTIALS.md counts what one video can cost.
- *
- * IT CAN OVERLAP THE ALARM. The alarm goes off 35 s after the paste, and a second try that began a few seconds
- * in and runs 35 s is not done by then. The alarm finds no bytes and downloads the video as well, one more use
- * of the account. A first try that slow always did this. Making the alarm wait would cost every long video,
- * whose inline try is dead by then (muxOnce); on Node, where nothing is cut, it does wait.
+ * ONCE PER RUN, because the jar is a real account. docs/CREDENTIALS.md counts what one video can cost.
  */
 export type MuxTurn = 'first' | 'retry'
-
-/**
- * NOT AFTER A SLOW REFUSAL. An inline dispatch lives in `ctx.waitUntil`, which Cloudflare cuts 30 s after
- * the response, and the fastest YouTube mux on record needed 4.2 s with a tenth of them inside 7 s
- * (docs/METRICS.md). A second try that starts later than about 20 s in is therefore killed before it can
- * store anything, after spending the account, and the alarm is 15 s away with fifteen minutes to work in.
- * A cold boot in front of a refusal is the case that gets near this; an ordinary refusal is ten times faster.
- */
-export const MUX_RETRY_WITHIN_MS = 20_000
 
 /**
  * WHY A YOUTUBE PAGE MUX FAILED, as one fixed word for `stage_times` (docs/METRICS.md). `bot` is the
@@ -226,11 +210,6 @@ export function ytGateWhy(detail: string): 'bot' | 'download' | 'format' | 'gate
   if (/unable to download video data|\[download\]|downloaded file is empty|fragment \d+ not found/i.test(detail)) return 'download'
   if (/requested format is not available|no video formats found/i.test(detail)) return 'format'
   return 'gate'
-}
-
-/** Does this failure get the one extra try? `tookMs` is the refused try's own wall clock. */
-export function asksAgain(turn: MuxTurn, why: YtMuxWhy, tookMs: number): boolean {
-  return turn === 'first' && why === 'bot' && tookMs <= MUX_RETRY_WITHIN_MS
 }
 
 /**
@@ -357,8 +336,9 @@ export function promisable(
  * THE TTL IS THE INLINE ATTEMPT'S MAXIMUM LIFE PLUS SLACK. An inline mux runs in `ctx.waitUntil`,
  * which Cloudflare cancels 30 s after the response; a claim older than that belongs to an isolate
  * that is gone, and honouring it would leave the video unmuxed until the alarm's own attempt. The
- * claimant releases on completion, so the TTL only matters for a cancelled one. 40 s. The extra try after
- * a bot-check refusal runs under the same claim and the same 30 s, so it needs no longer one.
+ * claimant releases on completion, so the TTL only matters for a cancelled one. 40 s.
+ *
+ * NOT YOUTUBE'S ANY MORE, whose muxes run in the object itself since 2026-12-25 (MuxRunner.start).
  *
  * THE ALARM NEVER CLAIMS: it runs inside the object, and an RPC to the object from its own alarm
  * waits on an object busy running that alarm. runMuxJob passes `claim = false` for that reason.
@@ -369,78 +349,63 @@ export function claimIsLive(claimedAt: unknown, now: number): boolean {
 }
 
 /**
- * A VIDEO YOUTUBE'S BOT CHECK HAS JUST REFUSED IS LEFT TO THE ALARM FOR A WHILE (2026-12-25).
+ * A VIDEO YOUTUBE'S BOT CHECK HAS JUST REFUSED IS LEFT ALONE FOR A WHILE (2026-12-25).
  *
- * WHAT IT STOPS. A refusal takes 2 s and frees the claim, and every render of a card with no bytes starts a
- * mux, so a refused video was asked for again by whoever looked next. Counted with every try refused in 2.3 s,
- * by the time the alarm gives up (test/yt-refused-pause.test.mjs): a converter tab polling /_card for its six
- * and a half minutes cost 40 signed-in tries, 66 once a dispatch could be two (asksAgain above), and 20 with the
- * pause. /_api/v1 asked again every 5 s for five minutes cost 43, then 66, now 16, and docs/API.md tells
- * clients to ask again. /_media 29, 48, 16. The jar is a real account.
+ * WHAT IT STOPS. A refusal takes 2 s, and every render of a card with no bytes asks for the mux, so a refused
+ * video was asked for again by whoever looked next. Counted with every try refused in 2.3 s, by the time the
+ * alarm gives up (test/yt-mux-in-runner.test.mjs): a converter tab polling /_card for its six and a half minutes
+ * cost 40 signed-in tries, and /_api/v1 asked again every 5 s for five minutes cost 43, which docs/API.md tells
+ * clients to do. The jar is a real account.
  *
- * SO A DISPATCH THE BOT CHECK REFUSED, AND THAT CAME TO NOTHING, PAUSES ITS VIDEO: no request starts a mux for
- * it until the pause ends, and each is answered at once with the card for a video that is not ready. The alarm
- * is not a request. It keeps its schedule, its own refusal starts the pause again, and its success ends it
- * (MuxRunner's deleteAll). While it is muxing, requests join it as they join any other holder.
+ * SO A RUN THE BOT CHECK REFUSED, AND THAT CAME TO NOTHING, PAUSES ITS VIDEO: MuxRunner.start answers `paused`,
+ * and the reader gets the card for a video that is not ready at once. The runner's own schedule goes on, a
+ * refusal there starts the pause again, and a success ends it with everything else the object holds.
  *
- * FORTY-FIVE SECONDS, SIZED TO OUTLAST THE ALARM'S FIRST STEP. A paste refused twice is done at about 5 s, and the
- * alarm goes off at 35. A pause of 30 s ended at 34.6, so the next reader started a mux and the alarm started its
- * own a moment later: 8.8% of videos on a link viewed once a second, 1.5% on an open tab (the review's simulation,
- * 2026-12-25). At 45 s, neither. Ten seconds over the step is room for a refusal that came quickly.
+ * FORTY-FIVE SECONDS, SIZED TO OUTLAST THE SCHEDULE'S FIRST STEP. A paste refused twice is done at about 5 s, and
+ * the next step is at 35. A pause of 30 s ended at 34.6, so a reader's try and the scheduled one followed each
+ * other within a second.
  *
- * NO LONGER THAN THAT. 155 s was tried too: it kept requests off until the alarm had had its second turn, which is
- * the cheapest for an account and the slowest for a reader (nine open tabs in ten had their video by 173 s, against
- * 82 at 30 s). Somebody still asking should get a try. What it costs is counted in docs/CREDENTIALS.md, and stays below what every one of
- * those paths cost before.
+ * NO LONGER THAN THAT. 155 s was tried too: it kept requests off until the schedule had had its second step, which
+ * is the cheapest for an account and the slowest for a reader (nine open tabs in ten had their video by 173 s,
+ * against 82 at 30 s). Somebody still asking should get a try. What it costs is counted in docs/CREDENTIALS.md.
  *
  * ONLY AFTER A REFUSAL, but whatever the second try then said: a private video met during a wave is refused,
- * asked again and only then called private, which without the pause was two tries for every request (a tab
- * cost 44, against 40 before the second try existed). A dispatch the bot check never touched is asked for again
- * by the next render, as before.
+ * asked again and only then called private, which without the pause was two tries for every request. A run the bot
+ * check never touched may be asked for again at once, except by a reader that says how long to `rest`.
  */
 export const MUX_REFUSED_PAUSE_MS = MUX_FIRST_ATTEMPT_MS + 10_000
 
-/**
- * WHAT A REQUEST THAT WANTS TO MUX IS TOLD, for MuxRunner.claim and the Node adapter's copy of it. `true`:
- * the mux is yours. `false`: somebody is running it, wait for their bytes. `'paused'`: nobody is running it
- * and nobody should start, so answer now.
- *
- * `'paused'` IS TRUTHY ON PURPOSE: during a deploy an isolate on the old code can ask an object on the new
- * one, and it then does what it always did.
- *
- * `alarmRunning` counts only for a video that has been refused. It is there so a paused reader waits for a
- * mux that really is running; for any other video a request beside the alarm behaves as it did.
- */
-export function claimAnswer(
-  s: { claimedAt: unknown; refusedAt: unknown; alarmRunning: boolean }, now: number,
-): boolean | 'paused' {
-  if (claimIsLive(s.claimedAt, now)) return false
-  if (typeof s.refusedAt !== 'number' || !Number.isFinite(s.refusedAt)) return true
-  if (s.alarmRunning) return false
-  const age = now - s.refusedAt
-  return age >= 0 && age < MUX_REFUSED_PAUSE_MS ? 'paused' : true
+/** What the runner remembers of its last failed run: when it ended, and whether the bot check was in it. */
+export type MuxFailure = { at: number; refused: boolean }
+export function muxPaused(failed: MuxFailure | undefined, rest: number, now: number): boolean {
+  if (!failed || !Number.isFinite(failed.at)) return false
+  const age = now - failed.at
+  return age >= 0 && age < Math.max(rest, failed.refused ? MUX_REFUSED_PAUSE_MS : 0)
 }
 
 /**
- * WHO IS ON A VIDEO, for a reader that waits and is not asking to mux (muxStanding in worker.ts): `busy`,
- * somebody is making it; `paused`, nobody is and nobody may start; `free`, nobody is; `lapsed`, NOBODY CAN SAY.
+ * WHO IS ON A VIDEO, for a request that lost the claim and waits (muxStanding in worker.ts): `busy`, somebody is
+ * making it; `free`, nobody is; `lapsed`, NOBODY CAN SAY. For the platforms whose requests mux themselves.
  *
- * Not simply what a claim would be told, in two places. Beside the alarm a claim is still granted for a video that
- * was never refused, and yet the alarm is making it. And a claim LAPSES after MUX_CLAIM_TTL_MS whether or not its
- * mux is done: a reader who stays connected keeps one going for as long as it takes. Called `free` or `paused`,
- * that sent waiting readers away from a download that was fine (a Bluesky video at 45 s, with the 503 at 40.6 s).
- * Only a release says that a mux is over, so until one comes a lapsed claim ends nobody's wait, and each runs to
- * its own budget, as it did before anybody asked.
+ * A CLAIM LAPSES after MUX_CLAIM_TTL_MS whether or not its mux is done: a reader who stays connected keeps one going
+ * for as long as it takes. Called `free`, that sent waiting readers away from a download that was fine (a Bluesky
+ * video at 45 s, with the 503 at 40.6 s). Only a release says that a mux is over, so until one comes a lapsed claim
+ * ends nobody's wait, and each runs to its own budget, as it did before anybody asked.
  *
  * NOT FOR EVER: a request that was cut never releases. Past the longest any mux can run, the claim is a leftover.
  */
-export type MuxStanding = 'busy' | 'lapsed' | 'paused' | 'free'
-export function standingOf(
-  s: { claimedAt: unknown; refusedAt: unknown; alarmRunning: boolean }, now: number,
-): MuxStanding {
-  if (s.alarmRunning || claimIsLive(s.claimedAt, now)) return 'busy'
-  if (typeof s.claimedAt === 'number' && now - s.claimedAt >= 0 && now - s.claimedAt < MUX_PAGE_WALL_MS) return 'lapsed'
-  return claimAnswer(s, now) === 'paused' ? 'paused' : 'free'
+export type MuxStanding = 'busy' | 'lapsed' | 'free'
+export function standingOf(claimedAt: unknown, alarmRunning: boolean, now: number): MuxStanding {
+  if (alarmRunning || claimIsLive(claimedAt, now)) return 'busy'
+  return typeof claimedAt === 'number' && now - claimedAt >= 0 && now - claimedAt < MUX_PAGE_WALL_MS ? 'lapsed' : 'free'
+}
+
+/** A run somebody can wait for, for MuxRunner and the Node adapter's copy of it. */
+export type MuxRun = { over: Promise<void>; end: () => void }
+export function newMuxRun(): MuxRun {
+  let end = (): void => {}
+  const over = new Promise<void>(resolve => { end = resolve })
+  return { over, end }
 }
 
 /**

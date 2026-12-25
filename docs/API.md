@@ -668,6 +668,8 @@ half-answer out of any cache in between.
   instead, first at 35 s where the source is a page and 140 s where it is separate tracks, then again
   at +2 min and +20 min (`MUX_RETRY_MS`, `src/muxpolicy.ts`). Each attempt may itself run to the
   container's wall, 360 s on a page mux. For a cold long video, expect minutes rather than seconds.
+  Since 2026-12-25 YouTube's muxes run in that alarm from the first try. The first request sets it off at
+  once, and a video that failed is tried again at 35 s.
   A YouTube video that YouTube's bot check has just refused is paused for 45 s (`MUX_REFUSED_PAUSE_MS`).
   A request in that time gets `muxing: true` at once and starts nothing. The first one after it does.
 - `pending: true`: `text` is the original and should have come with a translation. Usually the

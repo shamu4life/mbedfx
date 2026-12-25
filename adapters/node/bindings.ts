@@ -9,7 +9,10 @@ import type { Env } from '../../src/analytics.ts'
 import type { CacheLike, Deps } from '../../src/worker.ts'
 import type { MuxJob } from '../../src/types.ts'
 import { clearMuxGiveUp, recordMuxGiveUp, runMuxJob, scheduledDeps, scheduledSmoke } from '../../src/worker.ts'
-import { claimAnswer, firstMuxDelayMs, nextMuxDelayMs, standingOf, type MuxStanding } from '../../src/muxpolicy.ts'
+import {
+  claimIsLive, firstMuxDelayMs, muxPaused, newMuxRun, nextMuxDelayMs, standingOf,
+  type MuxFailure, type MuxRun, type MuxStanding,
+} from '../../src/muxpolicy.ts'
 
 /**
  * THE CLOUDFLARE BINDINGS, REBUILT FOR ONE NODE PROCESS. Each stand-in says what it replaces and what is
@@ -296,7 +299,7 @@ export function containerResolver(base: string, timeoutMs = 420_000) {
 type MuxPolicy = {
   first: (hasPage: boolean) => number
   next: (spent: number) => number | null
-  run: (env: Env, job: MuxJob, report: { refused?: true }) => Promise<boolean | 'gone'>
+  run: (env: Env, job: MuxJob, report: { refused?: true }, how: { asked: boolean }) => Promise<boolean | 'gone'>
 }
 
 /**
@@ -304,14 +307,13 @@ type MuxPolicy = {
  * which cannot be imported here because it extends `DurableObject` from `cloudflare:workers`.
  *
  * It is that class rebuilt line for line from the same exported pieces: runMuxJob, recordMuxGiveUp and
- * clearMuxGiveUp from src/worker.ts, and claimAnswer, firstMuxDelayMs and nextMuxDelayMs from
+ * clearMuxGiveUp from src/worker.ts, and claimIsLive, muxPaused, firstMuxDelayMs and nextMuxDelayMs from
  * src/muxpolicy.ts. So the retry schedule, the pause after a bot-check refusal and the give-up rule cannot
- * drift from production's. Four
- * points that a straight port gets wrong:
+ * drift from production's. Four points that a straight port gets wrong:
  *
  *   - `schedule`: the first caller wins. An armed alarm is left alone, or a popular video would have
  *     its mux pushed back by every paste.
- *   - `claim` CHECKS AND SETS WITH NO AWAIT BETWEEN. A Durable Object's input gates are what make the
+ *   - `claim` AND `start` CHECK AND SET WITH NO AWAIT BETWEEN. A Durable Object's input gates are what make the
  *     storage version atomic. An async Map has no gates, and one `await` between the read and the write
  *     lets two callers both win.
  *   - THE ALARM CLEARS ITS ARMED FLAG BEFORE IT RUNS. Otherwise `schedule` sees an alarm that is armed
@@ -331,13 +333,16 @@ export function inProcessMuxRunner(
   env: Env,
   track: (p: Promise<unknown>) => void,
   // `true`: nothing cuts a mux in this process, so the alarm waits for one that is running (muxOnce).
-  policy: MuxPolicy = { first: firstMuxDelayMs, next: nextMuxDelayMs, run: (e, job, report) => runMuxJob(e, job, report, true) },
+  policy: MuxPolicy = {
+    first: firstMuxDelayMs, next: nextMuxDelayMs,
+    run: (e, job, report, how) => runMuxJob(e, job, report, { ...how, joins: true }),
+  },
   log: (line: string) => void = console.error,
 ) {
   type State = {
     job?: MuxJob; attempt: number; claim?: number; timer: ReturnType<typeof setTimeout> | null
-    /** MuxRunner's REFUSED and `running`: when the bot check last refused, and whether the alarm is muxing. */
-    refused?: number; running?: boolean
+    /** MuxRunner's DUE, FAILED and `#run`. */
+    due?: number; failed?: MuxFailure; run?: MuxRun | null
   }
   const states = new Map<string, State>()
   const stateOf = (key: string): State => {
@@ -363,47 +368,58 @@ export function inProcessMuxRunner(
     s.job = undefined
     s.attempt = 0
     s.claim = undefined
-    s.refused = undefined
+    s.due = undefined
+    s.failed = undefined
   }
-  const about = (s: State | undefined) =>
-    ({ claimedAt: s?.claim, refusedAt: s?.refused, alarmRunning: s?.running === true })
 
   async function alarm(key: string): Promise<void> {
     const s = states.get(key)
     if (!s) return
     s.timer = null
-    s.running = true
+    const run = s.run ??= newMuxRun()
     try {
       const job = s.job
       if (!job) {
         forget(s)
         return
       }
-      const attempt = s.attempt
+      const { due } = s
+      const asked = due !== undefined && Date.now() < due
       let done: boolean | 'gone' = false
       let threw = false
       const report: { refused?: true } = {}
       try {
-        done = await policy.run(env, job, report)
+        done = await policy.run(env, job, report, { asked })
       } catch {
         done = false
         threw = true
       }
-      if (report.refused) s.refused = Date.now()
-      const next = policy.next(attempt)
-      if (done || next === null) {
-        if (done) await clearMuxGiveUp(env, job.key)
-        else await recordMuxGiveUp(env, job, threw)
+      if (done) {
+        await clearMuxGiveUp(env, job.key)
         forget(s)
         return
       }
-      s.attempt = attempt + 1
+      const now = Date.now()
+      s.failed = { at: now, refused: report.refused === true }
+      if (due !== undefined && now < due) {
+        arm(key, s, due - now)
+        return
+      }
+      const next = policy.next(s.attempt)
+      if (next === null) {
+        await recordMuxGiveUp(env, job, threw)
+        forget(s)
+        return
+      }
+      s.attempt += 1
+      s.due = now + next
       arm(key, s, next)
     } catch (err) {
       log(`mux alarm failed: ${scrub(err)}`)
     } finally {
-      s.running = false
+      s.run = null
       tidy(key)
+      run.end()
     }
   }
 
@@ -416,21 +432,36 @@ export function inProcessMuxRunner(
           s.job = job
           arm(key, s, policy.first(!!job.source?.page))
         },
-        async claim(): Promise<boolean | 'paused'> {
+        /** MuxRunner.start, whose comment has the reasons. A timer of 0 is its alarm set to now. */
+        async start(job: MuxJob, rest = 0): Promise<'started' | 'busy' | 'paused'> {
           const s = stateOf(key)
-          const told = claimAnswer(about(s), Date.now())
-          if (told === true) s.claim = Date.now()
-          return told
+          if (s.run) return 'busy'
+          if (muxPaused(s.failed, rest, Date.now())) return 'paused'
+          s.run = newMuxRun()
+          if (!s.job) {
+            s.job = job
+            s.due = Date.now() + policy.first(!!job.source?.page)
+          }
+          arm(key, s, 0)
+          return 'started'
+        },
+        async over(): Promise<void> {
+          await states.get(key)?.run?.over
+        },
+        async claim(): Promise<boolean> {
+          const s = stateOf(key)
+          if (claimIsLive(s.claim, Date.now())) return false
+          s.claim = Date.now()
+          return true
         },
         async standing(): Promise<MuxStanding> {
-          return standingOf(about(states.get(key)), Date.now())
+          const s = states.get(key)
+          return standingOf(s?.claim, !!s?.run, Date.now())
         },
-        async release(refused = false): Promise<void> {
+        async release(): Promise<void> {
           const s = states.get(key)
           if (!s) return
           s.claim = undefined
-          // Only with an alarm to come, MuxRunner's rule. Here `tidy` keeps it: with no job left it forgets the key.
-          if (refused) s.refused = Date.now()
           tidy(key)
         },
       }

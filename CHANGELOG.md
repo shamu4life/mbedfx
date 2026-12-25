@@ -245,11 +245,15 @@ Nobody else has anything to do.
   the counts. A tab left open on a refused video now asks YouTube less often, so it can wait longer for
   it. In a simulation of 300 videos with 57% of tries refused, nine tabs in ten had their video within
   72 seconds, up from 40, or within 157, up from 71, when the refusals came in waves.
-- **A YouTube video that takes longer than 30 seconds to fetch no longer gets stuck.** Cloudflare cuts a
-  download off 30 seconds after the card goes out. The cut one stayed on the books, so later cards could
+- **A slow YouTube video is ready as soon as its download ends.** Cloudflare cuts off whatever a request
+  started 30 seconds after the card goes out, and a download that was cut began again from nothing. On
+  2026-12-25 that happened to 8 of 28 new videos, which were ready after 53 to 63 seconds. YouTube
+  downloads now run in the video's own Durable Object, which gets 15 minutes and runs one at a time.
+  `/_media` stays with a long download until it ends, where it used to give up after about 34 seconds.
+- **A download that was cut off no longer blocks its video.** It stayed on the books, so later cards could
   keep saying the video was on its way after it had been stored, and the scheduled tries could wait for it
-  and fetch nothing. It's now dropped within 5 seconds. `/_media` also stays with a long download that is
-  still running, where it used to give up after about 34 seconds.
+  and fetch nothing. It's now dropped within 5 seconds. This is for the platforms whose downloads still run
+  in the request, such as Bluesky and Reddit.
 - **A long translated post keeps its "🌐 Translated from…" line.** When the English filled the card, the
   line was cut off with everything after it, so a machine translation read as the author's own words. The
   translation is now cut a little shorter to leave room for it.

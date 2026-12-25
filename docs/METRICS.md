@@ -108,7 +108,7 @@ env.AE?.writeDataPoint({ blobs: mark ? [platform, outcome, client, mark] : [plat
 | `blob3` | client class | `discord` `telegram` `other-bot` `human`, or `none` on a `mux_*` row (`card_degraded` carries a real one; see below) |
 | `blob4` | the account-pool probe's mark | `pool_probe` on a `login_*` row the probe made (since 2026-12-05, `src/poolprobe.ts`); empty on a reader's. A `translate*` row puts the render that asked there since 2026-12-23: `head`, `activity` or `card` ([below](#reading-translate_pending)). The `stage_times` row uses it for its route ([below](#stage_times)) |
 | `double1` | the literal `1` | always |
-| `double2` | elapsed milliseconds, a code, or a duration | `mux_*` rows carry milliseconds; `wait_users`/`wait_api` rows carry the digits between the wait id's `9` and the real id (`105` = a/5, `50406` = p/4/6; `600`/`601` were d's control and variant, used once on 2026-11-25 for issue #49 and retired that day; `700`/`701` were e's control and component-embed variant, used once on 2026-11-26 and retired that day, [below](#the-component-embed-paste-_waite-2026-11-26)); `wait_media` rows carry the slot digit × 100 + n (`206` = media/6, `506` = mediap/6); since 1.15.0 `card_promised` carries the video's duration in seconds, `video_wait` a join code (3 warm, 0 held here, 1 polling another isolate), `video_ok`/`video_fail` the milliseconds the client waited; `0` on every other row |
+| `double2` | elapsed milliseconds, a code, or a duration | `mux_*` rows carry milliseconds; `wait_users`/`wait_api` rows carry the digits between the wait id's `9` and the real id (`105` = a/5, `50406` = p/4/6; `600`/`601` were d's control and variant, used once on 2026-11-25 for issue #49 and retired that day; `700`/`701` were e's control and component-embed variant, used once on 2026-11-26 and retired that day, [below](#the-component-embed-paste-_waite-2026-11-26)); `wait_media` rows carry the slot digit × 100 + n (`206` = media/6, `506` = mediap/6); since 1.15.0 `card_promised` carries the video's duration in seconds, `video_wait` a join code (3 warm, 0 held here, 1 neither; a YouTube video is never 0 since 2026-12-25), `video_ok`/`video_fail` the milliseconds the client waited; `0` on every other row |
 | `timestamp` | set by the runtime | `DateTime`, always UTC |
 
 Columns are 1-based: the first `blobs` element is `blob1`, and there is no `blob0`. `writeDataPoint`
@@ -291,8 +291,8 @@ WHERE timestamp > NOW() - INTERVAL '24' HOUR AND blob1 = 'yt'
 asking for the video. `asked - served - refused` counts hang-ups, and each one pairs with a
 `clientDisconnected` invocation row at the same second (below) whose wall time is how long Discord
 waited. That pairing is why `video_wait` is written before the wait starts. `dispatched_here` counts
-the downloads `/_media` started itself. Until 2026-12-25 it also counted requests that went on waiting
-because another isolate had the video. `blob3` is `human` on the `video_*` rows, because Discord's
+the videos nobody was fetching until `/_media` asked for them. Until 2026-12-25 it also counted requests
+that went on waiting because another isolate had the video. `blob3` is `human` on the `video_*` rows, because Discord's
 media proxy sends a browser UA on purpose (`src/classify.ts`). `card_promised` carries the duration in
 `double2`, so the ceiling can be widened per length, from data instead of argument:
 
@@ -320,6 +320,7 @@ rows, so it never affects their average.
 | `double3` | the container's own run time in ms, or `-1` when unknown |
 | `double4` | ms to stream the file into R2 and check it |
 | `double5` | seconds the container process had been up, or `-1`. A small number means a cold boot |
+| `double6` | YouTube `page` rows with `first` in `blob7`, since 2026-12-25: ms between the time the video's Durable Object alarm was set for and the moment it ran. A reader waits this long before the download starts. Cloudflare says it is usually a few milliseconds and can be up to a minute |
 
 `double2 - double3` is the time spent before the run started.
 
@@ -335,11 +336,14 @@ GROUP BY platform, route, variant
 ```
 
 A YouTube mux that YouTube's bot check refuses is tried once more at once, on another container
-(`asksAgain`, `src/muxpolicy.ts`), so one mux can leave two `stage_times` rows. The `mux_*` rows still
+(`MuxTurn`, `src/muxpolicy.ts`), so one mux can leave two `stage_times` rows. The `mux_*` rows still
 count it once, by how it ended, and `mux_ok`'s milliseconds include the refused try. If the
 second try fails too, the video is paused for 45 seconds (`MUX_REFUSED_PAUSE_MS`). Its cards still count
-`card_degraded`, with no `mux_*` or `stage_times` row beside them, because nothing was started. A try that
-Cloudflare cuts off, 30 seconds after the response, writes no row at all.
+`card_degraded`, with no `mux_*` or `stage_times` row beside them, because nothing was started.
+
+A mux that runs in a request is cut off by Cloudflare 30 seconds after the response, and then it writes no
+row at all. Bluesky, Reddit and the other platforms are still muxed that way. YouTube was until 2026-12-25,
+so the slowest tries are missing from its earlier rows.
 
 ```sql
 -- How often YouTube's bot check refuses, and how often the second try gets through.

@@ -95,11 +95,15 @@ const fakeR2 = (seed = {}) => {
     async delete(k) { store.delete(k) },
   }
 }
-/** An instance with a loaded pool, a container that records and refuses, and an alarm that records. */
+/**
+ * An instance with a loaded pool, a container that records and refuses, and a runner that records what it was asked to
+ * start and does it, as MuxRunner does since 2026-12-25 (test/yt-mux-in-runner.test.mjs has the real one).
+ */
 function instance({ r2 = fakeR2(), cache = fakeCache() } = {}) {
   const container = []
   const alarms = []
   const armedAt = []
+  const runs = new Map()
   const rows = []
   const work = []
   const env = {
@@ -111,7 +115,16 @@ function instance({ r2 = fakeR2(), cache = fakeCache() } = {}) {
         async fetch(_url, init) { container.push({ at: Date.now(), ...JSON.parse(init.body) }); return new Response('{"error":"mux failed"}', { status: 502 }) },
       }),
     },
-    MUX_RUNNER: { getByName: key => ({ async schedule() { alarms.push(key); armedAt.push(Date.now()) }, async claim() { return true }, async release() {} }) },
+    MUX_RUNNER: { getByName: key => ({
+      async start(job) {
+        if (runs.has(key)) return 'busy'
+        alarms.push(key); armedAt.push(Date.now())
+        runs.set(key, runMuxJob(env, job, {}, { asked: true }).catch(() => false).finally(() => runs.delete(key)))
+        return 'started'
+      },
+      async over() { await runs.get(key) },
+      async schedule() { throw new Error('a YouTube page is started, not scheduled') },
+    }) },
     TRANSLATE_GOOGLE: 'off',
     YT_ACCOUNTS: JSON.stringify([{ label: 'yt1', cookies: JAR }]),
   }
@@ -423,8 +436,10 @@ test('THE SECOND ASK GETS ONE SECOND, or what is left of the first one\'s 4.5', 
 test('THE EARLY START STAYS INSIDE ITS CAP: with two muxes running, a third waits for its own Post', async () => {
   // SPECULATIVE_MUX_CAP is 2 per isolate. A fresh module instance, because these muxes never answer and would
   // cap out every test after this one. settleMux is not under the cap, so the third still muxes in the end.
+  // With no runner, since 2026-12-25: with one, YouTube's muxes are the runner's and fill no place in the isolate.
   const own = await import('../src/worker.ts?isolate=cap')
   const it = instance()
+  delete it.env.MUX_RUNNER
   it.deps.fetchPost = own.liveFetchPost
   const started = []
   it.env.MEDIA_RESOLVER = { getByName: () => ({ fetch: (_u, init) => { started.push({ at: Date.now(), page: JSON.parse(init.body).page }); return new Promise(() => {}) } }) }

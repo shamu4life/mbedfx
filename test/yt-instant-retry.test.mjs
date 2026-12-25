@@ -3,7 +3,7 @@ import assert from 'node:assert/strict'
 import { YT_MUX_BOT_MS, handle, runMuxJob } from '../src/worker.ts'
 import { refKey } from '../src/refkey.ts'
 import { encodeStatusId } from '../src/statusid.ts'
-import { MUX_PAGE_WALL_MS, MUX_RETRY_WITHIN_MS, asksAgain, ytGateWhy } from '../src/muxpolicy.ts'
+import { MUX_PAGE_WALL_MS, ytGateWhy } from '../src/muxpolicy.ts'
 
 /**
  * YOUTUBE'S BOT CHECK GETS ONE MORE TRY AT ONCE (2026-12-25).
@@ -11,7 +11,7 @@ import { MUX_PAGE_WALL_MS, MUX_RETRY_WITHIN_MS, asksAgain, ytGateWhy } from '../
  * Measured on production on 2026-12-24 and 12-25: YouTube refused 13 of 23 page muxes in fifteen minutes with
  * "Sign in to confirm you're not a bot", jar and all, following neither the video nor the container, each in
  * about 2 s. A second ask usually works, and the next one used to be the alarm's, 35 s away. The why and the
- * limits are at asksAgain in src/muxpolicy.ts.
+ * limits are at MuxTurn in src/muxpolicy.ts.
  *
  * NO NETWORK. oEmbed and Innertube are answered here and every other host throws; the container is a stub.
  * The ids are made up, and each test has its own, because muxInflight is a module-level map.
@@ -143,18 +143,13 @@ test('ONLY YOUTUBE GETS IT, whatever another platform\'s error says', async () =
   }
 })
 
-test('A REFUSAL THAT TOOK TOO LONG IS LEFT TO THE ALARM: a try that starts near the 30 s ceiling is killed before it can store anything', async t => {
-  assert.equal(asksAgain('first', 'bot', MUX_RETRY_WITHIN_MS), true)
-  assert.equal(asksAgain('first', 'bot', MUX_RETRY_WITHIN_MS + 1), false)
-  assert.equal(asksAgain('retry', 'bot', 1), false)
-  assert.equal(asksAgain('first', 'gate', 1), false)
-  assert.ok(MUX_RETRY_WITHIN_MS + 7_000 < 30_000, 'a tenth of successful muxes fit in what is left of the 30 s')
+test('A SLOW REFUSAL GETS ITS SECOND TRY TOO, because the run it belongs to is not cut at 30 s', async t => {
+  // REWRITTEN 2026-12-25. It used to get none after 20 s, when the run belonged to a request that ended ten seconds
+  // later. A container that has just woken can take that long to say no, and it is when a second try is worth most.
   t.mock.timers.enable({ apis: ['Date'] })
-  for (const [id, took, calls] of [['slow-aaaa01', MUX_RETRY_WITHIN_MS - 1000, 2], ['slow-aaaa02', MUX_RETRY_WITHIN_MS + 1000, 1]]) {
-    const c = container(() => { t.mock.timers.tick(took); return refusal() }, refusal)
-    await dispatch(id, c, JAR)
-    assert.equal(c.calls.length, calls, `a refusal after ${took} ms`)
-  }
+  const c = container(() => { t.mock.timers.tick(60_000); return refusal() }, video)
+  const { done } = await dispatch('slow-aaaa01', c, JAR)
+  assert.deepEqual([done, c.calls.length], [true, 2])
 })
 
 test('THE REASON IS READ THE WAY YOUTUBE AND THE CONTAINER SEND IT, and turned into one fixed word', () => {

@@ -17,7 +17,7 @@ import {
   type TranslateSeam,
 } from './analytics.ts'
 import {
-  MUX_GAVE_UP_NOTE, MUX_PAGE_WALL_MS, asksAgain, gaveUpIsFresh, muxFailKey, promisable, ytGateWhy, ytPromiseOn,
+  MUX_GAVE_UP_NOTE, MUX_PAGE_WALL_MS, gaveUpIsFresh, muxFailKey, promisable, ytGateWhy, ytPromiseOn,
   type MuxStanding, type MuxTurn, type YtMuxWhy,
 } from './muxpolicy.ts'
 import { runSmoke, smokeOutcome, SMOKE_CHECKS, SMOKE_CLIENT, type SmokeResult } from './smoke.ts'
@@ -382,6 +382,7 @@ function startMuxEarly(ref: PostRef, env: Env, ctx: ExecutionContext): void {
   const key = `mux/${refKey(ref)}/${pre.index}`
   // The alarm gets the same job, for settleMux's reason: this render may be cancelled, and the 30-second
   // waitUntil ceiling means the videos most worth starting early are the ones an early start cannot finish.
+  // (A YouTube page mux runs in the alarm from the start and needs only the second line.)
   ctx.waitUntil(scheduleMux(env, key, refKey(ref), pre.source))
   ctx.waitUntil(muxOnce(env, key, pre.source, refKey(ref), jarPlatform(ref)).catch(() => null))
 }
@@ -2164,11 +2165,14 @@ function withResolver(post: Post, env: Env): Post {
 const notReady = () => new Response(null, { status: 503, headers: { 'cache-control': 'no-store' } })
 
 /**
- * How long a cold yt /_media request waits for ANOTHER isolate's mux before starting its own, and
- * how often it looks. 9s is Discord's measured per-card budget less the head and document (it hangs
+ * How long a cold yt /_media request with NO RUNNER to ask waits for another isolate's mux before starting its
+ * own, and how often it looks. 9s is Discord's measured per-card budget less the head and document (it hangs
  * up at ~10s from the head fetch; the video fetch opens ~1s later), so a poll that outlives it was
  * never going to serve that crawl anyway. 250ms is one R2 head per tick — cheap, and finer than the
  * mux's own granularity. See serveMuxed.
+ *
+ * WITH A RUNNER IT IS HOW LONG /_media LEAVES A VIDEO ALONE AFTER A FAILED TRY (MuxRunner.start's `rest`). Some
+ * clients ask for a file again the moment it fails, and what spaced their tries was this look.
  */
 const MEDIA_JOIN_MS = 9_000
 const MEDIA_JOIN_POLL_MS = 250
@@ -2228,6 +2232,8 @@ async function serveMuxed(
      * not response-cached, so /_media/{ref}/{i} re-derives the remux entry and retries — and the DO is
      * addressed by the mux key, so a second arming for a video settleMux already armed is a no-op.
      * A warm range request pays one cheap DO wake that finds the R2 head and deletes itself.
+     *
+     * NOT A YOUTUBE PAGE, whose schedule starts with its first run (MuxRunner.start): scheduleMux does nothing.
      */
     ctx.waitUntil(scheduleMux(env, key, refKey(ref), source))
     /**
@@ -2242,57 +2248,27 @@ async function serveMuxed(
     let head: { size: number } | null = await cache.head(key)
     const held = muxLive(key) !== undefined
     count(env, ref.p, 'video_wait', client, head ? 3 : held ? 0 : 1)
-    /**
-     * JOIN ANOTHER ISOLATE'S BYTES BEFORE STARTING A SECOND DOWNLOAD. muxInflight is isolate-local
-     * and says so; Discord's media proxy lands wherever it lands. On a cold yt `{page}` video whose
-     * mux this isolate does not hold, the head render's isolate is almost certainly producing it
-     * right now on the same one-vCPU container slot — a second yt-dlp there is the CPU that decides
-     * whether either finishes in time. So poll the bucket first, and dispatch only when that has found
-     * nothing and the claim is ours (`video_dispatch`: rare, or the head's early dispatch is not reaching
-     * the proxy's isolate).
-     * Bounded to yt + page: for every other platform and source this route is the only dispatcher.
-     */
     const yt = ref.p === 'yt' && !!source.page
-    let paused = false
-    if (!head && !held && yt) {
-      /**
-       * THE LOOK ENDS EARLY FOR TWO REASONS. The video is paused (MUX_REFUSED_PAUSE_MS): nobody is making it and
-       * this request may not start one, so it answers now, the same 503 as any mux not ready. Or somebody was
-       * making it and has stopped, and then this request goes on to its own dispatch.
-       *
-       * NOBODY AT ALL FROM THE START KEEPS THE NINE SECONDS, though there is nothing to look for. They are what
-       * spaces the tries of somebody who asks for a file that fails and asks again at once.
-       */
-      let seen = false
-      head = await pollHead(cache, key, MEDIA_JOIN_MS, async () => {
-        const now = await muxStanding(env, key)
-        seen ||= now === 'busy'
-        paused = now === 'paused'
-        return paused || (seen && now === 'free')
-      })
-    }
-    if (!head && !paused) {
+    /**
+     * WITH NO RUNNER, LOOK FOR ANOTHER ISOLATE'S BYTES BEFORE STARTING A SECOND DOWNLOAD. muxInflight is
+     * isolate-local and Discord's media proxy lands wherever it lands, so on a cold yt `{page}` video the head
+     * render's isolate is almost certainly making it right now, on the same one-vCPU container slot. With a runner
+     * there is nothing to look for: it says who is on the video, and this waits for that run.
+     */
+    if (!head && !held && yt && !env.MUX_RUNNER) head = await pollHead(cache, key, MEDIA_JOIN_MS)
+    if (!head) {
       // `.catch(() => null)` for waitUntil only — handing the runtime a rejecting promise is not the
       // same as keeping the work alive. The awaited `work` is the UNcaught one, so a throw still
       // reaches the console.error below rather than being swallowed into an indistinguishable 503.
       const work = muxOnce(env, key, source, refKey(ref), jarPlatform(ref), {
-        // COUNTED WHEN THE MUX IS REALLY OURS, not when the look ran out: the claim may still say that somebody
-        // else has it, and then nothing is dispatched here.
-        won: yt ? () => count(env, ref.p, 'video_dispatch', client) : undefined,
+        rest: MEDIA_JOIN_MS,
+        // Counted when this request is what set the mux off, and not when it found somebody else's.
+        told: who => { if (yt && who === 'started') count(env, ref.p, 'video_dispatch', client) },
       })
       ctx.waitUntil(work.catch(() => null))
-      // NO DEADLINE HERE, so this is the one reader that waits for a whole dispatch: its ceiling is the
-      // container's page wall, and ensureMuxed holds the second try after a bot-check refusal inside it.
+      // NO DEADLINE HERE, so this is the one reader that waits for a whole run: its ceiling is the container's
+      // page wall, and ensureMuxed holds the second try after a bot-check refusal inside it.
       head = await work
-      /**
-       * STILL SOMEBODY ELSE'S, AND STILL RUNNING: stay with it. What came back empty then was only the wait for
-       * the holder (MUX_JOIN_MS), and a long video in the alarm takes longer than that. This reader has always
-       * been the patient one, up to the container's wall, and it stops as soon as nobody is on it.
-       */
-      if (!head && yt) {
-        head = await pollHead(cache, key, MUX_PAGE_WALL_MS - (Date.now() - enteredAt),
-          async () => await muxStanding(env, key) !== 'busy')
-      }
     }
     if (!head) {
       count(env, ref.p, 'video_fail', client, Date.now() - enteredAt)
@@ -2873,7 +2849,6 @@ export function logDetail(body: string): string {
 
 async function ensureMuxed(
   env: Env, key: string, from: Media['remux'], slotKey: string, platform: CredentialPlatform | null,
-  /** Told `refused` when YouTube's bot check refused a try and nothing came of the dispatch. See MUX_REFUSED_PAUSE_MS. */
   report: MuxReport = {},
 ): Promise<{ size: number } | null> {
   const { MEDIA_RESOLVER: resolver, MEDIA_CACHE: cache } = env
@@ -2925,7 +2900,8 @@ async function ensureMuxed(
   for (let i = 0; i < attempts.length; i++) {
     const { body, turn } = attempts[i]
     const route: MuxStage['route'] = typeof body.page === 'string' ? 'page' : 'tracks'
-    const ytOf = (why: YtMuxWhy): Pick<MuxStage, 'yt'> => (site === 'yt' && route === 'page' ? { yt: { turn, why } } : {})
+    const ytOf = (why: YtMuxWhy): Pick<MuxStage, 'yt' | 'lagMs'> => (site === 'yt' && route === 'page'
+      ? { yt: { turn, why }, ...(turn === 'first' ? { lagMs: report.lagMs } : {}) } : {})
     const t0 = Date.now()
     // THE SECOND TRY GOES TO THE NEXT SLOT, a different container, so one bad instance is not asked twice. The
     // refusals followed no slot, so that is not known to help, and it has a price: the next slot may be asleep,
@@ -2979,17 +2955,17 @@ async function ensureMuxed(
     const why = ytWhy(outcome, detail)
     countStage(env, site, { route, result: 'fail', fetchMs, r2Ms: 0, ...stageOfError(detail), ...ytOf(why) })
     // SET AT THE REFUSAL AND TAKEN BACK ONLY BY A SUCCESS, so it holds however the dispatch ends: refused again,
-    // refused too slowly for a second try, or a second try that failed some other way, got no answer or could
-    // not be stored. Left out, that last group would cost two tries for every request where it used to be one.
+    // or a second try that failed some other way, got no answer or could not be stored. Left out, that last
+    // group would cost two tries for every request where it used to be one.
     if (site === 'yt' && route === 'page' && why === 'bot') report.refused = true
     /**
-     * REFUSED BY YOUTUBE'S BOT CHECK: ASK ONCE MORE, NOW. See asksAgain in src/muxpolicy.ts for the
+     * REFUSED BY YOUTUBE'S BOT CHECK: ASK ONCE MORE, NOW. See MuxTurn in src/muxpolicy.ts for the
      * measurement and for why no other failure gets this.
      *
-     * HERE AND NOT IN A CALLER, because this function is what every waiter is waiting on. One muxInflight
-     * promise and one claim cover both tries, so the head, the document, /_media, a prewarm and another
-     * isolate's poll all get the second answer, and none of their budgets moves: settleMux's race is still
-     * cut at its own deadline, and a card that is out of time still ships the still.
+     * HERE AND NOT IN A CALLER, because this function is what every waiter is waiting on. One run covers both
+     * tries, so the head, the document, /_media and a prewarm all get the second answer, and none of their
+     * budgets moves: settleMux's race is still cut at its own deadline, and a card that is out of time still
+     * ships the still.
      *
      * THE SAME BODY, so the same account. Not a fresh pick from the pool: that could draw an entry with no
      * jar and turn a logged-in dispatch anonymous.
@@ -2998,7 +2974,7 @@ async function ensureMuxed(
      * This refusal is in `stage_times`, and in the log, where `wrangler tail` would otherwise lose sight
      * of every refusal the second try repairs.
      */
-    if (site === 'yt' && route === 'page' && asksAgain(turn, why, fetchMs)) {
+    if (site === 'yt' && route === 'page' && why === 'bot' && turn === 'first') {
       refused = { outcome, detail: logDetail(detail) }
       console.error('mux refused by the bot check, asking once more', key, attempt.status, refused.detail)
       attempts.push({ body, turn: 'retry' })
@@ -3059,11 +3035,11 @@ async function ensureMuxed(
  *
  * `beat` SAYS THAT ITS OWNER IS STILL THERE. Cloudflare cuts an inline mux 30 s after the response, and what it
  * cuts simply stops: no `finally` runs and the promise never settles (workerd 2026-11-27 throws at whoever
- * waits on it, at the cut or at once afterwards). The entry stayed behind for the life of the isolate. Cards joined it and said `muxing` with the bytes already in R2, the alarm joined it and spent its
- * attempts without a container call, and it filled a place under SPECULATIVE_MUX_CAP. True of any long first try
- * since the map was written; found on 2026-12-25 because a second try after a refusal runs past the cut more
- * often. A timer stops with the request it belongs to (measured in workerd, 2026-12-25), so an entry whose timer has
- * gone quiet has no owner.
+ * waits on it, at the cut or at once afterwards). The entry stayed behind for the life of the isolate. Cards joined
+ * it and said `muxing` with the bytes already in R2, the alarm joined it and spent its attempts without a container
+ * call, and it filled a place under SPECULATIVE_MUX_CAP. Found on 2026-12-25 with YouTube, whose muxes have left this
+ * map since (muxByRunner), and as true of any other platform's. A timer stops with the request it belongs to
+ * (measured in workerd, 2026-12-25), so an entry whose timer has gone quiet has no owner.
  */
 type MuxEntry = { p: Promise<{ size: number } | null>; muxing: boolean; beat: number }
 const muxInflight = new Map<string, MuxEntry>()
@@ -3125,33 +3101,86 @@ async function muxJoined(env: Env, key: string, entry: MuxEntry): Promise<{ size
  *
  * NOT A LOCK, for the same reason muxInflight is not one: isolate-local, and two isolates can exceed
  * it together. It bounds the amplification, it does not serialize the work.
+ *
+ * YOUTUBE NO LONGER FILLS IT ON CLOUDFLARE (2026-12-25), because the runner's objects hold those downloads and not
+ * the isolate. What it bounded there was little: settleMux starts the same video a moment later without asking the
+ * cap, and an id YouTube denies starts nothing anywhere. On Node the runner shares the process, so it still does.
  */
 const SPECULATIVE_MUX_CAP = 2
-/** What a dispatch learned beyond its null, for whoever started it. See MUX_REFUSED_PAUSE_MS. */
-type MuxReport = { refused?: true }
+/**
+ * Between the runner and its mux, out of band because every truthy answer from runMuxJob ends the job. `refused`
+ * comes back: YouTube's bot check refused a try and nothing came of the dispatch (MUX_REFUSED_PAUSE_MS). `lagMs`
+ * goes in, for the counter (MuxStage.lagMs).
+ */
+export type MuxReport = { refused?: true; lagMs?: number }
 type MuxOptions = {
   /** Set ONLY by the alarm, which runs inside the object it would be claiming from. */
   alarm?: true
   /** With `alarm`: wait for a mux already running in this process, where nothing is ever cut. See muxOnce. */
   joins?: boolean
-  /**
-   * The alarm's way to hear that its own dispatch was refused. Left empty when this call joins work already
-   * running here: that work's own release tells the object.
-   */
   report?: MuxReport
-  /** Called when this call's own mux starts: not for a join, and not for a claim that was lost. */
-  won?: () => void
+  /** Called once it is known that somebody is on the video: this call's own mux, or one it found. Not if nobody is. */
+  told?: (who: 'started' | 'busy') => void
+  /** How long this reader leaves a YouTube video alone after a failed run. See MuxRunner.start. */
+  rest?: number
 }
+
+/**
+ * YOUTUBE'S PAGE MUXES RUN IN THE RUNNER, NOT IN THE REQUEST THAT WANTS THEM (2026-12-25). See MuxRunner.start for
+ * why. What a request does is ask, wait for the run to end, and look in the bucket.
+ *
+ * WHAT IT ASKS IS THE ONE OBJECT PER VIDEO, so the claim, the poll for another isolate's bytes and muxInflight have
+ * no part in it: whoever asks second is told `busy` and waits for the same run. A reader that hangs up, or is cut,
+ * takes nothing with it.
+ *
+ * `undefined` WHEN THE RUNNER COULD NOT BE ASKED: the call failed, or the object is still on the code from before
+ * `start` (a deploy replaces objects one at a time). The caller then muxes here, as every other platform does.
+ */
+const inRunner = (env: Env, key: string, slotKey: string, source: Media['remux']): boolean =>
+  !!source?.page && muxPlatformOf(slotKey) === 'yt' && !!env.MUX_RUNNER?.getByName(key).start
+async function muxByRunner(
+  env: Env, key: string, source: Media['remux'], slotKey: string, { told, rest }: MuxOptions,
+): Promise<{ size: number } | null | undefined> {
+  const { MEDIA_CACHE: cache, MUX_RUNNER: runners } = env
+  if (!cache || !runners || !source?.page) return null
+  const [stored, gaveUp] = await Promise.all([cache.head(key), muxGaveUp(env, key)])
+  if (stored || gaveUp) return stored
+  const t0 = Date.now()
+  const runner = runners.getByName(key)
+  const who = await runner.start?.({ key, slotKey, source: { page: source.page } }, rest).catch(() => undefined)
+  if (!who) return undefined
+  if (who !== 'paused') {
+    told?.(who)
+    // A call that breaks here is an object that was reset. Its alarm is run again, and the next look finds the bytes.
+    await runner.over?.().catch(() => undefined)
+  }
+  const head = await cache.head(key)
+  if (head && who === 'busy') countMux(env, 'yt', 'mux_joined', Date.now() - t0)
+  return head
+}
+
 function muxOnce(
   env: Env, key: string, source: Media['remux'], slotKey: string, platform: CredentialPlatform | null,
-  { alarm, joins, report, won }: MuxOptions = {},
+  options: MuxOptions = {},
+): Promise<{ size: number } | null> {
+  if (options.alarm || !inRunner(env, key, slotKey, source)) return muxHere(env, key, source, slotKey, platform, options)
+  return muxByRunner(env, key, source, slotKey, options).then(async head => {
+    if (head !== undefined) return head
+    await armMux(env, key, slotKey, source)
+    return muxHere(env, key, source, slotKey, platform, options)
+  })
+}
+
+function muxHere(
+  env: Env, key: string, source: Media['remux'], slotKey: string, platform: CredentialPlatform | null,
+  { alarm, joins, report, told }: MuxOptions,
 ): Promise<{ size: number } | null> {
   const start = (): Promise<{ size: number } | null> => {
     const entry = { muxing: !!alarm, beat: Date.now() } as MuxEntry
     const beating = quiet(setInterval(() => { entry.beat = Date.now() }, MUX_BEAT_MS))
     const work = alarm
       ? ensureMuxed(env, key, source, slotKey, platform, report)
-      : muxClaimed(env, key, source, slotKey, platform, () => { entry.muxing = true; won?.() })
+      : muxClaimed(env, key, source, slotKey, platform, who => { entry.muxing ||= who === 'started'; told?.(who) })
     // Only its own entry: the alarm may have replaced one that settles later.
     entry.p = work.finally(() => {
       clearInterval(beating)
@@ -3162,12 +3191,14 @@ function muxOnce(
   }
   const running = muxLive(key)
   if (!running) return start()
-  if (!alarm) return muxJoined(env, key, running)
+  if (!alarm) {
+    told?.('busy')
+    return muxJoined(env, key, running)
+  }
   /**
-   * ON CLOUDFLARE THE ALARM JOINS NOTHING IT FINDS HERE. An entry a request left is of no use to it. A wait may
-   * be a wait for the alarm itself: MuxRunner says it is running before runMuxJob has asked oEmbed, so a request
-   * that arrives in between loses the claim to it. And a mux in a request is cut 30 s after the response, so an
-   * alarm that waited for one would start its own only after that, later than if it had not looked. Its own mux
+   * ON CLOUDFLARE THE ALARM JOINS NOTHING IT FINDS HERE. An entry a request left is of no use to it. A wait is
+   * only a poll for another isolate's bytes. And a mux in a request is cut 30 s after the response, so an alarm
+   * that waited for one would start its own only after that, later than if it had not looked. Its own mux
    * takes the entry's place, and a request here joins that. The cost is a second download beside an inline one
    * that would have made it, which is what already happens when the two are in different isolates.
    *
@@ -3187,22 +3218,18 @@ function muxOnce(
 const MUX_JOIN_MS = 25_000
 
 /**
- * ONE MUX PER VIDEO WORLDWIDE (1.15.1) — see MUX_CLAIM_TTL_MS in muxpolicy.ts for the measurement.
+ * ONE MUX PER VIDEO WORLDWIDE (1.15.1), for a mux that runs in a request — see MUX_CLAIM_TTL_MS in
+ * muxpolicy.ts for the measurement.
  * The MuxRunner object for this key says who runs it. The winner runs ensureMuxed and releases when
  * the attempt ends, success or failure; everyone else polls the bucket for the winner's bytes and
  * counts the join (`mux_joined`, double2 = the wait). A runner with no claim() — a stand-in from
  * before this — or a failed RPC dispatches exactly as before: the claim is an optimisation, and a
  * second download is the failure it prevents, not a correctness bug.
- *
- * A THIRD ANSWER SINCE 2026-12-25: 'paused', for a video YouTube's bot check has just refused
- * (MUX_REFUSED_PAUSE_MS). Nobody is making it and this caller must not, so it is told so at once: null, or
- * the bytes if the alarm has stored them since. Its card degrades to the still like any other whose mux
- * did not land, uncached. With no runner bound there is no alarm to leave the video to, so no pause either.
  */
 async function muxClaimed(
   env: Env, key: string, source: Media['remux'], slotKey: string, platform: CredentialPlatform | null,
-  /** Called once the claim is won, when this stops being a wait and becomes the mux. */
-  won: () => void,
+  /** `started` once the claim is won, when this stops being a wait and becomes the mux. */
+  told: (who: 'started' | 'busy') => void,
 ): Promise<{ size: number } | null> {
   /**
    * THE GIVE-UP GATE, ahead of the claim, so it covers every claiming caller at once: both prewarms,
@@ -3212,43 +3239,32 @@ async function muxClaimed(
    */
   if (await muxGaveUp(env, key)) return env.MEDIA_CACHE ? env.MEDIA_CACHE.head(key) : null
   const runner = env.MUX_RUNNER?.getByName(key)
-  let mine: boolean | 'paused' = true
+  let mine = true
   if (runner?.claim) {
     try { mine = await runner.claim() } catch { mine = true }
   }
-  if (mine === 'paused') return env.MEDIA_CACHE ? env.MEDIA_CACHE.head(key) : null
+  told(mine ? 'started' : 'busy')
   if (!mine) {
     const cache = env.MEDIA_CACHE
     if (!cache) return null
     const t0 = Date.now()
     const ref = parseRefKey(slotKey)
     // Only for as long as somebody is on it. A holder that failed has nothing to bring, whatever it failed on.
-    const head = await pollHead(cache, key, MUX_JOIN_MS, async () => {
-      const now = await muxStanding(env, key)
-      return now === 'paused' || now === 'free'
-    })
+    const head = await pollHead(cache, key, MUX_JOIN_MS, async () => await muxStanding(env, key) === 'free')
     if (head && ref) countMux(env, ref.p, 'mux_joined', Date.now() - t0)
     return head
   }
-  won()
-  const report: MuxReport = {}
   try {
-    return await ensureMuxed(env, key, source, slotKey, platform, report)
+    return await ensureMuxed(env, key, source, slotKey, platform)
   } finally {
-    if (runner?.release) {
-      const told = runner.release(report.refused === true).catch(() => undefined)
-      // WAITED FOR ONLY WHEN IT STARTS A PAUSE. A release that is lost costs a claim that lapses in 40 s; a
-      // pause that is lost, because the runtime ended with this promise, is the next poll asking YouTube again.
-      if (report.refused) await told
-    }
+    if (runner?.release) void runner.release().catch(() => undefined)
   }
 }
 
 /**
  * WHO IS ON THIS VIDEO RIGHT NOW, by its runner: `busy` (somebody is making it), `lapsed` (somebody was, and
- * never said they were done), `paused` (nobody is, and nobody may start for a while: MUX_REFUSED_PAUSE_MS) or
- * `free`. See standingOf in src/muxpolicy.ts. For the places that wait, or promise, without wanting the claim.
- * One RPC, and it changes nothing.
+ * never said they were done) or `free`. See standingOf in src/muxpolicy.ts. For a request that lost the claim and
+ * waits. One RPC, and it changes nothing.
  *
  * `unknown` ON ANY DOUBT: no runner, one without the method (an object still on the old code answers with an
  * error), a failed call. Nobody stops waiting on that, which is the behaviour before the question existed.
@@ -3280,6 +3296,10 @@ async function muxStanding(env: Env, key: string): Promise<MuxStanding | 'unknow
  * it did — the inline attempt still runs, still capped at thirty seconds.
  */
 function scheduleMux(env: Env, key: string, slotKey: string, source: Media['remux']): Promise<void> {
+  // A YOUTUBE PAGE ARMS ITSELF, with the run its reader asks for (MuxRunner.start).
+  return inRunner(env, key, slotKey, source) ? Promise.resolve() : armMux(env, key, slotKey, source)
+}
+function armMux(env: Env, key: string, slotKey: string, source: Media['remux']): Promise<void> {
   const runner = env.MUX_RUNNER
   if (!runner || !source) return Promise.resolve()
   const durable: NonNullable<Media['remux']> = source.page ? { page: source.page } : source
@@ -3317,17 +3337,19 @@ function scheduleMux(env: Env, key: string, slotKey: string, source: Media['remu
  * oEmbed was wrong one of those muxes it. NOT `false`, which on the last attempt leaves a give-up mark, and
  * that mark is global and holds for six hours: the same one doubtful 404 refusing a real video, only longer.
  *
- * Asked before every attempt that has no bytes yet. fetchYouTube bounds itself, so an oEmbed that hangs
- * delays the mux by OEMBED_ASK_MS and no more.
+ * Asked before every SCHEDULED attempt that has no bytes yet. fetchYouTube bounds itself, so an oEmbed that hangs
+ * delays the mux by OEMBED_ASK_MS and no more. NOT BEFORE ONE A READER ASKED FOR (`asked`): every dispatch site
+ * waits for YouTube's word on the id before it gets that far, so this would be the same question a second later,
+ * with somebody waiting for the answer.
  */
 export async function runMuxJob(
-  env: Env, job: MuxJob, report: MuxReport = {}, joins = false,
+  env: Env, job: MuxJob, report: MuxReport = {}, { asked, joins }: { asked?: boolean; joins?: boolean } = {},
 ): Promise<boolean | 'gone'> {
   const ref = parseRefKey(job.slotKey)
   // An unparseable slotKey is a job from a build whose refKey allowlist has since changed. Refuse it
   // rather than muxing with no credential and no platform attribution — see parseRefKey.
   if (!ref) return false
-  if (ref.p === 'yt' && !(await env.MEDIA_CACHE?.head(job.key))) {
+  if (!asked && ref.p === 'yt' && !(await env.MEDIA_CACHE?.head(job.key))) {
     const said = await fetchYouTube(ref)
     if (!said.ok && said.gone) {
       if (said.gone === 'confirmed') return 'gone'
@@ -3337,8 +3359,6 @@ export async function runMuxJob(
   // `alarm`, so no claim: this runs INSIDE the MuxRunner object's alarm, and an RPC back to the same object
   // would wait on an object busy running this very alarm. The alarm is the durable executor; nothing
   // it races is worth a second download.
-  // Nor does it ask about the pause: the pause is there to leave the video to this. `report` hands the runner
-  // a refusal, OUT OF BAND, because every truthy answer from here means the job is finished.
   const head = await muxOnce(env, job.key, job.source, job.slotKey, jarPlatform(ref), { alarm: true, joins, report })
   return head !== null
 }
@@ -3758,10 +3778,15 @@ async function settleMux(
      * that never reach the arming code.
      */
     ctx.waitUntil(scheduleMux(env, key, refKey(post.ref), m.remux))
-    // The inline attempt is unchanged and is still the fast path: a warm R2 hit and a quick mux both
-    // finish well inside a request, and for those the alarm wakes at +35s, hits the R2 head check and
-    // does nothing. waitUntil still buys the sub-30s tail, which is most muxes.
-    const work = muxOnce(env, key, m.remux, refKey(post.ref), jarPlatform(post.ref)).catch(() => null)
+    // The inline attempt is still the fast path: a warm R2 hit and a quick mux both finish well inside a
+    // request, and for those the alarm wakes at +35s, hits the R2 head check and does nothing. waitUntil
+    // still buys the sub-30s tail, which is most muxes. A YOUTUBE PAGE HAS NO INLINE ATTEMPT (muxByRunner):
+    // there `work` is the wait for the runner's, and being cut with this request ends only the wait.
+    let ended = false
+    let onIt = (): void => {}
+    const under = new Promise<void>(resolve => { onIt = resolve })
+    const work = muxOnce(env, key, m.remux, refKey(post.ref), jarPlatform(post.ref), { told: onIt })
+      .catch(() => null).finally(() => { ended = true })
     ctx.waitUntil(work)
     // deadline(), not a bare Promise.race: an uncleared timer stays armed for the full budget even
     // when the container answers instantly, holding the isolate open for nothing. deadline's own
@@ -3797,10 +3822,14 @@ async function settleMux(
      * NEVER BLIND: promisable() requires a known duration under YT_PROMISE_MAX_SECONDS. A promise
      * Discord abandons is frozen in the message, and a live stream with no duration would be one.
      */
-    // NOR FOR A PAUSED VIDEO (MUX_REFUSED_PAUSE_MS): the promise is that the mux in flight will land, and there is
-    // none. Asked only where a promise is on, so production's off switch costs no call.
-    // `lapsed` is no better: this render's own mux would read `busy`, so it was not allowed one.
-    const vouched = post.ref.p === 'yt' && promisable(m, env) && !['paused', 'lapsed'].includes(await muxStanding(env, key))
+    // NOR WITH NOBODY ON IT: the promise is that the mux in flight will land. A budget can run out before the
+    // runner has said whether there is one, so that answer is waited for: the video may be paused
+    // (MUX_REFUSED_PAUSE_MS), or its run may have failed already.
+    let vouched = post.ref.p === 'yt' && promisable(m, env)
+    if (vouched) {
+      await Promise.race([work, under])
+      vouched = !ended
+    }
     if (mode === 'promise' && vouched) {
       count(env, post.ref.p, 'card_promised', client, Math.round(m.duration as number))
       promised = true
