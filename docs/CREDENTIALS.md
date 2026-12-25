@@ -281,29 +281,35 @@ more straight away, with the same account, from another container. Other failure
 Download tries for one video when YouTube refuses all of them, until the alarm gives up about 23 minutes
 in (`test/yt-refused-pause.test.mjs` counts them):
 
-| What happens | Tries | Before 2026-12-25 |
+| What happens | Before | Now |
 |---|---|---|
-| One paste | 8 | 4 |
-| A converter tab left open for its six and a half minutes | 10 | 41 |
-| A link viewed once a second for ten minutes | 12 | 185 |
-| A link viewed every five seconds the whole time | 22 | 190 |
+| One paste | 4 | 8 |
+| A converter tab left open (6.5 minutes) | 40 | 10 |
+| `/_api/v1` asked again every 5 seconds for 5 minutes | 43 | 8 |
+| `/_media` asked again as soon as it answers, for 5 minutes | 29 | 8 |
+| `/_prep` pressed 12 times in a minute | 15 | 8 |
+| A link viewed once a second for 10 minutes | 157 | 12 |
+| A link viewed once a second until the alarm gives up | 358 | 22 |
 
 After that the video is left alone for six hours.
 
-A pause keeps those numbers down. When the second try is refused too, no view of that video starts a
-download for the next 155 seconds (`MUX_REFUSED_PAUSE_MS`, `src/muxpolicy.ts`). A first refusal that took
-over 20 seconds gets no second try and starts the pause as well. Cards and the converter page get "not
-ready" at once. The alarm still tries: 35 seconds after the paste, 2 minutes after that, and 20 minutes
-after that. Each refusal restarts the pause, and a download that works ends it. The pause is shorter than
-the 20-minute wait, so in that gap one view can start an attempt each time it runs out.
+When the second try is refused too, the video is paused: no request for it starts a download for the
+next 155 seconds (`MUX_REFUSED_PAUSE_MS`, `src/muxpolicy.ts`). A first refusal that took over 20 seconds
+gets no second try and starts the pause as well. Every card, `/_media` and the API say "not ready" at
+once. The alarm still tries: 35 seconds after the paste, 2 minutes after that, and 20 minutes after
+that. Each refusal restarts the pause, and a download that works ends it. The pause is shorter than the
+20-minute wait, so in that gap one request can start an attempt each time it runs out.
 
 The video's own Durable Object keeps the pause, which makes it hold in every Cloudflare location. Without
 the `MUX_RUNNER` binding there is no alarm and no pause.
 
-Only the bot check pauses a video. A private one, for example, is still asked for by every new view until
-the alarm gives up. The signed-in lookup behind "How YouTube decides" isn't paused either. When YouTube
-won't give a video's date, each Worker instance can repeat that lookup about once a minute while somebody
-keeps asking. In a test, one tab left open on such a video caused 14 across two instances.
+One case isn't in the table. A second try that YouTube accepts can still be downloading when the alarm goes
+off at 35 seconds, and the alarm may then download the same video alongside it.
+
+Only the bot check pauses a video. A private one, for example, is still asked for by every new request
+until the alarm gives up. The signed-in lookup behind "How YouTube decides" isn't paused either. When
+YouTube won't give a video's date, each Worker instance can repeat that lookup about once a minute while
+somebody keeps asking. In a test, one tab left open on such a video caused 14 across two instances.
 
 ## Getting a cookies.txt
 
@@ -335,10 +341,8 @@ card read as a broken extract.
 Two changes since then have put that mechanism out of reach, so today this is a standing precaution
 and not a live defect. Since 2026-08-18 the container names its own clients on both the mux and the
 meta call (`player_client=web_embedded,tv_simply,mweb`, `YT_PLAYER_CLIENTS`,
-`container/server.py`). Since 2026-12-25 half the signed-in muxes name `tv_downgraded,web` instead
-(`YT_MUX_CLIENTS`), but the meta call, where the date comes from, doesn't. Either list replaces
-yt-dlp's default instead of extending it, so cookies choose nothing, and no `web_safari` is asked for
-with or without a jar. On the rung above the
+`container/server.py`). That list replaces yt-dlp's default instead of extending it, so cookies
+choose nothing, and no `web_safari` is asked for with or without a jar. On the rung above the
 container, the date, description, duration and view count come from `youtubei/v1/player` first
 (`fetchInnertube`, `src/platforms/youtube/innertube.ts`), which is cookie-free and touches no client
 list at all. Both are reversible. `container/server.py` argues that dropping the client override

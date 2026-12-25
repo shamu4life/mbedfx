@@ -2436,8 +2436,8 @@ function mbedfxPrepResolved(asked, answer) {
    * YouTube's bot check turns a video away, polls start nothing for MUX_REFUSED_PAUSE_MS (155s,
    * src/muxpolicy.ts) and the alarm does the asking. Any other failure is still asked again by the next poll.
    *
-   * SO THE INTERVAL DOES NOT PROTECT AN ACCOUNT, AND SLOWING IT WOULD NOT HELP ONE. During a pause a poll is
-   * answered at once and costs a few storage reads. It already drops to 10s at 35s, which is when the
+   * THE INTERVAL STAYS AS IT IS. During a pause a poll is answered at once and costs a few storage reads, so
+   * asking less often would save no account anything. It already drops to 10s at 35s, which is when the
    * alarm's first attempt starts, and a slower one would only show a finished video later.
    */
   var MUX_POLL_MS = 2500;         // while inside the fast window

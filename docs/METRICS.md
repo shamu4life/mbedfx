@@ -113,7 +113,7 @@ env.AE?.writeDataPoint({ blobs: mark ? [platform, outcome, client, mark] : [plat
 
 Columns are 1-based: the first `blobs` element is `blob1`, and there is no `blob0`. `writeDataPoint`
 passes no `indexes` array, so there is no `index1` to filter or group on, and `blob1`/`blob2`/`blob3`
-are the only dimensions on almost every row. `stage_times` adds three more (six on a YouTube page mux),
+are the only dimensions on almost every row. `stage_times` adds three more (five on a YouTube page mux),
 and a pool probe's read adds `blob4`. The dataset holds no urls, post ids, IPs or verbatim user agents
 (`count()`, `src/analytics.ts`), and adding a url column would undo what that rule protects.
 
@@ -197,7 +197,7 @@ that measures player clients from the container's own egress: every earlier argu
 about `player_client` was settled on a laptop, and a laptop has a residential IP.
 
 ```sh
-curl -s 'https://mbedfx.app/_clients' | jq '{ok, ms, ytdlp, ffmpeg, hlsExtensionPicky, muxCheck, metaGate, muxClients, serving, clients}'
+curl -s 'https://mbedfx.app/_clients' | jq '{ok, ms, ytdlp, ffmpeg, hlsExtensionPicky, muxCheck, metaGate, serving, clients}'
 ```
 
 `ffmpeg` and `hlsExtensionPicky` (since 2026-10-04) say which image the probed instance is running:
@@ -208,9 +208,6 @@ walks every mux result's boxes and refuses a short file instead of handing it to
 missing, the image would still store one. `metaGate: "format_selected"` (since 2026-11-29) says the
 instance's meta call reports whether its format selection picked anything, which the YouTube age gate
 waits for. Without it, an old image and a jar that can't play look the same: both keep the 🔞 note.
-`muxClients` (since 2026-12-25) lists the two player-client lists a signed-in YouTube mux can be asked
-to run ([below](#which-youtube-client-list-works-better)). An instance without the key runs the old list
-whatever it's asked. `/_clients` only names them. It's public, so it never tries them with an account.
 
 It takes no input. The video id and the client list are constants in `container/server.py`, which is
 also what makes `/_smoke` comparable from run to run. It rides the existing authenticated `/resolve`,
@@ -316,9 +313,8 @@ rows, so it never affects their average.
 | `blob4` | `tracks` (ffmpeg from URLs) or `page` (yt-dlp) |
 | `blob5` | `ok`, `fail`, `refused` (bytes not stored), or `error` (a second YouTube try that never got an answer) |
 | `blob6` | `reuse` or `fallback` (Reddit's connection reuse, and whether it had to retry without it), `default`, `page`, or `unknown` from an older container image |
-| `blob7` | YouTube `page` rows only, since 2026-12-25: the player-client list the container says it ran, `embed` or `tv_web`. `none` when no cookies went out, `unknown` when the container didn't say (an older image) |
-| `blob8` | the same rows: `first`, or `retry` for the extra try after a bot-check refusal |
-| `blob9` | the same rows: why it failed. `bot` is "Sign in to confirm you're not a bot", `download` means YouTube refused the bytes, `format` means nothing it listed could be picked, and `gate`, `empty`, `incomplete`, `timeout`, `pool`, `badsource` and `error` are the `mux_*` outcomes. `none` when it worked |
+| `blob7` | YouTube `page` rows only, since 2026-12-25: `first`, or `retry` for the extra try after a bot-check refusal |
+| `blob8` | the same rows: why it failed. `bot` is "Sign in to confirm you're not a bot", `download` means YouTube refused the bytes, `format` means nothing it listed could be picked, and `gate`, `empty`, `incomplete`, `timeout`, `pool`, `badsource` and `error` are the `mux_*` outcomes. `none` when it worked |
 | `double2` | ms from the Worker's request to the container's answer: boot, queueing and the run |
 | `double3` | the container's own run time in ms, or `-1` when unknown |
 | `double4` | ms to stream the file into R2 and check it |
@@ -343,58 +339,17 @@ count it once, by how it ended, and `mux_ok`'s milliseconds include the refused 
 the video is paused for 155 seconds (`MUX_REFUSED_PAUSE_MS`). Its cards still count `card_degraded`, with no
 `mux_*` or `stage_times` row beside them, because nothing was started.
 
-### Which YouTube client list works better
-
-Since 2026-12-25 a signed-in YouTube mux picks one of two player-client lists by coin flip, and the
-extra try after a bot-check refusal runs the other one. `embed` is `web_embedded,tv_simply,mweb`, the
-list every mux used before. `tv_web` is `tv_downgraded,web`, what yt-dlp 2026.12.12 picks by itself for a
-signed-in account. This compares them:
-
 ```sql
--- First tries only. A retry runs right after a refusal, so its numbers can't be compared.
-SELECT blob7 AS list,
-  SUM(_sample_interval) AS first_tries,
+-- How often YouTube's bot check refuses, and how often the second try gets through.
+SELECT blob7 AS turn,
+  SUM(_sample_interval) AS tries,
   sumIf(_sample_interval, blob5 IN ('ok', 'refused')) AS worked,
-  sumIf(_sample_interval, blob9 = 'bot') AS bot_check,
-  sumIf(_sample_interval, blob9 IN ('download', 'format')) AS cannot_download,
-  sumIf(_sample_interval, blob5 = 'fail' AND blob9 NOT IN ('bot', 'download', 'format')) AS other_failure,
-  100 * sumIf(_sample_interval, blob5 IN ('ok', 'refused')) / SUM(_sample_interval) AS worked_pct,
-  100 * sumIf(_sample_interval, blob9 = 'bot') / SUM(_sample_interval) AS bot_check_pct
+  sumIf(_sample_interval, blob8 = 'bot') AS bot_check
 FROM mbedfx_counters
-WHERE timestamp > NOW() - INTERVAL '30' DAY
-  AND blob1 = 'yt' AND blob2 = 'stage_times' AND blob4 = 'page'
-  AND blob7 IN ('embed', 'tv_web') AND blob8 = 'first'
-GROUP BY list ORDER BY list
+WHERE timestamp > NOW() - INTERVAL '7' DAY
+  AND blob1 = 'yt' AND blob2 = 'stage_times' AND blob7 IN ('first', 'retry')
+GROUP BY turn
 ```
-
-`blob7` is what the container reported running, so muxes without cookies and answers from an older image
-are left out. `worked` includes `blob5 = 'refused'`, where the list did download the file and R2 didn't
-take it. `cannot_download` is for a list that finds a video and can't fetch it. Private, deleted and
-over-long videos land in `other_failure`, and they hit both lists alike.
-
-Wait for about 100 first tries per list. YouTube refused 57% on 2026-12-24 (13 of 23), and at that rate
-100 each will show a 20-point difference four times in five. A 10-point difference takes about 400 each.
-The median day in the two weeks to 2026-12-25 had 16 YouTube page muxes, so 100 each is roughly two weeks
-of ordinary traffic. Give it at least a week even if a busy day gets there sooner. Refusals come in waves,
-and one video that keeps failing adds rows on every attempt, so the rows aren't independent. A video the
-bot check keeps refusing adds at most 11 first tries before the alarm gives up. A private one can add
-dozens in a few minutes while somebody has the converter page open. Put
-`toStartOfInterval(timestamp, INTERVAL '1' DAY) AS day` in front of `list`, in the `SELECT` and the
-`GROUP BY`, and check that the same list leads on most days.
-
-A broken list shows up sooner. Drop one early if it has twelve or more first tries over several days and
-none of them worked, while the other list was working on the same days.
-
-Check that `first_tries` is about the same for both. The coin is fair, so a gap means rows are missing.
-A mux started by a card is cut off 30 seconds after the card goes out, and one that's cut off writes no
-row, while a refusal takes 2 seconds and always writes one. A slower list loses some of its successes that
-way, and its `worked_pct` reads lower than it should.
-
-Both lists spend the same accounts. If one of them gets an account flagged, both columns get worse, and
-this query can't show which one did it.
-
-To see what the second try repairs, swap the filter to `blob8 = 'retry'` and read `worked_pct`. To end
-the trial, make `leadList` (`src/muxpolicy.ts`) return one name. That needs no container change.
 
 ### `card_gave_up`
 

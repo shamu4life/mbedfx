@@ -28,9 +28,6 @@ If it sets `X_ACCOUNTS`, the Worker now spends those on age-gated tweets, so bef
 each X account a birth date and turn on its sensitive-media setting, or X may keep the media from it.
 If it sets any of `X_ACCOUNTS`, `IG_ACCOUNTS` or `YT_ACCOUNTS`, the half-hourly check now spends one
 account from each about four times a day to see whether it still works (see Added).
-If it sets `YT_ACCOUNTS`, half its YouTube downloads now ask as different apps, and one that YouTube's
-bot check refuses is tried twice, then paused (see Changed and Fixed). Redeploy the container along with the
-Worker, or neither list of apps gets counted.
 Nobody else has anything to do.
 
 ### Added
@@ -156,15 +153,6 @@ Nobody else has anything to do.
 
 ### Changed
 
-- **Signed-in YouTube downloads try two ways of asking.** yt-dlp can ask YouTube for a video as several
-  different apps, and since August mbedfx has named three of them. One of the three can't use an
-  account's cookies, and yt-dlp's own choice for a signed-in account has changed since. Nobody had
-  compared the two from Cloudflare, so for now each download with `YT_ACCOUNTS` cookies flips a coin
-  between them, and the second try described under Fixed uses the other one. The `stage_times` rows
-  record which one ran and whether it worked, and `docs/METRICS.md` has the query and says how long to
-  wait before trusting it. These downloads now also fail when YouTube refuses part of a video. yt-dlp
-  used to skip that part and hand over the rest. Nothing changes without `YT_ACCOUNTS`, or for the age
-  check and the account check in `/_health`. `/_clients` lists both under `muxClients`.
 - **Posts rated 18+ lose the `[sensitive]` label.** Since the owner's call on 2026-11-29, an
   age-restricted YouTube video, an NSFW Reddit or Lemmy post, an X post with sensitive media, and the
   other ratings listed under Added unfurl like any other post, in Discord, Telegram and every other
@@ -246,13 +234,15 @@ Nobody else has anything to do.
   works, but the next try was 35 seconds away, then 2 minutes, then 20. One ordinary 94-second video
   needed three tries and more than two minutes. A refused download is now tried once more straight
   away, from a different container, and whoever was waiting for the first try gets the second one's
-  answer. Other failures aren't retried this way, and the later tries still follow. A card whose video
-  was refused can now take longer to appear, because it waits for the second try, but only up to the
-  limit it already had for a slow video. When both tries are refused, only the scheduled tries keep
-  asking for the next 155 seconds, and cards for that video come back at once without it. Until now
-  every view of a refused video started another download, so leaving one converter tab open could cost
-  41 download tries on an account. It now costs 10 at most. A single paste can cost 8, up from 4.
-  `docs/CREDENTIALS.md` has the counts.
+  answer. Other failures aren't retried this way. A card whose video was refused can take longer to
+  appear, because it waits for the second try, but only up to the limit it already had for a slow video.
+- **A refused YouTube video no longer runs up an account's downloads.** Every request for a video that
+  wasn't ready started another download. A converter tab left open could cost 40 tries on an account, and
+  a script that followed the API's advice and asked again every 5 seconds cost 43 in 5 minutes. After two
+  refusals in a row, only the scheduled tries keep asking for the next 155 seconds, and everything else is
+  told "not ready" at once. The same tab now costs 10 and the same script 8. A single paste went the
+  other way, from 4 to 8, because each of its four attempts can be two tries. `docs/CREDENTIALS.md` has
+  the counts.
 - **A long translated post keeps its "🌐 Translated from…" line.** When the English filled the card, the
   line was cut off with everything after it, so a machine translation read as the author's own words. The
   translation is now cut a little shorter to leave room for it.

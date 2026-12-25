@@ -189,6 +189,11 @@ export const MUX_TOTAL_HORIZON_MS =
  * this one: the extra try replaces nothing.
  *
  * ONCE PER DISPATCH, because the jar is a real account. docs/CREDENTIALS.md counts what one video can cost.
+ *
+ * IT CAN OVERLAP THE ALARM. The alarm goes off 35 s after the paste, and a second try that began a few seconds
+ * in and runs 35 s is not done by then. In the same isolate the alarm joins it (muxOnce), but from anywhere
+ * else it finds no bytes and downloads the video as well, one more use of the account. A first try that slow
+ * always did this. Making the alarm wait would cost every long video, whose inline try is dead by then.
  */
 export type MuxTurn = 'first' | 'retry'
 
@@ -203,13 +208,12 @@ export const MUX_RETRY_WITHIN_MS = 20_000
 
 /**
  * WHY A YOUTUBE PAGE MUX FAILED, as one fixed word for `stage_times` (docs/METRICS.md). `bot` is the
- * refusal above and the only one that is retried. `download` and `format` are the two ways a client list
- * extracts and still cannot serve: googlevideo refuses the bytes, or nothing it lists can be selected.
- * They are failures of the LIST, which is what the trial below is counting. The rest is the `mux_*`
- * outcome without its prefix, so `gate` is yt-dlp giving up for any other reason.
+ * refusal above and the only one that is retried. `download` is googlevideo refusing the bytes of a video
+ * that did extract, and `format` is nothing in it being selectable. The rest is the `mux_*` outcome
+ * without its prefix, so `gate` is yt-dlp giving up for any other reason.
  *
- * MATCHED ON THE CONTAINER'S `detail`, which it has sent since 2026-11-24, so an image older than this
- * change is read the same way. NEVER STORED: the words are ours, the text is not (muxOutcomeOf's rule).
+ * MATCHED ON THE CONTAINER'S `detail`, which it has sent since 2026-11-24, so this needs no new image.
+ * NEVER STORED: the words are ours, the text is not (muxOutcomeOf's rule).
  *
  * THE APOSTROPHE IS A WILDCARD because YouTube types a curly one, and what arrives has been through
  * yt-dlp's stderr and a JSON body. "Sign in to confirm your age" is a different wall and does not match.
@@ -227,37 +231,6 @@ export function ytGateWhy(detail: string): 'bot' | 'download' | 'format' | 'gate
 /** Does this failure get the one extra try? `tookMs` is the refused try's own wall clock. */
 export function asksAgain(turn: MuxTurn, why: YtMuxWhy, tookMs: number): boolean {
   return turn === 'first' && why === 'bot' && tookMs <= MUX_RETRY_WITHIN_MS
-}
-
-/**
- * THE TWO PLAYER-CLIENT LISTS ON TRIAL for a logged-in YouTube mux, by the names container/server.py's
- * YT_MUX_CLIENTS gives them: `embed` is the list every mux ran until 2026-12-25, `tv_web` is what yt-dlp
- * 2026.12.12 picks for a logged-in account. The why, and the rule that a changed list needs a new name,
- * are there. test/yt-instant-retry.test.mjs holds the two files to each other.
- *
- * A FAIR COIN PER DISPATCH, and the other list on the extra try. Random and not alternating because a
- * refusal comes in waves: whatever the weather, both lists meet it equally often. Only first tries are
- * comparable. A second try happens only after a refusal, so it is asked in worse weather by construction.
- *
- * WHAT THE TRIAL CAN COST. A video that only ONE of the lists can play still fails when the other one leads
- * and fails for its own reason, because only the bot check is retried. It then waits for the alarm, and one
- * time in sixteen all four dispatches of a paste (the inline one and three alarms) lead with the wrong
- * list and the video is marked given up for MUX_GIVE_UP_WINDOW_MS. The trial ends HERE, with no container
- * change: return a constant from leadList.
- */
-export const YT_CLIENT_LISTS = ['embed', 'tv_web'] as const
-export type YtClientList = typeof YT_CLIENT_LISTS[number]
-export const leadList = (pick: () => number = Math.random): YtClientList => (pick() < 0.5 ? 'embed' : 'tv_web')
-export const otherList = (list: unknown): YtClientList => (list === 'embed' ? 'tv_web' : 'embed')
-/**
- * WHICH LIST THE CONTAINER SAYS IT RAN. `none` when no list was asked for (no jar on the call). `unknown`
- * when one was and the answer names none: an image from before the field runs `embed` whatever it is asked,
- * and an instance that was never reached ran nothing. Counting what was ASKED instead would file an old
- * image's `embed` runs under `tv_web` for as long as the rollout takes.
- */
-export function ranList(asked: boolean, echo: unknown): YtClientList | 'unknown' | 'none' {
-  if (!asked) return 'none'
-  return YT_CLIENT_LISTS.find(l => l === echo) ?? 'unknown'
 }
 
 /**
@@ -399,11 +372,11 @@ export function claimIsLive(claimedAt: unknown, now: number): boolean {
  * A VIDEO YOUTUBE'S BOT CHECK HAS JUST REFUSED IS LEFT TO THE ALARM FOR A WHILE (2026-12-25).
  *
  * WHAT IT STOPS. A refusal takes 2 s and frees the claim, and every render of a card with no bytes starts a
- * mux, so a refused video was asked for again by whoever looked next. With every try refused in 2.3 s, one
- * converter tab polling /_card for its six and a half minutes cost 41 signed-in tries by the time the alarm
- * gave up, and 68 once a dispatch could be two (asksAgain above). A link viewed once a second for ten minutes
- * cost 185, then 220. With the pause they cost 10 and 12 (test/yt-refused-pause.test.mjs counts them). The jar
- * is a real account.
+ * mux, so a refused video was asked for again by whoever looked next. Counted with every try refused in 2.3 s,
+ * by the time the alarm gives up (test/yt-refused-pause.test.mjs): a converter tab polling /_card for its six
+ * and a half minutes cost 40 signed-in tries, 66 once a dispatch could be two (asksAgain above), and 10 with the
+ * pause. /_api/v1 asked again every 5 s for five minutes cost 43, then 66, now 8, and docs/API.md tells
+ * clients to ask again. /_media 29, 48, 8. The jar is a real account.
  *
  * SO A DISPATCH IN WHICH EVERY ANSWER WAS THE BOT CHECK PAUSES ITS VIDEO: no request starts a mux for it
  * until the pause ends, and each is answered at once with the card for a video that is not ready. The alarm

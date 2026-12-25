@@ -15,11 +15,6 @@ raised. It is what makes an age-gated source resolvable at all -- without it yt-
 `formats: 0` for those and the card degrades honestly rather than wrongly. It is NEVER logged,
 echoed into an error, or returned; see _CookieJar.
 
-A {page} mux that carries a jar also accepts an optional "clients": the NAME of one of YT_MUX_CLIENTS'
-two YouTube player-client lists. The answer says which list ran, in `x-mux-clients` on a 200 and
-`clients` in an error body. Without a jar, or with any other value, the field is ignored and the answer
-does not mention it.
-
 Response: 200 video/mp4 (streamed) on success; 4xx/5xx application/json {"error"} on failure. GET
 /health -> 200. Wherever ffmpeg writes the file (a {video} tracks mux, a yt-dlp merge, the HLS fixup)
 it is a REMUX, not a transcode: `-c copy -movflags +faststart`, lossless, milliseconds of CPU. A
@@ -167,32 +162,6 @@ MUX_PAGE_TIMEOUT = int(os.environ.get("MUX_PAGE_TIMEOUT", "360"))  # {page} mux 
 # override from a datacenter ip on 2026.7.4 — upstream's answer to that symptom is "use nightly".
 # So this is the best available fix, NOT a proven one. Confirm on a preview build before believing it.
 YT_PLAYER_CLIENTS = "web_embedded,tv_simply,mweb"
-
-# TWO LISTS ON TRIAL FOR THE LOGGED-IN MUX, AND ONLY FOR IT (2026-12-25).
-#
-# WHY. The list above was measured with no cookies. When a jar goes out, yt-dlp 2026.12.12 drops
-# `tv_simply` from it ("does not support cookies": SUPPORTS_COOKIES in extractor/youtube/_base.py), so a
-# logged-in mux really runs `web_embedded,mweb`. yt-dlp's own choice for a logged-in account is now
-# ('tv_downgraded', 'web') (_DEFAULT_AUTHED_CLIENTS in _video.py, the same for Premium). Nobody has
-# measured either from Cloudflare with a jar, and /_clients must not: it is public, and would spend an
-# account on every hit. So real muxes measure them. The Worker names one list per request, at random for
-# the first try and the other one for its instant retry (leadList, src/muxpolicy.ts), and writes down
-# which ran and what came of it (`stage_times`, docs/METRICS.md).
-#
-# SPELLED OUT, not left to yt-dlp by passing no override: a yt-dlp bump could then change what `tv_web`
-# means in the middle of the count. `default` stays out of both, for the reason above.
-#
-# THE NAMES SAY WHAT IS IN THE LIST, and they are what the counters keep. CHANGE A LIST AND YOU MUST
-# RENAME IT, here and in YT_CLIENT_LISTS (src/muxpolicy.ts), or the old list's numbers and the new one's
-# are added together.
-#
-# THE METADATA CALL AND THE PROBES STAY ON YT_PLAYER_CLIENTS. `_meta_page` answers `format_selected`,
-# which the Worker keeps for 30 days as the age gate's verdict, and which is also the account-pool probe's
-# whole answer (src/poolprobe.ts). Either would become a coin flip if the list were one. What that costs:
-# the meta call can say "nothing to play" about a video only `tv_web` could open, which is what it says
-# today, or "playable" about one only `embed` can, and then a mux that led with `tv_web` fails and waits
-# for the alarm.
-YT_MUX_CLIENTS = {"embed": YT_PLAYER_CLIENTS, "tv_web": "tv_downgraded,web"}
 
 # THE FORMAT SELECTOR, HOISTED SO _meta_page AND _mux_page CANNOT DRIFT APART. It used to live inline
 # in _mux_page while _meta_page mirrored its `height<=?720` ceiling in PYTHON to guess the dimensions
@@ -560,29 +529,10 @@ class _CookieJar:
         return ["--cookies", self.path] if self.path else []
 
 
-def _trial_list(name, jar) -> str | None:
-    """The name of the client list this mux was asked to run, or None for the ordinary call.
-
-    BOTH HALVES ARE NEEDED. Without a jar the lists are not on trial: `tv_downgraded` and `web` are what
-    yt-dlp picks for a LOGGED-IN account, and an anonymous mux keeps the argv it had. An unknown name is
-    ignored rather than refused, so a newer Worker cannot turn a playable video into an error by naming a
-    list this image has never heard of; the answer then carries no `clients`, which is how it finds out.
-    A NAME, NEVER A LIST: the value picks a constant and does not reach the argv itself.
-    """
-    if jar is None or not jar.args():
-        return None
-    return name if isinstance(name, str) and name in YT_MUX_CLIENTS else None
-
-
-def _mux_page(page: str, out: str, jar=None, clients=None, info: dict | None = None) -> None:
-    # `info`, when given, gets `clients`: the trial list this run uses, set before anything can fail so a
-    # failure names it too. Not set on an ordinary call. The same shape as _mux_tracks' `variant`.
+def _mux_page(page: str, out: str, jar=None) -> None:
     # `--` ends option parsing so the (validated) url can never be read as a flag. yt-dlp shells out
     # to the ffmpeg in the image for the merge; it fetches media urls the site returns, which is why
     # the WORKER only ever hands this a page on an allowlisted site.
-    trial = _trial_list(clients, jar)
-    if trial and info is not None:
-        info["clients"] = trial
     cmd = [
         # --force-overwrites is LOAD-BEARING: the caller pre-creates `out` via tempfile.mkstemp, and
         # without this yt-dlp sees a file already at the output path, logs "already downloaded" and
@@ -608,7 +558,7 @@ def _mux_page(page: str, out: str, jar=None, clients=None, info: dict | None = N
         # ordinary non-live videos pass. (There is no `|` operator inside a match-filter string —
         # `!duration | duration < 1200` is `ERROR: Invalid filter part`; OR exists only across
         # repeated --match-filter flags.)
-        "--extractor-args", f"youtube:player_client={YT_MUX_CLIENTS.get(trial, YT_PLAYER_CLIENTS)}",
+        "--extractor-args", f"youtube:player_client={YT_PLAYER_CLIENTS}",
         "--match-filter", f"duration<?{MAX_SECONDS} & !is_live",
         "--max-filesize", str(MAX_BYTES),
         # The selector is YT_FORMAT_SELECTOR — see its definition for the resolution-cap argument.
@@ -633,16 +583,6 @@ def _mux_page(page: str, out: str, jar=None, clients=None, info: dict | None = N
     # which the negative index silently could.
     if jar is not None:
         cmd[1:1] = jar.args()
-    # A LIST THAT CANNOT DOWNLOAD MUST FAIL, NOT PASS WITH A HOLE IN THE VIDEO. yt-dlp skips an HLS or DASH
-    # fragment it is refused and carries on. Measured 2026-12-25 with 2026.12.12 against a local server: a
-    # playlist whose six segments all answer 403 exits 1 ("The downloaded file is empty"), but with two of
-    # the six refused it exits 0 and writes the other four, a hole _mux_result_verdict cannot see. That
-    # would be counted as a win for the list and stored for good. With this flag the same playlist exits 1.
-    #
-    # ONLY ON A TRIAL MUX, and on both lists, so the comparison is even and every other call's argv stays
-    # as it was.
-    if trial:
-        cmd[1:1] = ["--abort-on-unavailable-fragments"]
     # MUX_PAGE_TIMEOUT, NOT PROC_TIMEOUT + 60. This one call downloads the whole video before it can
     # write a byte, so its wall scales with the source; the other two subprocesses do not, and one of
     # them is what src/muxpolicy.ts's tracks alarm is timed against. See MUX_PAGE_TIMEOUT's own note.
@@ -870,10 +810,6 @@ def _meta_page(page: str, jar=None) -> dict:
     # width/height this call reports have to describe the format `_mux_page`'s selector will pick;
     # asking a different client here would reintroduce that disagreement, and a card would advertise
     # dimensions for a format nobody downloads.
-    #
-    # EXCEPT A LOGGED-IN YOUTUBE MUX, since 2026-12-25, which may run the other list in YT_MUX_CLIENTS.
-    # That breaks nothing g4 fixed: no YouTube card reads these dimensions (normalizeYouTube hardcodes
-    # 0x0). This call does not follow it, and YT_MUX_CLIENTS says why.
     # -f YT_FORMAT_SELECTOR IS WHAT LETS THE MUX SKIP A SECOND EXTRACTION. Without it this call
     # returned yt-dlp's default pick and no url, so `_mux_page` re-ran the WHOLE extraction — measured
     # 2026-08-22, ~5.0s of YouTube player-API round trips plus a Deno JS challenge, paid twice on
@@ -1320,11 +1256,6 @@ def _probe_clients():
         # old image looks from outside exactly like a jar that cannot play: both leave the age note on
         # the card. The value names the field, so a later check can say so without a new key.
         "metaGate": "format_selected",
-        # THE SHAPE MARKER for the client lists on trial (YT_MUX_CLIENTS): its presence says this instance
-        # obeys a mux request's `clients`, and its value which player clients each name means here. An
-        # older image ignores the field and runs `embed` whatever it was asked. Constants only: this
-        # endpoint is public and must never spend a jar, so the lists are named here and not tried.
-        "muxClients": dict(YT_MUX_CLIENTS),
         "ms": int((time.monotonic() - started) * 1000),
         "serving": [r["client"] for r in rows if r["gvs"] == "ok"],
         "clients": rows,
@@ -1360,8 +1291,7 @@ class Handler(BaseHTTPRequestHandler):
     def _json_error(self, code: int, msg: str, detail: str = "", stage: dict | None = None) -> None:
         # `error` stays FIRST and unchanged: the Worker classifies on it (muxOutcomeOf). `detail` is
         # only ever _error_detail's url-free line, and is left out when there is none. `stage` is the
-        # mux path's timing (run_ms, uptime_s, variant) and, on a trial mux, `clients`: numbers and fixed
-        # words, never a url.
+        # mux path's timing (run_ms, uptime_s, variant): numbers and a fixed word, never a url.
         body = json.dumps({"error": msg, **({"detail": detail} if detail else {}), **(stage or {})}).encode()
         self.send_response(code)
         self.send_header("content-type", "application/json")
@@ -1495,20 +1425,13 @@ class Handler(BaseHTTPRequestHandler):
         # boot, queueing and transfer, which is the split the 8-15 s cold muxes of 2026-11-24 needed.
         info = {"variant": "page"}
         run_started = time.monotonic()
-        # WHICH LIST RAN, on every answer of a trial mux and on no other. The Worker counts what is said
-        # here and not what it asked for, so an image that ignores the field can never be counted as the
-        # list it was asked to run. ON THE FAILURES TOO, all of them: a list that extracts and then times
-        # out, or leaves an empty or short file, is a failure OF THAT LIST, and without its name it would
-        # drop out of the comparison. {} otherwise, which leaves the older bodies byte for byte as they were.
-        def trial() -> dict:
-            return {"clients": info["clients"]} if "clients" in info else {}
         def stage() -> dict:
             return {"run_ms": int((time.monotonic() - run_started) * 1000), "uptime_s": _uptime_s(),
-                    "variant": info.get("variant", "page"), **trial()}
+                    "variant": info.get("variant", "page")}
         try:
             if isinstance(page, str) and page:
                 with _CookieJar(cookies) as jar:
-                    _mux_page(page, out, jar, req.get("clients"), info)
+                    _mux_page(page, out, jar)
             elif isinstance(video, str) and video:
                 _mux_tracks(video, req.get("audio") if isinstance(req.get("audio"), str) else None, out, info)
             else:
@@ -1516,7 +1439,7 @@ class Handler(BaseHTTPRequestHandler):
 
             size = os.path.getsize(out)
             if size == 0 or size > MAX_BYTES:
-                return self._json_error(502, "empty or oversized result", stage=trial())
+                return self._json_error(502, "empty or oversized result")
             # A NON-EMPTY FILE IS NOT A WHOLE ONE. Without this, a verbatim download that stopped short and
             # still exited 0 answered 200 and the Worker stored it at `mux/{refKey}/{index}` for good:
             # measured 2026-10-05 from the dev sandbox, production's yt:txqiwrbYGrs/0 is 59,576 bytes
@@ -1532,7 +1455,7 @@ class Handler(BaseHTTPRequestHandler):
             # wrangler.production.jsonc as re-added 2026-07-30; it lives on the bucket, not in this repo) removes
             # it 60 days after it was written, a date nobody has measured.
             if _mux_result_verdict(out) == MP4_INCOMPLETE:
-                return self._json_error(502, "incomplete result", stage=trial())
+                return self._json_error(502, "incomplete result")
 
             st = stage()
             self.send_response(200)
@@ -1541,8 +1464,6 @@ class Handler(BaseHTTPRequestHandler):
             self.send_header("x-mux-run-ms", str(st["run_ms"]))
             self.send_header("x-mux-uptime-s", str(st["uptime_s"]))
             self.send_header("x-mux-variant", st["variant"])
-            if "clients" in st:
-                self.send_header("x-mux-clients", st["clients"])
             self.end_headers()
             with open(out, "rb") as f:
                 while True:
@@ -1554,7 +1475,7 @@ class Handler(BaseHTTPRequestHandler):
             # _safe_url rejected the source (bad scheme / blocked host / dashy url).
             self._json_error(400, "invalid source")
         except subprocess.TimeoutExpired:
-            self._json_error(504, "mux timed out", stage=trial())
+            self._json_error(504, "mux timed out")
         except subprocess.CalledProcessError as e:
             # stderr USED TO BE suppressed outright, because it can carry the source url; it is now
             # captured and reduced to _error_detail's url-free line. When this is the Worker's
@@ -1565,7 +1486,7 @@ class Handler(BaseHTTPRequestHandler):
             # until REDDIT_HLS_HOST above.
             self._json_error(502, "mux failed", _error_detail(e.stderr), stage())
         except Exception:
-            self._json_error(500, "internal error", stage=trial())
+            self._json_error(500, "internal error")
         finally:
             try:
                 os.remove(out)

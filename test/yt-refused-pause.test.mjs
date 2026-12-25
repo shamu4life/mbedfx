@@ -12,7 +12,7 @@ import { MUX_FIRST_ATTEMPT_MS, MUX_REFUSED_PAUSE_MS, MUX_RETRY_MS, MUX_RETRY_WIT
  * src/muxpolicy.ts, where the why and the length are).
  *
  * Every render of a card with no bytes starts a mux, and a refusal is over in 2 s, so a refused video used to
- * be asked for again by whoever looked next: 68 signed-in tries because of one converter tab left open.
+ * be asked for again by whoever looked next, 40 signed-in tries because of one converter tab left open.
  *
  * THE REAL MuxRunner RUNS HERE, with its one import that Node lacks stood in for, and TWO ISOLATES of the
  * Worker share it: the second copy of worker.ts is a separate module with its own in-flight map, which is
@@ -89,7 +89,11 @@ function deployment(answer, over = JAR) {
     const m = caches[i]
     const t0 = performance.now()
     const res = await serve(req, env, { waitUntil(p) { waits.push(Promise.resolve(p).catch(() => null)) } }, {
-      cache: { async match(k) { const v = m.get(k); return v ? v.clone() : undefined }, async put(k, v) { m.set(k, v.clone()) } },
+      // Kept as text and rebuilt per read: a thousand clones of one Response is more than undici puts up with.
+      cache: {
+        async match(k) { const v = m.get(k); return v ? new Response(v.body, v.init) : undefined },
+        async put(k, v) { const init = { status: v.status, headers: [...v.headers] }; m.set(k, { body: await v.text(), init }) },
+      },
       fetchPost: async () => post(id), resolveShortlink: async () => ({ kind: 'unresolved' }), resolveRedditShare: async () => null,
     })
     return { res, ms: performance.now() - t0, settled: () => Promise.all(waits), pages: () => [...m.keys()].filter(k => /resp|card|_api/.test(k)) }
@@ -444,50 +448,70 @@ test('A RUNNER THAT CANNOT SAY, OR IS NOT THERE, PAUSES NOTHING, which is what i
 // ── What one video can cost.
 
 /**
- * Run one deployment through `seconds` of requests on a mocked clock, firing the alarm when it is due, with
- * YouTube refusing every try in 2.3 s (the median). `next(now, answer)` says when the following request comes,
- * or null for no more. Requests land in the two isolates by turns. Answers with the tries made by the time of
- * the last request, and with all of them once the alarm has given up.
+ * ONE VIDEO, EVERY TRY REFUSED AFTER 2.3 s (the median), on a clock the test drives: requests, the container,
+ * the nine-second waits and the alarm all run on it, overlapping as they would. `reader` is what somebody does;
+ * its requests land in the two isolates by turns. Answers with the container tries made by the time the reader
+ * stops, and with all of them once the alarm has given up.
  */
-async function cost(t, id, next, seconds = 7200) {
+async function replay(t, id, reader) {
   const T0 = 1_800_000_000_000
-  t.mock.timers.enable({ apis: ['Date'], now: T0 })
-  const d = deployment(() => { t.mock.timers.tick(2300); return refusal() })
-  const at = () => Date.now() - T0
-  const to = ms => { if (ms > at()) t.mock.timers.tick(ms - at()) }
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: T0 })
+  const d = deployment(() => new Promise(r => setTimeout(() => r(refusal()), 2300)))
   const o = d.object(id)
-  let due = 0
-  let during = 0
-  for (let n = 0; ;) {
-    const alarm = o.due === null ? Infinity : o.due - T0
-    const when = Math.min(alarm, due ?? Infinity)
-    if (when > seconds * 1000) break
-    to(when)
-    if (alarm <= (due ?? Infinity)) { await o.fire(); continue }
-    const { res } = await paste(d, id, n++ % 2)
-    due = next(at(), await res.json())
-    during = d.say.calls.length
+  let n = 0
+  let alarms = 0
+  let during = null
+  const ask = req => d.isolates[n++ % 2](req(id), id).then(r => r.res)
+  void reader(ask, () => Date.now() - T0).then(() => { during = d.say.calls.length })
+  for (let tick = 0; tick < 4 * 7200; tick++) {
+    for (let i = 0; i < 12; i++) await new Promise(r => setImmediate(r))
+    if (o.due !== null && Date.now() >= o.due) { alarms++; void o.fire().finally(() => { alarms-- }) }
+    else if (during !== null && o.due === null && !alarms) break
+    t.mock.timers.tick(250)
   }
+  assert.ok(d.env.MEDIA_CACHE.store.size > 0, 'the alarm gave up and left its mark')
   t.mock.timers.reset()
   return [during, d.say.calls.length]
 }
-/** public/index.html's own schedule: every 2.5 s for 35 s after the first "muxing", then every 10 s, until 395 s. */
-const tab = () => {
-  let since = null
-  return (now, j) => {
-    if (!j.muxing) return null
-    since ??= now
-    const waited = now - since
-    return waited >= 395_000 ? null : now + (waited < 35_000 ? 2500 : 10_000)
-  }
+const api = id => new Request(`https://mbedfx.app/_api/v1?url=${encodeURIComponent(page(id))}`)
+const prep = id => new Request(`https://mbedfx.app/_prep?p=${encodeURIComponent(`/watch?v=${id}`)}`)
+/** Ask, wait for the answer, wait `gap`, and again until `forMs`. */
+const loop = (req, gap, forMs) => async (ask, now) => { while (now() < forMs) { await ask(req); await sleep(gap) } }
+/** Ask every `gap` whatever has come back. */
+const steady = (req, gap, times) => async ask => { for (let i = 0; i < times; i++) { void ask(req); await sleep(gap) } }
+const READERS = {
+  'one paste': async ask => { await ask(head) },
+  // public/index.html's own schedule: 2.5 s apart for 35 s after the first "muxing", then 10 s, until 395 s.
+  'a converter tab left open': async (ask, now) => {
+    for (let since = null; ;) {
+      const j = await (await ask(card)).json()
+      since ??= now()
+      const waited = now() - since
+      if (!j.muxing || waited >= 395_000) return
+      await sleep(waited < 35_000 ? 2500 : 10_000)
+    }
+  },
+  '/_api/v1 asked again every 5 s for 5 min': loop(api, 5000, 300_000),
+  '/_media asked again at once for 5 min': loop(file, 250, 300_000),
+  '/_prep pressed 12 times in a minute': steady(prep, 5000, 12),
+  'a link viewed once a second for 10 min': steady(head, 1000, 600),
+  'a link viewed once a second until the alarm gives up': steady(head, 1000, 1400),
 }
 
-test('WHAT ONE VIDEO CAN COST WHEN YOUTUBE REFUSES EVERY TRY, counted at the container', async t => {
+test('WHAT ONE VIDEO CAN COST WHEN YOUTUBE REFUSES EVERY TRY, by every way of asking, counted at the container', async t => {
   // The numbers docs/CREDENTIALS.md publishes. Counted and not worked out, because the arithmetic is what the
-  // old comment in public/index.html got wrong.
-  // [by the last request, once the alarm has given up]
-  assert.deepEqual(await cost(t, 'costone0001', () => null), [2, 8], 'one paste: itself and three alarms, two tries each')
-  assert.deepEqual(await cost(t, 'costtab0001', tab()), [8, 10], 'a converter tab left open for its whole six and a half minutes')
-  assert.deepEqual(await cost(t, 'costlnk0001', now => (now < 600_000 ? now + 1000 : null)), [10, 12], 'a link viewed once a second for ten minutes')
-  assert.deepEqual(await cost(t, 'costall0001', now => now + 5000), [22, 22], 'a link viewed without a break for two hours')
+  // old comment in public/index.html got wrong. [when the reader stops, once the alarm has given up]
+  const want = {
+    'one paste': [1, 8],
+    'a converter tab left open': [8, 10],
+    '/_api/v1 asked again every 5 s for 5 min': [6, 8],
+    '/_media asked again at once for 5 min': [6, 8],
+    '/_prep pressed 12 times in a minute': [4, 8],
+    'a link viewed once a second for 10 min': [10, 12],
+    'a link viewed once a second until the alarm gives up': [22, 22],
+  }
+  const got = {}
+  let i = 0
+  for (const [what, reader] of Object.entries(READERS)) got[what] = await replay(t, `costs-aaa0${i++}`, reader)
+  assert.deepEqual(got, want)
 })

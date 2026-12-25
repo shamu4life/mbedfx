@@ -116,9 +116,6 @@ class YtDlpArgv(unittest.TestCase):
         BOTH CALLS, deliberately: RESOLVER_GENERATION g4 exists because the dimensions the meta call
         reports must describe the format the mux selector will pick. Different clients, different
         ladder, and the card would advertise a shape nobody delivers.
-
-        A LOGGED-IN YOUTUBE MUX THAT NAMES A LIST IS THE EXCEPTION since 2026-12-25 (ClientListTrial
-        below). This test is about every other call, and its assertions have not changed.
         """
         srv._mux_page(PAGE, OUT, None)
         srv._meta_page(PAGE, None)
@@ -1094,153 +1091,6 @@ class DoPostCompleteness(unittest.TestCase):
             srv._probe_one, srv._probe_tiktok, srv._hls_picky_known, srv._probe_hls = real
 
 
-class ClientListTrial(unittest.TestCase):
-    """THE TWO PLAYER-CLIENT LISTS ON TRIAL for a logged-in YouTube mux (YT_MUX_CLIENTS, 2026-12-25).
-
-    The Worker names a list and counts the one this server says it ran, so three things have to hold: a
-    name only ever picks a constant, a call without a jar is the call it was before the trial, and every
-    answer of a trial mux names its list, the failures most of all.
-    """
-
-    def setUp(self):
-        self._run, self._resolve, self._secret = srv.subprocess.run, srv.socket.getaddrinfo, srv.RESOLVER_SECRET
-        srv.RESOLVER_SECRET = None
-        srv.socket.getaddrinfo = lambda host, port, **kw: [
-            (socket.AF_INET, socket.SOCK_STREAM, socket.IPPROTO_TCP, "", ("93.184.216.34", port))
-        ]
-        self.cmds = []
-
-    def tearDown(self):
-        srv.subprocess.run, srv.socket.getaddrinfo, srv.RESOLVER_SECRET = self._run, self._resolve, self._secret
-
-    def _writes(self, data):
-        def run(cmd, **kwargs):
-            self.cmds.append(cmd)
-            if "-o" in cmd:
-                with open(cmd[cmd.index("-o") + 1], "wb") as f:
-                    f.write(data)
-            return type("Result", (), {"returncode": 0, "stdout": b"{}"})()
-        srv.subprocess.run = run
-
-    def _raises(self, make):
-        def run(cmd, **kwargs):
-            self.cmds.append(cmd)
-            raise make(cmd)
-        srv.subprocess.run = run
-
-    def _asked(self, cmd):
-        return cmd[cmd.index("--extractor-args") + 1]
-
-    def test_neither_list_names_default_and_embed_is_the_list_every_other_call_uses(self):
-        """`default` mixed into an explicit list re-admits the client whose formats 403 (YT_PLAYER_CLIENTS)."""
-        self.assertEqual(set(srv.YT_MUX_CLIENTS), {"embed", "tv_web"})
-        self.assertEqual(srv.YT_MUX_CLIENTS["embed"], srv.YT_PLAYER_CLIENTS, "the control is today's list")
-        for name, clients in srv.YT_MUX_CLIENTS.items():
-            self.assertNotIn("default", clients.split(","), name)
-        self.assertNotIn("tv_simply", srv.YT_MUX_CLIENTS["tv_web"], "yt-dlp drops it whenever cookies go out")
-
-    def test_a_named_list_reaches_the_argv_when_a_jar_does(self):
-        self._writes(WHOLE)
-        for name in ("embed", "tv_web"):
-            self.cmds.clear()
-            _drive_post({"page": PAGE, "cookies": JAR_TEXT, "clients": name})
-            cmd = self.cmds[0]
-            self.assertEqual(self._asked(cmd), f"youtube:player_client={srv.YT_MUX_CLIENTS[name]}")
-            self.assertIn("--cookies", cmd)
-            self.assertEqual(cmd[-2:], ["--", PAGE], "the terminator and url stay last")
-            self.assertTrue(cmd[cmd.index("-o") + 1].endswith(".mp4"), "-o keeps its value")
-
-    def test_without_a_jar_the_field_changes_nothing_at_all(self):
-        """The lists are what yt-dlp picks for a LOGGED-IN account. An anonymous mux is not in the trial,
-        so its argv and its answer are byte for byte what they were."""
-        self._writes(WHOLE)
-        srv._mux_page(PAGE, OUT, None)
-        plain = self.cmds.pop()
-        for cookies in (None, "", "   ", 42):
-            for name in ("embed", "tv_web"):
-                self.cmds.clear()
-                status, headers, _ = _drive_post({"page": PAGE, "cookies": cookies, "clients": name})
-                cmd = self.cmds[0]
-                self.assertEqual([a if not a.endswith(".mp4") else OUT for a in cmd], plain, f"{cookies!r} {name}")
-                self.assertEqual(status, 200)
-                self.assertNotIn("x-mux-clients", headers)
-
-    def test_an_unknown_name_is_ignored_and_never_reaches_the_argv(self):
-        """A newer Worker may name a list this image has never heard of. Refusing it would turn a playable
-        video into an error, and passing it through would let a request write yt-dlp's arguments."""
-        self._writes(WHOLE)
-        for name in ("default", "android_vr", "web_embedded,default", "tv_web;x=1", "", None, 5, True, ["embed"], {"a": 1}):
-            self.cmds.clear()
-            status, headers, _ = _drive_post({"page": PAGE, "cookies": JAR_TEXT, "clients": name})
-            self.assertEqual(status, 200, repr(name))
-            self.assertEqual(self._asked(self.cmds[0]), f"youtube:player_client={srv.YT_PLAYER_CLIENTS}", repr(name))
-            self.assertNotIn("--abort-on-unavailable-fragments", self.cmds[0], repr(name))
-            self.assertNotIn("x-mux-clients", headers, repr(name))
-
-    def test_a_trial_mux_refuses_a_video_with_a_hole_in_it_and_only_a_trial_mux(self):
-        """yt-dlp skips a fragment it is refused. Measured 2026-12-25 on 2026.12.12: two of six segments
-        answering 403 exits 0 with the other four, which would count as a win for the list."""
-        self._writes(WHOLE)
-        for name in ("embed", "tv_web"):
-            _drive_post({"page": PAGE, "cookies": JAR_TEXT, "clients": name})
-        _drive_post({"page": PAGE, "cookies": JAR_TEXT})
-        self.assertEqual(["--abort-on-unavailable-fragments" in c for c in self.cmds], [True, True, False])
-
-    def test_every_answer_of_a_trial_mux_names_the_list_that_ran(self):
-        """A list that extracts and then cannot deliver is a failure of that list. Left unnamed, the
-        timeouts and the empty and short files would drop out of the comparison and flatter it."""
-        body = {"page": PAGE, "cookies": JAR_TEXT, "clients": "tv_web"}
-        self._writes(WHOLE)
-        status, headers, _ = _drive_post(body)
-        self.assertEqual((status, headers.get("x-mux-clients")), (200, "tv_web"))
-        self._writes(b"")
-        cases = [(502, "empty or oversized result", _drive_post(body))]
-        self._writes(_production_short_file())
-        cases.append((502, "incomplete result", _drive_post(body)))
-        self._raises(lambda cmd: srv.subprocess.CalledProcessError(
-            1, cmd, stderr=b"ERROR: unable to download video data: HTTP Error 403: Forbidden\n"))
-        cases.append((502, "mux failed", _drive_post(body)))
-        self._raises(lambda cmd: srv.subprocess.TimeoutExpired(cmd, 1))
-        cases.append((504, "mux timed out", _drive_post(body)))
-        self._raises(lambda cmd: RuntimeError("boom"))
-        cases.append((500, "internal error", _drive_post(body)))
-        for want, error, (status, _, payload) in cases:
-            j = json.loads(payload)
-            self.assertEqual((status, j["error"], j.get("clients")), (want, error, "tv_web"))
-
-    def test_a_logged_in_mux_that_was_asked_for_no_list_answers_as_it_did(self):
-        """The Worker of the previous deploy against this image, during a rollout or after a rollback."""
-        self._raises(lambda cmd: srv.subprocess.TimeoutExpired(cmd, 1))
-        status, _, payload = _drive_post({"page": PAGE, "cookies": JAR_TEXT})
-        self.assertEqual((status, json.loads(payload)), (504, {"error": "mux timed out"}))
-        self._raises(lambda cmd: srv.subprocess.CalledProcessError(1, cmd, stderr=b"ERROR: x\n"))
-        _, _, payload = _drive_post({"page": PAGE, "cookies": JAR_TEXT})
-        self.assertEqual(set(json.loads(payload)), {"error", "detail", "run_ms", "uptime_s", "variant"})
-
-    def test_the_metadata_call_never_joins_the_trial(self):
-        """Its `format_selected` is kept for 30 days as the age gate's verdict and is the account-pool
-        probe's whole answer, so the list it runs must not be up to a coin, whatever a request says."""
-        self._writes(b"")
-        for name in ("embed", "tv_web"):
-            self.cmds.clear()
-            status, headers, payload = _drive_post({"page": PAGE, "meta": True, "cookies": JAR_TEXT, "clients": name})
-            self.assertEqual(status, 200)
-            self.assertEqual(self._asked(self.cmds[0]), f"youtube:player_client={srv.YT_PLAYER_CLIENTS}")
-            self.assertNotIn("clients", json.loads(payload))
-
-    def test_clients_names_the_lists_and_never_spends_a_jar(self):
-        """The marker that tells a stale image from a new one, on a public endpoint: constants, no try."""
-        self._writes(b"")
-        status, _, payload = _drive_post({"probe": True, "cookies": JAR_TEXT, "clients": "tv_web"})
-        self.assertEqual(status, 200)
-        self.assertEqual(json.loads(payload)["muxClients"],
-                         {"embed": "web_embedded,tv_simply,mweb", "tv_web": "tv_downgraded,web"})
-        self.assertTrue(self.cmds, "the probe ran")
-        for cmd in self.cmds:
-            self.assertNotIn("--cookies", cmd)
-            self.assertNotIn("tv_downgraded", " ".join(cmd))
-
-
 class HandlerShape(unittest.TestCase):
     """THE HTTP SURFACE IS A METHOD TABLE, and nothing here was checking it was still one.
 
@@ -1275,7 +1125,7 @@ class HandlerShape(unittest.TestCase):
         # attributes of Handler, the class body has eaten them again.
         for name in ("_probe_one", "_probe_clients", "_probe_error", "_probe_tiktok", "_probe_hls",
                      "_ffmpeg_has_extension_picky", "_ffmpeg_version", "_input_opts",
-                     "_mux_result_verdict", "_trial_list"):
+                     "_mux_result_verdict"):
             self.assertTrue(callable(getattr(srv, name, None)), f"{name} must be module level")
             self.assertFalse(hasattr(srv.Handler, name), f"{name} must NOT be inside Handler")
 

@@ -17,8 +17,8 @@ import {
   type TranslateSeam,
 } from './analytics.ts'
 import {
-  MUX_GAVE_UP_NOTE, MUX_PAGE_WALL_MS, asksAgain, gaveUpIsFresh, leadList, muxFailKey, otherList, promisable, ranList,
-  ytGateWhy, ytPromiseOn, type MuxTurn, type YtMuxWhy,
+  MUX_GAVE_UP_NOTE, MUX_PAGE_WALL_MS, asksAgain, gaveUpIsFresh, muxFailKey, promisable, ytGateWhy, ytPromiseOn,
+  type MuxTurn, type YtMuxWhy,
 } from './muxpolicy.ts'
 import { runSmoke, smokeOutcome, SMOKE_CHECKS, SMOKE_CLIENT, type SmokeResult } from './smoke.ts'
 import { claimDue, cronColo, healthSummary, readHealth, recordSmoke } from './health.ts'
@@ -2687,7 +2687,7 @@ function awemeViaContainer(env: Env, ref: PostRef): AwemeResolver | undefined {
 /**
  * `shift` IS FOR THE ONE CALL THAT WANTS A DIFFERENT INSTANCE: the try after a YouTube bot-check refusal
  * (ensureMuxed) passes 1 and lands on the next slot. The same four names, so it can never ask for a fifth
- * instance. Fixed rather than random, so the only coin in a dispatch is the one that is being counted.
+ * instance.
  */
 function resolverStub(resolver: NonNullable<Env['MEDIA_RESOLVER']>, slotKey: string, shift = 0) {
   let h = 2166136261
@@ -2819,18 +2819,14 @@ async function muxErrorBody(res: Response): Promise<string> {
  * from before that function, or a future bug in it, still cannot put a signed googlevideo url in a
  * log line. "" for a body that is not JSON or has no detail.
  */
-/**
- * The container's stage fields off an error body; `unknown`/-1 for an older image or a non-JSON body.
- * `clients` is the client list a logged-in YouTube mux says it ran, unread here: ranList allowlists it.
- */
-function stageOfError(body: string): Pick<MuxStage, 'variant' | 'runMs' | 'uptimeS'> & { clients?: unknown } {
+/** The container's stage fields off a 502 body; `unknown`/-1 for an older image or a non-JSON body. */
+function stageOfError(body: string): Pick<MuxStage, 'variant' | 'runMs' | 'uptimeS'> {
   try {
-    const j = JSON.parse(body) as { variant?: unknown; run_ms?: unknown; uptime_s?: unknown; clients?: unknown }
+    const j = JSON.parse(body) as { variant?: unknown; run_ms?: unknown; uptime_s?: unknown }
     return {
       variant: typeof j.variant === 'string' ? j.variant : 'unknown',
       runMs: typeof j.run_ms === 'number' ? j.run_ms : -1,
       uptimeS: typeof j.uptime_s === 'number' ? j.uptime_s : -1,
-      clients: j.clients,
     }
   } catch {
     return { variant: 'unknown', runMs: -1, uptimeS: -1 }
@@ -2893,13 +2889,7 @@ async function ensureMuxed(
   if (from.video) {
     attempts.push({ body: { video: from.video, ...(from.audio ? { audio: from.audio } : {}) }, turn: 'first' })
   }
-  if (from.page) {
-    const page: Record<string, unknown> = withCookieJar({ page: from.page }, env, platform)
-    // WHICH CLIENT LIST GOES FIRST IS A COIN FLIP, and only on a YouTube call that really carries a jar: a
-    // pool can hold an entry without one, and a mux without cookies is the call it always was. See leadList.
-    if (site === 'yt' && page.cookies !== undefined) page.clients = leadList()
-    attempts.push({ body: page, turn: 'first' })
-  }
+  if (from.page) attempts.push({ body: withCookieJar({ page: from.page }, env, platform), turn: 'first' })
   // Neither field set is not reachable through prewarmable()/normalize, but a Post deserialized from an
   // older cache entry is outside this file's control — fall back to the shape we were handed.
   if (!attempts.length) attempts.push({ body: from as Record<string, unknown>, turn: 'first' })
@@ -2912,11 +2902,11 @@ async function ensureMuxed(
   for (let i = 0; i < attempts.length; i++) {
     const { body, turn } = attempts[i]
     const route: MuxStage['route'] = typeof body.page === 'string' ? 'page' : 'tracks'
-    const ytOf = (echo: unknown, why: YtMuxWhy): Pick<MuxStage, 'yt'> =>
-      site === 'yt' && route === 'page' ? { yt: { list: ranList(body.clients !== undefined, echo), turn, why } } : {}
+    const ytOf = (why: YtMuxWhy): Pick<MuxStage, 'yt'> => (site === 'yt' && route === 'page' ? { yt: { turn, why } } : {})
     const t0 = Date.now()
-    // THE SECOND TRY GOES TO THE NEXT SLOT, a different container. The refusals followed no slot, so this
-    // is not known to help; it costs nothing and rules out asking one bad instance twice.
+    // THE SECOND TRY GOES TO THE NEXT SLOT, a different container, so one bad instance is not asked twice. The
+    // refusals followed no slot, so that is not known to help, and it has a price: the next slot may be asleep,
+    // and then this try waits for a cold boot that the first slot had already paid for.
     const asked = resolverStub(resolver, slotKey, turn === 'retry' ? 1 : 0).fetch('http://media-resolver/resolve', {
       method: 'POST', body: JSON.stringify(body), headers,
     })
@@ -2936,7 +2926,7 @@ async function ensureMuxed(
       asked.then(r => r.body?.cancel()).catch(() => undefined)
       countStage(env, site, {
         route, result: 'error', fetchMs: Date.now() - t0, r2Ms: 0, variant: 'unknown', runMs: -1, uptimeS: -1,
-        ...ytOf(undefined, 'error'),
+        ...ytOf('error'),
       })
       countMux(env, site, refused?.outcome ?? 'mux_error', Date.now() - startedAt)
       console.error('mux failed', key, 'refused, and the second try got no answer', refused?.detail ?? '')
@@ -2952,7 +2942,7 @@ async function ensureMuxed(
         variant: attempt.headers.get('x-mux-variant') ?? 'unknown',
         runMs: Number(attempt.headers.get('x-mux-run-ms') ?? -1),
         uptimeS: Number(attempt.headers.get('x-mux-uptime-s') ?? -1),
-        ...ytOf(attempt.headers.get('x-mux-clients'), 'none'),
+        ...ytOf('none'),
       }
       break
     }
@@ -2963,9 +2953,8 @@ async function ensureMuxed(
     // TIMED EVERY ATTEMPT, a discarded shortcut included: a slow failing tracks attempt is time the
     // page attempt behind it never gets back, and that is exactly the kind of loss this row exists for.
     const outcome = muxOutcomeOf(attempt.status, detail)
-    const { clients: echo, ...stages } = stageOfError(detail)
     const why = ytWhy(outcome, detail)
-    countStage(env, site, { route, result: 'fail', fetchMs, r2Ms: 0, ...stages, ...ytOf(echo, why) })
+    countStage(env, site, { route, result: 'fail', fetchMs, r2Ms: 0, ...stageOfError(detail), ...ytOf(why) })
     /**
      * REFUSED BY YOUTUBE'S BOT CHECK: ASK ONCE MORE, NOW. See asksAgain in src/muxpolicy.ts for the
      * measurement and for why no other failure gets this.
@@ -2975,8 +2964,8 @@ async function ensureMuxed(
      * isolate's poll all get the second answer, and none of their budgets moves: settleMux's race is still
      * cut at its own deadline, and a card that is out of time still ships the still.
      *
-     * THE SAME BODY, so the same account, with the other client list when there is one. Not a fresh pick
-     * from the pool: that could draw an entry with no jar and turn a logged-in dispatch anonymous.
+     * THE SAME BODY, so the same account. Not a fresh pick from the pool: that could draw an entry with no
+     * jar and turn a logged-in dispatch anonymous.
      *
      * `mux_*` STILL COUNTS ONE ROW PER DISPATCH, for the try that decided it, with the whole wait in it.
      * This refusal is in `stage_times`, and in the log, where `wrangler tail` would otherwise lose sight
@@ -2985,7 +2974,7 @@ async function ensureMuxed(
     if (site === 'yt' && route === 'page' && asksAgain(turn, why, fetchMs)) {
       refused = { outcome, detail: logDetail(detail) }
       console.error('mux refused by the bot check, asking once more', key, attempt.status, refused.detail)
-      attempts.push({ body: body.clients === undefined ? body : { ...body, clients: otherList(body.clients) }, turn: 'retry' })
+      attempts.push({ body, turn: 'retry' })
       continue
     }
     if (i === attempts.length - 1) {
