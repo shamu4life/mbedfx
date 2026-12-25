@@ -29,7 +29,7 @@ each X account a birth date and turn on its sensitive-media setting, or X may ke
 If it sets any of `X_ACCOUNTS`, `IG_ACCOUNTS` or `YT_ACCOUNTS`, the half-hourly check now spends one
 account from each about four times a day to see whether it still works (see Added).
 If it sets `YT_ACCOUNTS`, half its YouTube downloads now ask as different apps, and one that YouTube's
-bot check refuses uses the account twice (see Changed and Fixed). Redeploy the container along with the
+bot check refuses is tried twice, then paused (see Changed and Fixed). Redeploy the container along with the
 Worker, or neither list of apps gets counted.
 Nobody else has anything to do.
 
@@ -248,8 +248,11 @@ Nobody else has anything to do.
   away, from a different container, and whoever was waiting for the first try gets the second one's
   answer. Other failures aren't retried this way, and the later tries still follow. A card whose video
   was refused can now take longer to appear, because it waits for the second try, but only up to the
-  limit it already had for a slow video. A video YouTube keeps refusing can also use an account twice
-  as often. `docs/CREDENTIALS.md` has the count.
+  limit it already had for a slow video. When both tries are refused, only the scheduled tries keep
+  asking for the next 155 seconds, and cards for that video come back at once without it. Until now
+  every view of a refused video started another download, so leaving one converter tab open could cost
+  41 download tries on an account. It now costs 10 at most. A single paste can cost 8, up from 4.
+  `docs/CREDENTIALS.md` has the counts.
 - **A long translated post keeps its "🌐 Translated from…" line.** When the English filled the card, the
   line was cut off with everything after it, so a machine translation read as the author's own words. The
   translation is now cut a little shorter to leave room for it.

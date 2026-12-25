@@ -396,6 +396,55 @@ export function claimIsLive(claimedAt: unknown, now: number): boolean {
 }
 
 /**
+ * A VIDEO YOUTUBE'S BOT CHECK HAS JUST REFUSED IS LEFT TO THE ALARM FOR A WHILE (2026-12-25).
+ *
+ * WHAT IT STOPS. A refusal takes 2 s and frees the claim, and every render of a card with no bytes starts a
+ * mux, so a refused video was asked for again by whoever looked next. With every try refused in 2.3 s, one
+ * converter tab polling /_card for its six and a half minutes cost 41 signed-in tries by the time the alarm
+ * gave up, and 68 once a dispatch could be two (asksAgain above). A link viewed once a second for ten minutes
+ * cost 185, then 220. With the pause they cost 10 and 12 (test/yt-refused-pause.test.mjs counts them). The jar
+ * is a real account.
+ *
+ * SO A DISPATCH IN WHICH EVERY ANSWER WAS THE BOT CHECK PAUSES ITS VIDEO: no request starts a mux for it
+ * until the pause ends, and each is answered at once with the card for a video that is not ready. The alarm
+ * is not a request. It keeps its schedule, its own refusal starts the pause again, and its success ends it
+ * (MuxRunner's deleteAll). While it is muxing, requests join it as they join any other holder.
+ *
+ * TWO MINUTES AND THIRTY-FIVE SECONDS, the alarm's second step plus its first. A pause has to outlast the
+ * wait that follows the refusal it came from. After the paste's own refusal that is what is left of the 35 s;
+ * after the alarm's first, it is the full 2 min, and a pause of 35 s there would let requests back in twice
+ * before the alarm's turn. At exactly 2 min it would end as the alarm fires, and the request that happened
+ * to come first would spend the try. The extra 35 s is the time this file already allows a try to take.
+ *
+ * NOT THE 20 MINUTE STEP. Refusals come in waves of minutes, and a busy link should not wait twenty for what
+ * one more ask usually gets. So in that gap a request may start one dispatch per pause.
+ *
+ * ONLY THE BOT CHECK. Every other failure is asked for again by the next render, as before.
+ */
+export const MUX_REFUSED_PAUSE_MS = MUX_RETRY_MS[0] + MUX_FIRST_ATTEMPT_MS
+
+/**
+ * WHAT A REQUEST THAT WANTS TO MUX IS TOLD, for MuxRunner.claim and the Node adapter's copy of it. `true`:
+ * the mux is yours. `false`: somebody is running it, wait for their bytes. `'paused'`: nobody is running it
+ * and nobody should start, so answer now.
+ *
+ * `'paused'` IS TRUTHY ON PURPOSE: during a deploy an isolate on the old code can ask an object on the new
+ * one, and it then does what it always did.
+ *
+ * `alarmRunning` counts only for a video that has been refused. It is there so a paused reader waits for a
+ * mux that really is running; for any other video a request beside the alarm behaves as it did.
+ */
+export function claimAnswer(
+  s: { claimedAt: unknown; refusedAt: unknown; alarmRunning: boolean }, now: number,
+): boolean | 'paused' {
+  if (claimIsLive(s.claimedAt, now)) return false
+  if (typeof s.refusedAt !== 'number' || !Number.isFinite(s.refusedAt)) return true
+  if (s.alarmRunning) return false
+  const age = now - s.refusedAt
+  return age >= 0 && age < MUX_REFUSED_PAUSE_MS ? 'paused' : true
+}
+
+/**
  * A VIDEO THE ALARM GAVE UP ON, and how long that verdict holds.
  *
  * THE DEFECT, measured 2026-11-24 on yt:zp8_bKhhnlw. Every attempt answered `mux failed` (HTTP 502 from

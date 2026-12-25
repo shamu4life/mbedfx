@@ -278,18 +278,32 @@ Every YouTube video that isn't stored yet is downloaded with an account's cookie
 2026-12-25 a download that YouTube refuses with "Sign in to confirm you're not a bot" is tried once
 more straight away, with the same account, from another container. Other failures aren't.
 
-What one video costs if YouTube refuses it every time:
+Download tries for one video when YouTube refuses all of them, until the alarm gives up about 23 minutes
+in (`test/yt-refused-pause.test.mjs` counts them):
 
-- A paste in Discord makes four attempts: one right away, then the alarm's at 35 seconds, 2 minutes
-  after that and another 20 minutes later. An attempt is now up to two tries, so eight instead of four.
-  Then the video is left alone for six hours.
-- Until the alarm gives up, every new view of the card can start an attempt of its own, one at a time
-  per video. The converter page is the worst case, because an open tab asks again every 2.5 to 10
-  seconds for six and a half minutes. If every try is refused in 2.3 seconds, one tab adds about 62
-  tries, up from 38.
+| What happens | Tries | Before 2026-12-25 |
+|---|---|---|
+| One paste | 8 | 4 |
+| A converter tab left open for its six and a half minutes | 10 | 41 |
+| A link viewed once a second for ten minutes | 12 | 185 |
+| A link viewed every five seconds the whole time | 22 | 190 |
 
-The first try that works ends it, and the stored copy is served without an account. The signed-in lookup
-behind "How YouTube decides" and the six-hourly check cost what they did before.
+After that the video is left alone for six hours.
+
+A pause keeps those numbers down. When the second try is refused too, no view of that video starts a
+download for the next 155 seconds (`MUX_REFUSED_PAUSE_MS`, `src/muxpolicy.ts`). A first refusal that took
+over 20 seconds gets no second try and starts the pause as well. Cards and the converter page get "not
+ready" at once. The alarm still tries: 35 seconds after the paste, 2 minutes after that, and 20 minutes
+after that. Each refusal restarts the pause, and a download that works ends it. The pause is shorter than
+the 20-minute wait, so in that gap one view can start an attempt each time it runs out.
+
+The video's own Durable Object keeps the pause, which makes it hold in every Cloudflare location. Without
+the `MUX_RUNNER` binding there is no alarm and no pause.
+
+Only the bot check pauses a video. A private one, for example, is still asked for by every new view until
+the alarm gives up. The signed-in lookup behind "How YouTube decides" isn't paused either. When YouTube
+won't give a video's date, each Worker instance can repeat that lookup about once a minute while somebody
+keeps asking. In a test, one tab left open on such a video caused 14 across two instances.
 
 ## Getting a cookies.txt
 

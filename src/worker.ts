@@ -2172,9 +2172,17 @@ const notReady = () => new Response(null, { status: 503, headers: { 'cache-contr
  */
 const MEDIA_JOIN_MS = 9_000
 const MEDIA_JOIN_POLL_MS = 250
-async function pollHead(cache: R2Bucket, key: string, budgetMs: number): Promise<{ size: number } | null> {
+/**
+ * `over` ENDS THE WAIT EARLY: asked before the first look and about once a second after it, and true means
+ * nobody is making these bytes (muxPaused). Without it a reader that joined a mux YouTube then refused, or
+ * that came during the pause, would sit out its whole budget for a file nobody had started.
+ */
+async function pollHead(
+  cache: R2Bucket, key: string, budgetMs: number, over?: () => Promise<boolean>,
+): Promise<{ size: number } | null> {
   const until = Date.now() + budgetMs
-  while (Date.now() < until) {
+  for (let tick = 0; Date.now() < until; tick++) {
+    if (over && tick % (1000 / MEDIA_JOIN_POLL_MS) === 0 && await over()) return cache.head(key)
     await new Promise(r => setTimeout(r, MEDIA_JOIN_POLL_MS))
     const head = await cache.head(key)
     if (head) return head
@@ -2243,7 +2251,14 @@ async function serveMuxed(
      * Bounded to yt + page: for every other platform and source this route is the only dispatcher.
      */
     if (!head && !held && ref.p === 'yt' && source.page) {
-      head = await pollHead(cache, key, MEDIA_JOIN_MS)
+      // A PAUSED VIDEO IS ANSWERED AT ONCE, or as soon as the mux being waited for is refused: nobody is making
+      // it, and this request may not start one (MUX_REFUSED_PAUSE_MS). The same 503 as any mux not ready.
+      let paused = false
+      head = await pollHead(cache, key, MEDIA_JOIN_MS, async () => (paused = await muxPaused(env, key)))
+      if (!head && paused) {
+        count(env, ref.p, 'video_fail', client, Date.now() - enteredAt)
+        return notReady()
+      }
       if (!head) count(env, ref.p, 'video_dispatch', client)
     }
     if (!head) {
@@ -2839,6 +2854,8 @@ export function logDetail(body: string): string {
 
 async function ensureMuxed(
   env: Env, key: string, from: Media['remux'], slotKey: string, platform: CredentialPlatform | null,
+  /** Told `refused` when every answer this dispatch got was YouTube's bot check. See MUX_REFUSED_PAUSE_MS. */
+  report: MuxReport = {},
 ): Promise<{ size: number } | null> {
   const { MEDIA_RESOLVER: resolver, MEDIA_CACHE: cache } = env
   if (!resolver || !cache || !from) return null
@@ -2979,6 +2996,10 @@ async function ensureMuxed(
        * query. `key` is the ref, the outcome is a fixed enum, and no part of the body is stored.
        */
       countMux(env, site, outcome, Date.now() - startedAt)
+      // THE LAST ANSWER BEING THE BOT CHECK MEANS THEY ALL WERE, since a second try only ever follows one. It is
+      // also true of a refusal too slow to get a second try, which pauses too: left out, each of those would
+      // still be asked for again by the next poll.
+      if (site === 'yt' && route === 'page' && why === 'bot') report.refused = true
       console.error('mux failed', key, attempt.status, logDetail(detail))
       return null
     }
@@ -3019,8 +3040,12 @@ async function ensureMuxed(
  *
  * ISOLATE-LOCAL ON PURPOSE, and it must not be described as a lock: two isolates can still double-mux
  * one video, and the R2 head check still bounds that. This is an optimization.
+ *
+ * `muxing` SAYS WHETHER THE ENTRY IS A MUX OR ONLY A WAIT FOR ONE. A request that loses the claim sits here too,
+ * polling the bucket for somebody else's bytes. Callers do not care, except the alarm (see muxOnce).
  */
-const muxInflight = new Map<string, Promise<{ size: number } | null>>()
+type MuxEntry = { p: Promise<{ size: number } | null>; muxing: boolean }
+const muxInflight = new Map<string, MuxEntry>()
 
 /**
  * A SECOND, INDEPENDENT BOUND ON SPECULATIVE CONTAINER WORK — see the prewarm site in renderPostRoute.
@@ -3035,17 +3060,36 @@ const muxInflight = new Map<string, Promise<{ size: number } | null>>()
  * it together. It bounds the amplification, it does not serialize the work.
  */
 const SPECULATIVE_MUX_CAP = 2
+/** What a dispatch learned beyond its null, for whoever started it. See MUX_REFUSED_PAUSE_MS. */
+type MuxReport = { refused?: true }
 function muxOnce(
   env: Env, key: string, source: Media['remux'], slotKey: string, platform: CredentialPlatform | null,
   /** false ONLY from the alarm, which runs inside the object it would be claiming from. */
   claim = true,
+  /**
+   * The alarm's way to hear that its own dispatch was refused. Left empty when this call joins work already
+   * running here: that work's own release tells the object.
+   */
+  report?: MuxReport,
 ): Promise<{ size: number } | null> {
   const running = muxInflight.get(key)
-  if (running) return running
-  const work = claim ? muxClaimed(env, key, source, slotKey, platform) : ensureMuxed(env, key, source, slotKey, platform)
-  const p = work.finally(() => muxInflight.delete(key))
-  muxInflight.set(key, p)
-  return p
+  /**
+   * THE ALARM JOINS A MUX AND NEVER A WAIT, because the wait may be for the alarm. MuxRunner says it is running
+   * before runMuxJob has asked oEmbed, so a request that arrives in that moment, in the same isolate, loses the
+   * claim to it and polls for its bytes. Joining that request, the alarm would sit until the poll gave up and
+   * come away with nothing and no container call, which on its last attempt marks a video nobody tried as given
+   * up for six hours. On the Node adapter every request shares the alarm's isolate. A real mux it still joins:
+   * there an inline one can outlive the 35 s.
+   */
+  if (running && (claim || running.muxing)) return running.p
+  const entry = { muxing: !claim } as MuxEntry
+  const work = claim
+    ? muxClaimed(env, key, source, slotKey, platform, () => { entry.muxing = true })
+    : ensureMuxed(env, key, source, slotKey, platform, report)
+  // Only its own entry: the alarm may have replaced a waiting one that settles later.
+  entry.p = work.finally(() => { if (muxInflight.get(key) === entry) muxInflight.delete(key) })
+  muxInflight.set(key, entry)
+  return entry.p
 }
 
 /**
@@ -3062,9 +3106,16 @@ const MUX_JOIN_MS = 25_000
  * counts the join (`mux_joined`, double2 = the wait). A runner with no claim() — a stand-in from
  * before this — or a failed RPC dispatches exactly as before: the claim is an optimisation, and a
  * second download is the failure it prevents, not a correctness bug.
+ *
+ * A THIRD ANSWER SINCE 2026-12-25: 'paused', for a video YouTube's bot check has just refused
+ * (MUX_REFUSED_PAUSE_MS). Nobody is making it and this caller must not, so it is told so at once: null, or
+ * the bytes if the alarm has stored them since. Its card degrades to the still like any other whose mux
+ * did not land, uncached. With no runner bound there is no alarm to leave the video to, so no pause either.
  */
 async function muxClaimed(
   env: Env, key: string, source: Media['remux'], slotKey: string, platform: CredentialPlatform | null,
+  /** Called once the claim is won, when this stops being a wait and becomes the mux. */
+  won: () => void,
 ): Promise<{ size: number } | null> {
   /**
    * THE GIVE-UP GATE, ahead of the claim, so it covers every claiming caller at once: both prewarms,
@@ -3074,24 +3125,46 @@ async function muxClaimed(
    */
   if (await muxGaveUp(env, key)) return env.MEDIA_CACHE ? env.MEDIA_CACHE.head(key) : null
   const runner = env.MUX_RUNNER?.getByName(key)
-  let mine = true
+  let mine: boolean | 'paused' = true
   if (runner?.claim) {
     try { mine = await runner.claim() } catch { mine = true }
   }
+  if (mine === 'paused') return env.MEDIA_CACHE ? env.MEDIA_CACHE.head(key) : null
   if (!mine) {
     const cache = env.MEDIA_CACHE
     if (!cache) return null
     const t0 = Date.now()
-    const head = await pollHead(cache, key, MUX_JOIN_MS)
     const ref = parseRefKey(slotKey)
+    // Only YouTube is ever paused, so only its waiters ask whether the wait is still for something.
+    const head = await pollHead(cache, key, MUX_JOIN_MS, ref?.p === 'yt' ? () => muxPaused(env, key) : undefined)
     if (head && ref) countMux(env, ref.p, 'mux_joined', Date.now() - t0)
     return head
   }
+  won()
+  const report: MuxReport = {}
   try {
-    return await ensureMuxed(env, key, source, slotKey, platform)
+    return await ensureMuxed(env, key, source, slotKey, platform, report)
   } finally {
-    if (runner?.release) runner.release().catch(() => undefined)
+    if (runner?.release) {
+      const told = runner.release(report.refused === true).catch(() => undefined)
+      // WAITED FOR ONLY WHEN IT STARTS A PAUSE. A release that is lost costs a claim that lapses in 40 s; a
+      // pause that is lost, because the runtime ended with this promise, is the next poll asking YouTube again.
+      if (report.refused) await told
+    }
   }
+}
+
+/**
+ * IS THIS VIDEO PAUSED WITH NOBODY MAKING IT? (MUX_REFUSED_PAUSE_MS). For the two places that would wait or
+ * promise before they reach the claim: a join, and settleMux's promise. One RPC, and it changes nothing.
+ *
+ * FALSE ON ANY DOUBT, which is the behaviour before the pause: no runner, one without the method (an object
+ * still on the old code answers with an error), a failed call.
+ */
+async function muxPaused(env: Env, key: string): Promise<boolean> {
+  const runner = env.MUX_RUNNER?.getByName(key)
+  if (!runner?.paused) return false
+  try { return await runner.paused() } catch { return false }
 }
 
 /**
@@ -3155,7 +3228,7 @@ function scheduleMux(env: Env, key: string, slotKey: string, source: Media['remu
  * Asked before every attempt that has no bytes yet. fetchYouTube bounds itself, so an oEmbed that hangs
  * delays the mux by OEMBED_ASK_MS and no more.
  */
-export async function runMuxJob(env: Env, job: MuxJob): Promise<boolean | 'gone'> {
+export async function runMuxJob(env: Env, job: MuxJob, report: MuxReport = {}): Promise<boolean | 'gone'> {
   const ref = parseRefKey(job.slotKey)
   // An unparseable slotKey is a job from a build whose refKey allowlist has since changed. Refuse it
   // rather than muxing with no credential and no platform attribution — see parseRefKey.
@@ -3170,7 +3243,9 @@ export async function runMuxJob(env: Env, job: MuxJob): Promise<boolean | 'gone'
   // `claim = false`: this runs INSIDE the MuxRunner object's alarm, and an RPC back to the same object
   // would wait on an object busy running this very alarm. The alarm is the durable executor; nothing
   // it races is worth a second download.
-  const head = await muxOnce(env, job.key, job.source, job.slotKey, jarPlatform(ref), false)
+  // Nor does it ask about the pause: the pause is there to leave the video to this. `report` hands the runner
+  // a refusal, OUT OF BAND, because every truthy answer from here means the job is finished.
+  const head = await muxOnce(env, job.key, job.source, job.slotKey, jarPlatform(ref), false, report)
   return head !== null
 }
 
@@ -3628,7 +3703,10 @@ async function settleMux(
      * NEVER BLIND: promisable() requires a known duration under YT_PROMISE_MAX_SECONDS. A promise
      * Discord abandons is frozen in the message, and a live stream with no duration would be one.
      */
-    if (mode === 'promise' && post.ref.p === 'yt' && promisable(m, env)) {
+    // NOR FOR A PAUSED VIDEO (MUX_REFUSED_PAUSE_MS): the promise is that the mux in flight will land, and there is
+    // none. Asked only where a promise is on, so production's off switch costs no call.
+    const vouched = post.ref.p === 'yt' && promisable(m, env) && !(await muxPaused(env, key))
+    if (mode === 'promise' && vouched) {
       count(env, post.ref.p, 'card_promised', client, Math.round(m.duration as number))
       promised = true
       return m
@@ -3638,7 +3716,7 @@ async function settleMux(
     const still = stillOf(m)
     // The HEAD's still carries the mark the spoof head reads to stand the stock player down and keep
     // the activity link — only when the document is going to promise, so the two seams agree.
-    return still && post.ref.p === 'yt' && promisable(m, env) ? { ...still, pendingMux: true as const } : still
+    return still && vouched ? { ...still, pendingMux: true as const } : still
   }))
 
   // `rewritten` is checked too, or the over-ceiling still is computed and discarded. `degraded` is

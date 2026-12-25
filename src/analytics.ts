@@ -533,8 +533,16 @@ export interface Env {
    * 30 seconds. That is what makes this safe to ship ahead of the binding, and it is what a
    * self-hosted deploy gets for free.
    */
-  // claim/release are optional so a stand-in from before 1.15.1 still dispatches (see muxClaimed).
-  MUX_RUNNER?: { getByName(name: string): { schedule(job: MuxJob): Promise<void>; claim?(): Promise<boolean>; release?(): Promise<void> } }
+  // claim/release are optional so a stand-in from before 1.15.1 still dispatches (see muxClaimed). `paused`
+  // is optional for the same reason; a runner without it never pauses anything (MUX_REFUSED_PAUSE_MS).
+  MUX_RUNNER?: {
+    getByName(name: string): {
+      schedule(job: MuxJob): Promise<void>
+      claim?(): Promise<boolean | 'paused'>
+      release?(refused?: boolean): Promise<void>
+      paused?(): Promise<boolean>
+    }
+  }
   /**
    * WHERE THE SCHEDULED CHECK RUNS (src/smokerunner.ts, `smokeWhereReadersAre` in worker.ts). Typed
    * structurally for the reason MUX_RUNNER is. OPTIONAL in the same way: without it the cron runs the

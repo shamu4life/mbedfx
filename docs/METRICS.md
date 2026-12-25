@@ -339,7 +339,9 @@ GROUP BY platform, route, variant
 
 A YouTube mux that YouTube's bot check refuses is tried once more at once, on another container
 (`asksAgain`, `src/muxpolicy.ts`), so one mux can leave two `stage_times` rows. The `mux_*` rows still
-count it once, by how it ended, and `mux_ok`'s milliseconds include the refused try.
+count it once, by how it ended, and `mux_ok`'s milliseconds include the refused try. After two refusals
+the video is paused for 155 seconds (`MUX_REFUSED_PAUSE_MS`). Its cards still count `card_degraded`, with no
+`mux_*` or `stage_times` row beside them, because nothing was started.
 
 ### Which YouTube client list works better
 
@@ -374,9 +376,11 @@ Wait for about 100 first tries per list. YouTube refused 57% on 2026-12-24 (13 o
 100 each will show a 20-point difference four times in five. A 10-point difference takes about 400 each.
 The median day in the two weeks to 2026-12-25 had 16 YouTube page muxes, so 100 each is roughly two weeks
 of ordinary traffic. Give it at least a week even if a busy day gets there sooner. Refusals come in waves,
-and one video that keeps failing can add dozens of rows in a few minutes while somebody has the converter
-page open, so the rows aren't independent. Put `toStartOfInterval(timestamp, INTERVAL '1' DAY) AS day` in
-front of `list`, in the `SELECT` and the `GROUP BY`, and check that the same list leads on most days.
+and one video that keeps failing adds rows on every attempt, so the rows aren't independent. A video the
+bot check keeps refusing adds at most 11 first tries before the alarm gives up. A private one can add
+dozens in a few minutes while somebody has the converter page open. Put
+`toStartOfInterval(timestamp, INTERVAL '1' DAY) AS day` in front of `list`, in the `SELECT` and the
+`GROUP BY`, and check that the same list leads on most days.
 
 A broken list shows up sooner. Drop one early if it has twelve or more first tries over several days and
 none of them worked, while the other list was working on the same days.
