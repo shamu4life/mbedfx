@@ -113,9 +113,9 @@ env.AE?.writeDataPoint({ blobs: mark ? [platform, outcome, client, mark] : [plat
 
 Columns are 1-based: the first `blobs` element is `blob1`, and there is no `blob0`. `writeDataPoint`
 passes no `indexes` array, so there is no `index1` to filter or group on, and `blob1`/`blob2`/`blob3`
-are the only dimensions on almost every row. `stage_times` adds three more, and a pool probe's read
-adds `blob4`. The dataset holds no urls, post ids, IPs or verbatim user agents (`count()`,
-`src/analytics.ts`), and adding a url column would undo what that rule protects.
+are the only dimensions on almost every row. `stage_times` adds three more (five on a YouTube page mux),
+and a pool probe's read adds `blob4`. The dataset holds no urls, post ids, IPs or verbatim user agents
+(`count()`, `src/analytics.ts`), and adding a url column would undo what that rule protects.
 
 `double1` is always 1. `double2` is the one exception to "there are no durations here". It was added
 on 2026-08-23 with the `mux_*` outcomes and carries the elapsed milliseconds of a video mux. Before
@@ -290,10 +290,11 @@ WHERE timestamp > NOW() - INTERVAL '24' HOUR AND blob1 = 'yt'
 `served / promised` is the conversion rate. `promised - asked` counts documents Discord read without
 asking for the video. `asked - served - refused` counts hang-ups, and each one pairs with a
 `clientDisconnected` invocation row at the same second (below) whose wall time is how long Discord
-waited. That pairing is why `video_wait` is written before the wait starts. `blob3` is `human` on the
-`video_*` rows, because Discord's media proxy sends a browser UA on purpose (`src/classify.ts`).
-`card_promised` carries the duration in `double2`, so the ceiling can be widened per length, from
-data instead of argument:
+waited. That pairing is why `video_wait` is written before the wait starts. `dispatched_here` counts
+the downloads `/_media` started itself. Until 2026-12-25 it also counted requests that went on waiting
+because another isolate had the video. `blob3` is `human` on the `video_*` rows, because Discord's
+media proxy sends a browser UA on purpose (`src/classify.ts`). `card_promised` carries the duration in
+`double2`, so the ceiling can be widened per length, from data instead of argument:
 
 ```sql
 SELECT quantileExactWeighted(0.5)(double2, _sample_interval) AS wait_p50_ms,
@@ -311,8 +312,10 @@ rows, so it never affects their average.
 | Column | Holds |
 |---|---|
 | `blob4` | `tracks` (ffmpeg from URLs) or `page` (yt-dlp) |
-| `blob5` | `ok`, `fail`, `refused` (bytes not stored) |
+| `blob5` | `ok`, `fail`, `refused` (bytes not stored), or `error` (a second YouTube try that never got an answer) |
 | `blob6` | `reuse` or `fallback` (Reddit's connection reuse, and whether it had to retry without it), `default`, `page`, or `unknown` from an older container image |
+| `blob7` | YouTube `page` rows only, since 2026-12-25: `first`, or `retry` for the extra try after a bot-check refusal |
+| `blob8` | the same rows: why it failed. `bot` is "Sign in to confirm you're not a bot", `download` means YouTube refused the bytes, `format` means nothing it listed could be picked, and `gate`, `empty`, `incomplete`, `timeout`, `pool`, `badsource` and `error` are the `mux_*` outcomes. `none` when it worked |
 | `double2` | ms from the Worker's request to the container's answer: boot, queueing and the run |
 | `double3` | the container's own run time in ms, or `-1` when unknown |
 | `double4` | ms to stream the file into R2 and check it |
@@ -329,6 +332,25 @@ SELECT blob1 AS platform, blob4 AS route, blob6 AS variant,
 FROM mbedfx_counters
 WHERE timestamp > NOW() - INTERVAL '1' DAY AND blob2 = 'stage_times' AND blob5 = 'ok'
 GROUP BY platform, route, variant
+```
+
+A YouTube mux that YouTube's bot check refuses is tried once more at once, on another container
+(`asksAgain`, `src/muxpolicy.ts`), so one mux can leave two `stage_times` rows. The `mux_*` rows still
+count it once, by how it ended, and `mux_ok`'s milliseconds include the refused try. If the
+second try fails too, the video is paused for 30 seconds (`MUX_REFUSED_PAUSE_MS`). Its cards still count
+`card_degraded`, with no `mux_*` or `stage_times` row beside them, because nothing was started. A try that
+Cloudflare cuts off, 30 seconds after the response, writes no row at all.
+
+```sql
+-- How often YouTube's bot check refuses, and how often the second try gets through.
+SELECT blob7 AS turn,
+  SUM(_sample_interval) AS tries,
+  sumIf(_sample_interval, blob5 IN ('ok', 'refused')) AS worked,
+  sumIf(_sample_interval, blob8 = 'bot') AS bot_check
+FROM mbedfx_counters
+WHERE timestamp > NOW() - INTERVAL '7' DAY
+  AND blob1 = 'yt' AND blob2 = 'stage_times' AND blob7 IN ('first', 'retry')
+GROUP BY turn
 ```
 
 ### `card_gave_up`

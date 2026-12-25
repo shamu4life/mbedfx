@@ -2425,11 +2425,20 @@ function mbedfxPrepResolved(asked, answer) {
    * arrives later for a mux that was never going to finish.
    *
    * CHEAP TO REPEAT, which is what makes a longer window affordable: a /_card for a muxing post does
-   * no upstream fetch and no inference. The post is served from cache and the only question asked is
-   * whether the Durable Object has finished. Polling does not start the work again, and since the
-   * MuxRunner alarm landed the work genuinely continues between polls rather than dying with the
-   * request, so watching longer now watches something real. A full watch is 14 polls at 2.5s and 36 at
-   * 10s: 50 cached reads spread over six and a half minutes, from one open tab.
+   * no upstream fetch and no inference, the post is served from cache, and since the MuxRunner alarm
+   * landed the work goes on between polls. A full watch is 14 polls at 2.5s and 36 at 10s: 50 cached
+   * reads spread over six and a half minutes, from one open tab.
+   *
+   * A POLL CAN START THE WORK AGAIN. This comment said the opposite until 2026-12-25. /_card renders the
+   * card, and a render starts a mux when the bytes are missing and nobody is making them. While one is
+   * running, a poll joins it. After a failure the next poll asks again, which on YouTube meant dozens of
+   * signed-in downloads from one tab. The Worker bounds that now, for the refusal that repeats: when
+   * YouTube's bot check turns a video away, a poll starts nothing for MUX_REFUSED_PAUSE_MS (30s,
+   * src/muxpolicy.ts), and the first one after that asks again. Any other failure is still asked again by the next poll.
+   *
+   * THE INTERVAL STAYS AS IT IS. During a pause a poll is answered at once and costs a few storage reads, so
+   * asking less often would save no account anything. It already drops to 10s at 35s, which is when the
+   * alarm's first attempt starts, and a slower one would only show a finished video later.
    */
   var MUX_POLL_MS = 2500;         // while inside the fast window
   var MUX_POLL_SLOW_MS = 10000;   // after it: still watching, just not hovering

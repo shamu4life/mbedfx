@@ -2,7 +2,7 @@ import { DurableObject } from 'cloudflare:workers'
 import type { Env } from './analytics.ts'
 import type { MuxJob } from './types.ts'
 import { clearMuxGiveUp, recordMuxGiveUp, runMuxJob } from './worker.ts'
-import { claimIsLive, firstMuxDelayMs, nextMuxDelayMs } from './muxpolicy.ts'
+import { claimAnswer, firstMuxDelayMs, nextMuxDelayMs, standingOf } from './muxpolicy.ts'
 
 /**
  * THE MUX RUNNER — one Durable Object per video, whose ALARM does the work a request is not allowed
@@ -40,8 +40,17 @@ const ATTEMPT = 'attempt'
 const JOB = 'job'
 /** When the isolate currently muxing this video claimed it (ms epoch). See MUX_CLAIM_TTL_MS. */
 const CLAIM = 'claim'
+/** When a dispatch of this video that YouTube's bot check refused last came to nothing (ms epoch). See MUX_REFUSED_PAUSE_MS. */
+const REFUSED = 'refused'
 
 export class MuxRunner extends DurableObject<Env> {
+  /**
+   * THE ALARM IS MUXING RIGHT NOW. A field and not a stored claim, because the claim's 40 s is far shorter than
+   * the 360 s an alarm's mux may take, and because an object with an alarm in progress is not evicted. Requests
+   * do reach this object meanwhile: Cloudflare runs an alarm concurrently with them.
+   */
+  #running = false
+
   /**
    * ARM THE ALARM, ONCE. Called from every dispatch site, so it is called MANY times for one video —
    * the prewarm, the HTML render and the activity render all inside ~2s of a single paste. An
@@ -60,18 +69,45 @@ export class MuxRunner extends DurableObject<Env> {
 
   /**
    * THE GLOBAL CLAIM (1.15.1). One object per video, single-threaded, so this is the mutex
-   * `muxInflight` could never be. True = you run the mux; false = another isolate is already running
-   * it, poll the bucket for its bytes. See MUX_CLAIM_TTL_MS for why a stale claim is ignored, and
-   * why the alarm never calls this.
+   * `muxInflight` could never be. True = you run the mux; false = another isolate (or this object's own
+   * alarm) is already running it, poll the bucket for its bytes; 'paused' = YouTube's bot check has just
+   * refused it and nobody is running it, so answer now. See MUX_CLAIM_TTL_MS for why a stale claim is
+   * ignored, and why the alarm never calls this; and MUX_REFUSED_PAUSE_MS for the pause.
+   *
+   * THE PAUSE LIVES HERE because every dispatch already asks this object, so it holds in every isolate and
+   * every colo for nothing extra, and needs no Cache API, which does nothing on *.workers.dev.
    */
-  async claim(): Promise<boolean> {
-    if (claimIsLive(await this.ctx.storage.get<number>(CLAIM), Date.now())) return false
-    await this.ctx.storage.put(CLAIM, Date.now())
-    return true
+  async claim(): Promise<boolean | 'paused'> {
+    const answer = await this.#answer()
+    if (answer === true) await this.ctx.storage.put(CLAIM, Date.now())
+    return answer
   }
 
-  async release(): Promise<void> {
+  /**
+   * Who is on this video, for a reader that waits (muxStanding). What a claim would be told, except beside the
+   * alarm: a claim there is still granted for a video that was never refused, and yet the alarm IS making it, so
+   * nobody waiting for its bytes should be sent away.
+   */
+  async standing(): Promise<'busy' | 'paused' | 'free'> {
+    return this.#running ? 'busy' : standingOf(await this.#answer())
+  }
+
+  async #answer(): Promise<boolean | 'paused'> {
+    const claimedAt = await this.ctx.storage.get<number>(CLAIM)
+    const refusedAt = await this.ctx.storage.get<number>(REFUSED)
+    return claimAnswer({ claimedAt, refusedAt, alarmRunning: this.#running }, Date.now())
+  }
+
+  /**
+   * `refused`: the bot check refused this dispatch and nothing came of it, which starts the pause. ONLY WITH AN ALARM TO
+   * COME: a pause means "the alarm has it", and after the last attempt that is not true. It would also leave
+   * a stored value in an object nothing will ever clean up.
+   */
+  async release(refused = false): Promise<void> {
     await this.ctx.storage.delete(CLAIM)
+    if (refused && (this.#running || await this.ctx.storage.getAlarm() !== null)) {
+      await this.ctx.storage.put(REFUSED, Date.now())
+    }
   }
 
   /**
@@ -83,6 +119,17 @@ export class MuxRunner extends DurableObject<Env> {
    * attempt, and either re-armed here or given up on here. One policy, written down, in one place.
    */
   async alarm(): Promise<void> {
+    // Down again only once the pause and the next alarm are stored, or the storage is gone: between the mux
+    // ending and that, a request must not find the video both unclaimed and unpaused.
+    this.#running = true
+    try {
+      await this.#attempt()
+    } finally {
+      this.#running = false
+    }
+  }
+
+  async #attempt(): Promise<void> {
     const job = await this.ctx.storage.get<MuxJob>(JOB)
     if (!job) {
       await this.ctx.storage.deleteAll()
@@ -92,8 +139,9 @@ export class MuxRunner extends DurableObject<Env> {
     // 'gone' ends the job as finished: YouTube confirms there is no video to make (see runMuxJob).
     let done: boolean | 'gone' = false
     let threw = false
+    const report: { refused?: true } = {}
     try {
-      done = await runMuxJob(this.env, job)
+      done = await runMuxJob(this.env, job, report)
     } catch {
       // A throw here is our own bug, a binding that vanished, or runMuxJob declining to mux an id YouTube
       // denied without confirmation; none of them is evidence about the video, and each is handled
@@ -102,6 +150,9 @@ export class MuxRunner extends DurableObject<Env> {
       done = false
       threw = true
     }
+    // REFUSED AGAIN, so the pause starts again. A success ends it at once, with everything else, in the
+    // deleteAll below.
+    if (report.refused) await this.ctx.storage.put(REFUSED, Date.now())
     const next = nextMuxDelayMs(attempt)
     if (done || next === null) {
       // FINISHED, or out of attempts. Either way this object has nothing left to remember, and a DO

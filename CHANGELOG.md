@@ -228,6 +228,28 @@ Nobody else has anything to do.
 
 ### Fixed
 
+- **YouTube videos pasted once are ready sooner after a refusal.** YouTube refuses mbedfx.app's
+  downloads on and off with "Sign in to confirm you're not a bot", even with a working account: 13 of
+  23 in one 15-minute stretch on 2026-12-24. The refusal takes about 2 seconds and asking again often
+  works, but the next try was 35 seconds away, then 2 minutes, then 20. One ordinary 94-second video
+  needed three tries and more than two minutes. A refused download is now tried once more straight
+  away, from a different container, and whoever was waiting for the first try gets the second one's
+  answer. Other failures aren't retried this way. A card whose video was refused can take longer to
+  appear, because it waits for the second try, but only up to the limit it already had for a slow video.
+- **A refused YouTube video no longer runs up an account's downloads.** Every request for a video that
+  wasn't ready started another download. A converter tab left open could cost 40 tries on an account, and
+  a script that followed the API's advice and asked again every 5 seconds cost 43 in 5 minutes. When a
+  refused download fails its second try as well, requests now start no download for the next 30 seconds
+  and are told "not ready" at once. The same tab costs 30, the same script 22. A single paste went the
+  other way, from 4 to 8, because each of its four attempts can be two tries. `docs/CREDENTIALS.md` has
+  the counts. A tab left open on a refused video now asks YouTube less often, so it can wait longer for
+  it. In a simulation of 1,500 videos with 57% of tries refused, nine tabs in ten had their video within
+  82 seconds, up from 32, or within 175, up from 110, when the refusals came in waves.
+- **A YouTube video that takes longer than 30 seconds to fetch no longer gets stuck.** Cloudflare cuts a
+  download off 30 seconds after the card goes out. The cut one stayed on the books, so later cards could
+  keep saying the video was on its way after it had been stored, and the scheduled tries could wait for it
+  and fetch nothing. It's now dropped within 5 seconds. `/_media` also stays with a long download that is
+  still running, where it used to give up after about 34 seconds.
 - **A long translated post keeps its "🌐 Translated from…" line.** When the English filled the card, the
   line was cut off with everything after it, so a machine translation read as the author's own words. The
   translation is now cut a little shorter to leave room for it.

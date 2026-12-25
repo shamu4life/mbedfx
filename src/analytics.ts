@@ -2,6 +2,7 @@ import type { ClientClass, MuxJob, Platform } from './types.ts'
 import type { HostResolver } from './netguard.ts'
 import type { SmokeResult } from './smoke.ts'
 import type { PoolResult, ProbeMark } from './poolprobe.ts'
+import type { MuxTurn, YtMuxWhy } from './muxpolicy.ts'
 
 /**
  * `api_hit`/`api_miss` are the Mastodon-spoof routes and are deliberately NOT folded into
@@ -466,8 +467,9 @@ export type Outcome2 =
    *                  3 = already in R2, 0 = this isolate holds the mux, 1 = no mux here, polling for
    *                  another isolate's bytes. blob3 reads `human` for Discord's media proxy, which
    *                  wears a browser UA on purpose (src/classify.ts).
-   *   video_dispatch the poll expired and this isolate started its own mux. Rare, or the early dispatch
-   *                  is not reaching the isolate the proxy lands on.
+   *   video_dispatch the wait for somebody else's bytes found none, and this request started its own mux. Rare,
+   *                  or the early dispatch is not reaching the isolate the proxy lands on. Until 2026-12-25 it
+   *                  was written when the wait ran out, also when the claim then went to somebody else.
    *   video_ok       the bytes were served. double2 is the wall clock the client waited, in ms —
    *                  the number Discord's ~10s per-card budget is spent on.
    *   video_fail     503: the mux produced nothing in time. double2 as above.
@@ -532,8 +534,16 @@ export interface Env {
    * 30 seconds. That is what makes this safe to ship ahead of the binding, and it is what a
    * self-hosted deploy gets for free.
    */
-  // claim/release are optional so a stand-in from before 1.15.1 still dispatches (see muxClaimed).
-  MUX_RUNNER?: { getByName(name: string): { schedule(job: MuxJob): Promise<void>; claim?(): Promise<boolean>; release?(): Promise<void> } }
+  // claim/release are optional so a stand-in from before 1.15.1 still dispatches (see muxClaimed). `standing`
+  // is optional for the same reason (muxStanding): without it a wait runs to its budget, as it used to.
+  MUX_RUNNER?: {
+    getByName(name: string): {
+      schedule(job: MuxJob): Promise<void>
+      claim?(): Promise<boolean | 'paused'>
+      release?(refused?: boolean): Promise<void>
+      standing?(): Promise<'busy' | 'paused' | 'free'>
+    }
+  }
   /**
    * WHERE THE SCHEDULED CHECK RUNS (src/smokerunner.ts, `smokeWhereReadersAre` in worker.ts). Typed
    * structurally for the reason MUX_RUNNER is. OPTIONAL in the same way: without it the cron runs the
@@ -832,16 +842,26 @@ export interface MuxStage {
   r2Ms: number
   /** Seconds since the container process started (x-mux-uptime-s); -1 when unknown. Small = cold boot. */
   uptimeS: number
+  /**
+   * A YOUTUBE PAGE ATTEMPT ONLY (2026-12-25): whether this was the dispatch's first try or the one after a
+   * bot-check refusal, and why it failed (`none` when it did not). Two closed vocabularies from
+   * src/muxpolicy.ts. Every other row leaves the columns empty.
+   */
+  yt?: { turn: MuxTurn; why: YtMuxWhy }
 }
 
 /**
- * THE `stage_times` ROW. blobs: platform, 'stage_times', 'none', route, result, variant.
+ * THE `stage_times` ROW. blobs: platform, 'stage_times', 'none', route, result, variant, and on a YouTube
+ * page attempt turn, why.
  * doubles: 1, fetchMs, runMs, r2Ms, uptimeS. `fetchMs - runMs` is boot, queueing and transfer.
  */
 export function countStage(env: Env, platform: Platform | 'none', s: MuxStage): void {
   const n = (x: number) => (Number.isFinite(x) ? Math.round(x) : -1)
   env.AE?.writeDataPoint({
-    blobs: [platform, 'stage_times', 'none', s.route, s.result, s.variant.slice(0, 16)],
+    blobs: [
+      platform, 'stage_times', 'none', s.route, s.result, s.variant.slice(0, 16),
+      ...(s.yt ? [s.yt.turn, s.yt.why] : []),
+    ],
     doubles: [1, n(s.fetchMs), n(s.runMs), n(s.r2Ms), n(s.uptimeS)],
   })
 }
