@@ -9,7 +9,7 @@ import type { Env } from '../../src/analytics.ts'
 import type { CacheLike, Deps } from '../../src/worker.ts'
 import type { MuxJob } from '../../src/types.ts'
 import { clearMuxGiveUp, recordMuxGiveUp, runMuxJob, scheduledDeps, scheduledSmoke } from '../../src/worker.ts'
-import { claimAnswer, firstMuxDelayMs, nextMuxDelayMs, standingOf } from '../../src/muxpolicy.ts'
+import { claimAnswer, firstMuxDelayMs, nextMuxDelayMs, standingOf, type MuxStanding } from '../../src/muxpolicy.ts'
 
 /**
  * THE CLOUDFLARE BINDINGS, REBUILT FOR ONE NODE PROCESS. Each stand-in says what it replaces and what is
@@ -365,8 +365,8 @@ export function inProcessMuxRunner(
     s.claim = undefined
     s.refused = undefined
   }
-  const answer = (s: State | undefined) =>
-    claimAnswer({ claimedAt: s?.claim, refusedAt: s?.refused, alarmRunning: s?.running === true }, Date.now())
+  const about = (s: State | undefined) =>
+    ({ claimedAt: s?.claim, refusedAt: s?.refused, alarmRunning: s?.running === true })
 
   async function alarm(key: string): Promise<void> {
     const s = states.get(key)
@@ -418,12 +418,12 @@ export function inProcessMuxRunner(
         },
         async claim(): Promise<boolean | 'paused'> {
           const s = stateOf(key)
-          const told = answer(s)
+          const told = claimAnswer(about(s), Date.now())
           if (told === true) s.claim = Date.now()
           return told
         },
-        async standing(): Promise<'busy' | 'paused' | 'free'> {
-          return states.get(key)?.running ? 'busy' : standingOf(answer(states.get(key)))
+        async standing(): Promise<MuxStanding> {
+          return standingOf(about(states.get(key)), Date.now())
         },
         async release(refused = false): Promise<void> {
           const s = states.get(key)

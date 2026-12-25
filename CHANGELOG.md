@@ -239,12 +239,12 @@ Nobody else has anything to do.
 - **A refused YouTube video no longer runs up an account's downloads.** Every request for a video that
   wasn't ready started another download. A converter tab left open could cost 40 tries on an account, and
   a script that followed the API's advice and asked again every 5 seconds cost 43 in 5 minutes. When a
-  refused download fails its second try as well, requests now start no download for the next 30 seconds
-  and are told "not ready" at once. The same tab costs 30, the same script 22. A single paste went the
+  refused download fails its second try as well, requests now start no download for the next 45 seconds
+  and are told "not ready" at once. The same tab costs 20, the same script 16. A single paste went the
   other way, from 4 to 8, because each of its four attempts can be two tries. `docs/CREDENTIALS.md` has
   the counts. A tab left open on a refused video now asks YouTube less often, so it can wait longer for
-  it. In a simulation of 1,500 videos with 57% of tries refused, nine tabs in ten had their video within
-  82 seconds, up from 32, or within 175, up from 110, when the refusals came in waves.
+  it. In a simulation of 300 videos with 57% of tries refused, nine tabs in ten had their video within
+  72 seconds, up from 40, or within 157, up from 71, when the refusals came in waves.
 - **A YouTube video that takes longer than 30 seconds to fetch no longer gets stuck.** Cloudflare cuts a
   download off 30 seconds after the card goes out. The cut one stayed on the books, so later cards could
   keep saying the video was on its way after it had been stored, and the scheduled tries could wait for it

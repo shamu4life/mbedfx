@@ -18,7 +18,7 @@ import {
 } from './analytics.ts'
 import {
   MUX_GAVE_UP_NOTE, MUX_PAGE_WALL_MS, asksAgain, gaveUpIsFresh, muxFailKey, promisable, ytGateWhy, ytPromiseOn,
-  type MuxTurn, type YtMuxWhy,
+  type MuxStanding, type MuxTurn, type YtMuxWhy,
 } from './muxpolicy.ts'
 import { runSmoke, smokeOutcome, SMOKE_CHECKS, SMOKE_CLIENT, type SmokeResult } from './smoke.ts'
 import { claimDue, cronColo, healthSummary, readHealth, recordSmoke } from './health.ts'
@@ -3245,14 +3245,15 @@ async function muxClaimed(
 }
 
 /**
- * WHO IS ON THIS VIDEO RIGHT NOW, by its runner: `busy` (somebody is making it), `paused` (nobody is, and nobody
- * may start for a while: MUX_REFUSED_PAUSE_MS) or `free`. For the places that wait, or promise, without wanting
- * the claim. One RPC, and it changes nothing.
+ * WHO IS ON THIS VIDEO RIGHT NOW, by its runner: `busy` (somebody is making it), `lapsed` (somebody was, and
+ * never said they were done), `paused` (nobody is, and nobody may start for a while: MUX_REFUSED_PAUSE_MS) or
+ * `free`. See standingOf in src/muxpolicy.ts. For the places that wait, or promise, without wanting the claim.
+ * One RPC, and it changes nothing.
  *
  * `unknown` ON ANY DOUBT: no runner, one without the method (an object still on the old code answers with an
  * error), a failed call. Nobody stops waiting on that, which is the behaviour before the question existed.
  */
-async function muxStanding(env: Env, key: string): Promise<'busy' | 'paused' | 'free' | 'unknown'> {
+async function muxStanding(env: Env, key: string): Promise<MuxStanding | 'unknown'> {
   const runner = env.MUX_RUNNER?.getByName(key)
   if (!runner?.standing) return 'unknown'
   try { return await runner.standing() } catch { return 'unknown' }
@@ -3798,7 +3799,8 @@ async function settleMux(
      */
     // NOR FOR A PAUSED VIDEO (MUX_REFUSED_PAUSE_MS): the promise is that the mux in flight will land, and there is
     // none. Asked only where a promise is on, so production's off switch costs no call.
-    const vouched = post.ref.p === 'yt' && promisable(m, env) && await muxStanding(env, key) !== 'paused'
+    // `lapsed` is no better: this render's own mux would read `busy`, so it was not allowed one.
+    const vouched = post.ref.p === 'yt' && promisable(m, env) && !['paused', 'lapsed'].includes(await muxStanding(env, key))
     if (mode === 'promise' && vouched) {
       count(env, post.ref.p, 'card_promised', client, Math.round(m.duration as number))
       promised = true

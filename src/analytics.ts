@@ -2,7 +2,7 @@ import type { ClientClass, MuxJob, Platform } from './types.ts'
 import type { HostResolver } from './netguard.ts'
 import type { SmokeResult } from './smoke.ts'
 import type { PoolResult, ProbeMark } from './poolprobe.ts'
-import type { MuxTurn, YtMuxWhy } from './muxpolicy.ts'
+import type { MuxStanding, MuxTurn, YtMuxWhy } from './muxpolicy.ts'
 
 /**
  * `api_hit`/`api_miss` are the Mastodon-spoof routes and are deliberately NOT folded into
@@ -541,7 +541,7 @@ export interface Env {
       schedule(job: MuxJob): Promise<void>
       claim?(): Promise<boolean | 'paused'>
       release?(refused?: boolean): Promise<void>
-      standing?(): Promise<'busy' | 'paused' | 'free'>
+      standing?(): Promise<MuxStanding>
     }
   }
   /**

@@ -284,18 +284,18 @@ in (`test/yt-refused-pause.test.mjs` counts them):
 | What happens | Before | Now |
 |---|---|---|
 | One paste | 4 | 8 |
-| A converter tab left open (6.5 minutes) | 40 | 30 |
-| `/_api/v1` asked again every 5 seconds for 5 minutes | 43 | 22 |
-| `/_media` asked again as soon as it answers, for 5 minutes | 29 | 18 |
-| `/_prep` pressed 12 times in a minute | 15 | 10 |
-| A link viewed once a second for 10 minutes | 157 | 40 |
-| A link viewed once a second until the alarm gives up | 358 | 84 |
+| A converter tab left open (6.5 minutes) | 40 | 20 |
+| `/_api/v1` asked again every 5 seconds for 5 minutes | 43 | 16 |
+| `/_media` asked again as soon as it answers, for 5 minutes | 29 | 16 |
+| `/_prep` pressed 12 times in a minute | 15 | 8 |
+| A link viewed once a second for 10 minutes | 157 | 28 |
+| A link viewed once a second until the alarm gives up | 358 | 60 |
 
 One paste can now cost 8 tries, twice what it did: four attempts of up to two tries each. The first try
 that works ends it. After the last attempt the video is left alone for six hours.
 
 When the second try fails too, for whatever reason, the video is paused: no request for it starts a
-download for the next 30 seconds (`MUX_REFUSED_PAUSE_MS`, `src/muxpolicy.ts`). A first refusal that took
+download for the next 45 seconds (`MUX_REFUSED_PAUSE_MS`, `src/muxpolicy.ts`). A first refusal that took
 over 20 seconds gets no second try and starts the pause as well. Every card, `/_media` and the API say
 "not ready" at once. The first request after the pause may start an attempt, and a refusal starts the
 pause again. The alarm keeps its own times whatever the pause says: 35 seconds after the paste, 2

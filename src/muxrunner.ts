@@ -2,7 +2,7 @@ import { DurableObject } from 'cloudflare:workers'
 import type { Env } from './analytics.ts'
 import type { MuxJob } from './types.ts'
 import { clearMuxGiveUp, recordMuxGiveUp, runMuxJob } from './worker.ts'
-import { claimAnswer, firstMuxDelayMs, nextMuxDelayMs, standingOf } from './muxpolicy.ts'
+import { claimAnswer, firstMuxDelayMs, nextMuxDelayMs, standingOf, type MuxStanding } from './muxpolicy.ts'
 
 /**
  * THE MUX RUNNER — one Durable Object per video, whose ALARM does the work a request is not allowed
@@ -78,24 +78,20 @@ export class MuxRunner extends DurableObject<Env> {
    * every colo for nothing extra, and needs no Cache API, which does nothing on *.workers.dev.
    */
   async claim(): Promise<boolean | 'paused'> {
-    const answer = await this.#answer()
+    const answer = claimAnswer(await this.#state(), Date.now())
     if (answer === true) await this.ctx.storage.put(CLAIM, Date.now())
     return answer
   }
 
-  /**
-   * Who is on this video, for a reader that waits (muxStanding). What a claim would be told, except beside the
-   * alarm: a claim there is still granted for a video that was never refused, and yet the alarm IS making it, so
-   * nobody waiting for its bytes should be sent away.
-   */
-  async standing(): Promise<'busy' | 'paused' | 'free'> {
-    return this.#running ? 'busy' : standingOf(await this.#answer())
+  /** Who is on this video, for a reader that waits (muxStanding). Claims nothing. standingOf has the rules. */
+  async standing(): Promise<MuxStanding> {
+    return standingOf(await this.#state(), Date.now())
   }
 
-  async #answer(): Promise<boolean | 'paused'> {
+  async #state(): Promise<{ claimedAt: unknown; refusedAt: unknown; alarmRunning: boolean }> {
     const claimedAt = await this.ctx.storage.get<number>(CLAIM)
     const refusedAt = await this.ctx.storage.get<number>(REFUSED)
-    return claimAnswer({ claimedAt, refusedAt, alarmRunning: this.#running }, Date.now())
+    return { claimedAt, refusedAt, alarmRunning: this.#running }
   }
 
   /**

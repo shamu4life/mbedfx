@@ -337,7 +337,7 @@ GROUP BY platform, route, variant
 A YouTube mux that YouTube's bot check refuses is tried once more at once, on another container
 (`asksAgain`, `src/muxpolicy.ts`), so one mux can leave two `stage_times` rows. The `mux_*` rows still
 count it once, by how it ended, and `mux_ok`'s milliseconds include the refused try. If the
-second try fails too, the video is paused for 30 seconds (`MUX_REFUSED_PAUSE_MS`). Its cards still count
+second try fails too, the video is paused for 45 seconds (`MUX_REFUSED_PAUSE_MS`). Its cards still count
 `card_degraded`, with no `mux_*` or `stage_times` row beside them, because nothing was started. A try that
 Cloudflare cuts off, 30 seconds after the response, writes no row at all.
 

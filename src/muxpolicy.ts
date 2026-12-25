@@ -374,28 +374,31 @@ export function claimIsLive(claimedAt: unknown, now: number): boolean {
  * WHAT IT STOPS. A refusal takes 2 s and frees the claim, and every render of a card with no bytes starts a
  * mux, so a refused video was asked for again by whoever looked next. Counted with every try refused in 2.3 s,
  * by the time the alarm gives up (test/yt-refused-pause.test.mjs): a converter tab polling /_card for its six
- * and a half minutes cost 40 signed-in tries, 66 once a dispatch could be two (asksAgain above), and 30 with the
- * pause. /_api/v1 asked again every 5 s for five minutes cost 43, then 66, now 22, and docs/API.md tells
- * clients to ask again. /_media 29, 48, 18. The jar is a real account.
+ * and a half minutes cost 40 signed-in tries, 66 once a dispatch could be two (asksAgain above), and 20 with the
+ * pause. /_api/v1 asked again every 5 s for five minutes cost 43, then 66, now 16, and docs/API.md tells
+ * clients to ask again. /_media 29, 48, 16. The jar is a real account.
  *
  * SO A DISPATCH THE BOT CHECK REFUSED, AND THAT CAME TO NOTHING, PAUSES ITS VIDEO: no request starts a mux for
  * it until the pause ends, and each is answered at once with the card for a video that is not ready. The alarm
  * is not a request. It keeps its schedule, its own refusal starts the pause again, and its success ends it
  * (MuxRunner's deleteAll). While it is muxing, requests join it as they join any other holder.
  *
- * THIRTY SECONDS. 155 was tried in review: it kept requests off until the alarm had had its second turn, which
- * is the cheapest for an account and the slowest for a reader. The review of 2026-12-25 simulated
- * 1,500 videos with a converter tab open and 57% of tries refused, independently and in waves. At 155 s nine
- * tabs in ten had their video by 173 s and 341 s, and 0.8% and 5.3% never did; at 30 s, by 82 s and 175 s, and
- * 0% and 0.5%. (With no pause and no second try, 32 s and 110 s.) Somebody still asking should get a try. What
- * it costs is counted in docs/CREDENTIALS.md, and stays below what every one of those paths cost before.
+ * FORTY-FIVE SECONDS, SIZED TO OUTLAST THE ALARM'S FIRST STEP. A paste refused twice is done at about 5 s, and the
+ * alarm goes off at 35. A pause of 30 s ended at 34.6, so the next reader started a mux and the alarm started its
+ * own a moment later: 8.8% of videos on a link viewed once a second, 1.5% on an open tab (the review's simulation,
+ * 2026-12-25). At 45 s, neither. Ten seconds over the step is room for a refusal that came quickly.
+ *
+ * NO LONGER THAN THAT. 155 s was tried too: it kept requests off until the alarm had had its second turn, which is
+ * the cheapest for an account and the slowest for a reader (nine open tabs in ten had their video by 173 s, against
+ * 82 at 30 s). Somebody still asking should get a try. What it costs is counted in docs/CREDENTIALS.md, and stays below what every one of
+ * those paths cost before.
  *
  * ONLY AFTER A REFUSAL, but whatever the second try then said: a private video met during a wave is refused,
  * asked again and only then called private, which without the pause was two tries for every request (a tab
  * cost 44, against 40 before the second try existed). A dispatch the bot check never touched is asked for again
  * by the next render, as before.
  */
-export const MUX_REFUSED_PAUSE_MS = 30_000
+export const MUX_REFUSED_PAUSE_MS = MUX_FIRST_ATTEMPT_MS + 10_000
 
 /**
  * WHAT A REQUEST THAT WANTS TO MUX IS TOLD, for MuxRunner.claim and the Node adapter's copy of it. `true`:
@@ -418,9 +421,27 @@ export function claimAnswer(
   return age >= 0 && age < MUX_REFUSED_PAUSE_MS ? 'paused' : true
 }
 
-/** The same answer as a word, for a reader that is waiting and not asking to mux (MuxRunner.standing). */
-export const standingOf = (answer: boolean | 'paused'): 'busy' | 'paused' | 'free' =>
-  (answer === 'paused' ? 'paused' : answer ? 'free' : 'busy')
+/**
+ * WHO IS ON A VIDEO, for a reader that waits and is not asking to mux (muxStanding in worker.ts): `busy`,
+ * somebody is making it; `paused`, nobody is and nobody may start; `free`, nobody is; `lapsed`, NOBODY CAN SAY.
+ *
+ * Not simply what a claim would be told, in two places. Beside the alarm a claim is still granted for a video that
+ * was never refused, and yet the alarm is making it. And a claim LAPSES after MUX_CLAIM_TTL_MS whether or not its
+ * mux is done: a reader who stays connected keeps one going for as long as it takes. Called `free` or `paused`,
+ * that sent waiting readers away from a download that was fine (a Bluesky video at 45 s, with the 503 at 40.6 s).
+ * Only a release says that a mux is over, so until one comes a lapsed claim ends nobody's wait, and each runs to
+ * its own budget, as it did before anybody asked.
+ *
+ * NOT FOR EVER: a request that was cut never releases. Past the longest any mux can run, the claim is a leftover.
+ */
+export type MuxStanding = 'busy' | 'lapsed' | 'paused' | 'free'
+export function standingOf(
+  s: { claimedAt: unknown; refusedAt: unknown; alarmRunning: boolean }, now: number,
+): MuxStanding {
+  if (s.alarmRunning || claimIsLive(s.claimedAt, now)) return 'busy'
+  if (typeof s.claimedAt === 'number' && now - s.claimedAt >= 0 && now - s.claimedAt < MUX_PAGE_WALL_MS) return 'lapsed'
+  return claimAnswer(s, now) === 'paused' ? 'paused' : 'free'
+}
 
 /**
  * A VIDEO THE ALARM GAVE UP ON, and how long that verdict holds.
