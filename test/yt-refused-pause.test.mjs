@@ -363,7 +363,7 @@ test('THE ALARM\'S SUCCESS SHOWS ON THE NEXT REQUEST, whatever was left of the p
   assert.equal((await (await paste(left, 'clears-aa02')).res.json()).media[0].kind, 'video')
 })
 
-test('ONLY THE BOT CHECK PAUSES: any other failure is asked for again by the next request, as before', async () => {
+test('ONLY A REFUSAL PAUSES: a dispatch the bot check never touched is asked for again by the next request, as before', async () => {
   for (const [i, answer] of [
     fails('ERROR: [youtube] x: Private video'), fails('ERROR: unable to download video data: HTTP Error 403: Forbidden'),
     () => Response.json({ error: 'mux timed out' }, { status: 504 }), () => new Response('', { status: 503 }),
@@ -374,12 +374,31 @@ test('ONLY THE BOT CHECK PAUSES: any other failure is asked for again by the nex
     await paste(d, id, 1)
     assert.equal(d.say.calls.length, 2, `case ${i}: one ask each`)
   }
-  // Refused, and then failed some other way on the second try: something else is wrong, so not paused.
-  const mixed = deployment(refusal)
-  mixed.say.answer = () => (mixed.say.calls.length % 2 ? refusal() : fails('ERROR: [youtube] x: Video unavailable')())
-  await paste(mixed, 'otherf-aa09')
-  await paste(mixed, 'otherf-aa09', 1)
-  assert.equal(mixed.say.calls.length, 4)
+})
+
+test('A REFUSAL PAUSES HOWEVER THE SECOND TRY THEN FAILED, and a second try that works pauses nothing', async () => {
+  // REWRITTEN 2026-12-25 after review, on the owner's decision: this used to pin that a refusal followed by some
+  // other failure did not pause. Each request then cost two tries where main cost one, so a tab left open on a
+  // private video during a wave came to 44 against main's 40.
+  for (const [i, second] of [
+    fails('ERROR: [youtube] x: Private video'), () => Response.json({ error: 'mux timed out' }, { status: 504 }),
+    () => new Response('', { status: 503 }), () => Promise.reject(new Error('Network connection lost')),
+    // Made, and then not storable: over the buffer this deployment allows.
+    () => new Response(new Blob(['MP4']).stream(), { headers: { 'content-type': 'video/mp4' } }),
+  ].entries()) {
+    const d = deployment(refusal, { ...JAR, MUX_BUFFER_MAX: '1' })
+    d.say.answer = () => (d.say.calls.length % 2 ? refusal() : second())
+    const id = `mixedf-aa0${i}`
+    await paste(d, id)
+    await paste(d, id, 1)
+    assert.equal(d.say.calls.length, 2, `case ${i}`)
+    assert.equal(await d.object(id).runner.paused(), true, `case ${i}`)
+  }
+  const works = deployment(refusal)
+  works.say.answer = () => (works.say.calls.length % 2 ? refusal() : video())
+  await paste(works, 'mixedf-aa09')
+  assert.equal(works.env.MEDIA_CACHE.store.has(works.key('mixedf-aa09')), true)
+  assert.equal(await works.object('mixedf-aa09').runner.paused(), false)
 })
 
 test('A REFUSAL TOO SLOW FOR A SECOND TRY PAUSES TOO, or each slow one would be asked for again by the next poll', async t => {
@@ -451,12 +470,12 @@ test('A RUNNER THAT CANNOT SAY, OR IS NOT THERE, PAUSES NOTHING, which is what i
  * ONE VIDEO, EVERY TRY REFUSED AFTER 2.3 s (the median), on a clock the test drives: requests, the container,
  * the nine-second waits and the alarm all run on it, overlapping as they would. `reader` is what somebody does;
  * its requests land in the two isolates by turns. Answers with the container tries made by the time the reader
- * stops, and with all of them once the alarm has given up.
+ * stops, and with all of them once the alarm has given up. `answer(n)` is what the nth try gets.
  */
-async function replay(t, id, reader) {
+async function replay(t, id, reader, answer = refusal) {
   const T0 = 1_800_000_000_000
   t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: T0 })
-  const d = deployment(() => new Promise(r => setTimeout(() => r(refusal()), 2300)))
+  const d = deployment(() => new Promise(r => { const nth = d.say.calls.length; setTimeout(() => r(answer(nth)), 2300) }))
   const o = d.object(id)
   let n = 0
   let alarms = 0
@@ -514,4 +533,9 @@ test('WHAT ONE VIDEO CAN COST WHEN YOUTUBE REFUSES EVERY TRY, by every way of as
   let i = 0
   for (const [what, reader] of Object.entries(READERS)) got[what] = await replay(t, `costs-aaa0${i++}`, reader)
   assert.deepEqual(got, want)
+  // The same when every second try fails some other way, as a private video's does during a wave of refusals.
+  const mixed = nth => (nth % 2 ? refusal() : fails('ERROR: [youtube] x: Private video')())
+  for (const what of ['a converter tab left open', '/_api/v1 asked again every 5 s for 5 min']) {
+    assert.deepEqual(await replay(t, `costs-aaa${i++}`.padEnd(11, 'x'), READERS[what], mixed), want[what], what)
+  }
 })

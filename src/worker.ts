@@ -2850,7 +2850,7 @@ export function logDetail(body: string): string {
 
 async function ensureMuxed(
   env: Env, key: string, from: Media['remux'], slotKey: string, platform: CredentialPlatform | null,
-  /** Told `refused` when every answer this dispatch got was YouTube's bot check. See MUX_REFUSED_PAUSE_MS. */
+  /** Told `refused` when YouTube's bot check refused a try and nothing came of the dispatch. See MUX_REFUSED_PAUSE_MS. */
   report: MuxReport = {},
 ): Promise<{ size: number } | null> {
   const { MEDIA_RESOLVER: resolver, MEDIA_CACHE: cache } = env
@@ -2955,6 +2955,10 @@ async function ensureMuxed(
     const outcome = muxOutcomeOf(attempt.status, detail)
     const why = ytWhy(outcome, detail)
     countStage(env, site, { route, result: 'fail', fetchMs, r2Ms: 0, ...stageOfError(detail), ...ytOf(why) })
+    // SET AT THE REFUSAL AND TAKEN BACK ONLY BY A SUCCESS, so it holds however the dispatch ends: refused again,
+    // refused too slowly for a second try, or a second try that failed some other way, got no answer or could
+    // not be stored. Left out, that last group would cost two tries for every request where it used to be one.
+    if (site === 'yt' && route === 'page' && why === 'bot') report.refused = true
     /**
      * REFUSED BY YOUTUBE'S BOT CHECK: ASK ONCE MORE, NOW. See asksAgain in src/muxpolicy.ts for the
      * measurement and for why no other failure gets this.
@@ -2985,10 +2989,6 @@ async function ensureMuxed(
        * query. `key` is the ref, the outcome is a fixed enum, and no part of the body is stored.
        */
       countMux(env, site, outcome, Date.now() - startedAt)
-      // THE LAST ANSWER BEING THE BOT CHECK MEANS THEY ALL WERE, since a second try only ever follows one. It is
-      // also true of a refusal too slow to get a second try, which pauses too: left out, each of those would
-      // still be asked for again by the next poll.
-      if (site === 'yt' && route === 'page' && why === 'bot') report.refused = true
       console.error('mux failed', key, attempt.status, logDetail(detail))
       return null
     }
@@ -3011,6 +3011,7 @@ async function ensureMuxed(
     return null
   }
   const stored = await cache.head(key)
+  if (stored) delete report.refused
   // COUNTED ON THE WAY OUT, not at the 200: `mux_ok` means the bytes are IN R2 and the next view can
   // play them, which is the claim anyone reading this counter actually cares about.
   countMux(env, site, stored ? 'mux_ok' : 'mux_refused', Date.now() - startedAt)

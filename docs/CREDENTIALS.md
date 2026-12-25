@@ -291,14 +291,15 @@ in (`test/yt-refused-pause.test.mjs` counts them):
 | A link viewed once a second for 10 minutes | 157 | 12 |
 | A link viewed once a second until the alarm gives up | 358 | 22 |
 
-After that the video is left alone for six hours.
+One paste can now cost 8 tries, twice what it did: four attempts of up to two tries each. The first try
+that works ends it. After the last attempt the video is left alone for six hours.
 
-When the second try is refused too, the video is paused: no request for it starts a download for the
-next 155 seconds (`MUX_REFUSED_PAUSE_MS`, `src/muxpolicy.ts`). A first refusal that took over 20 seconds
-gets no second try and starts the pause as well. Every card, `/_media` and the API say "not ready" at
-once. The alarm still tries: 35 seconds after the paste, 2 minutes after that, and 20 minutes after
-that. Each refusal restarts the pause, and a download that works ends it. The pause is shorter than the
-20-minute wait, so in that gap one request can start an attempt each time it runs out.
+When the second try fails too, for whatever reason, the video is paused: no request for it starts a
+download for the next 155 seconds (`MUX_REFUSED_PAUSE_MS`, `src/muxpolicy.ts`). A first refusal that
+took over 20 seconds gets no second try and starts the pause as well. Every card, `/_media` and the API
+say "not ready" at once. The alarm still tries: 35 seconds after the paste, 2 minutes after that, and 20
+minutes after that. Each refusal restarts the pause, and a download that works ends it. The pause is
+shorter than the 20-minute wait, so in that gap one request can start an attempt each time it runs out.
 
 The video's own Durable Object keeps the pause, which makes it hold in every Cloudflare location. Without
 the `MUX_RUNNER` binding there is no alarm and no pause.
@@ -306,8 +307,8 @@ the `MUX_RUNNER` binding there is no alarm and no pause.
 One case isn't in the table. A second try that YouTube accepts can still be downloading when the alarm goes
 off at 35 seconds, and the alarm may then download the same video alongside it.
 
-Only the bot check pauses a video. A private one, for example, is still asked for by every new request
-until the alarm gives up. The signed-in lookup behind "How YouTube decides" isn't paused either. When
+A video the bot check never refused isn't paused. A private one, for example, is still asked for by every
+new request until the alarm gives up. The signed-in lookup behind "How YouTube decides" isn't paused either. When
 YouTube won't give a video's date, each Worker instance can repeat that lookup about once a minute while
 somebody keeps asking. In a test, one tab left open on such a video caused 14 across two instances.
 

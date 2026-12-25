@@ -40,7 +40,7 @@ const ATTEMPT = 'attempt'
 const JOB = 'job'
 /** When the isolate currently muxing this video claimed it (ms epoch). See MUX_CLAIM_TTL_MS. */
 const CLAIM = 'claim'
-/** When YouTube's bot check last refused a whole dispatch of this video (ms epoch). See MUX_REFUSED_PAUSE_MS. */
+/** When a dispatch of this video that YouTube's bot check refused last came to nothing (ms epoch). See MUX_REFUSED_PAUSE_MS. */
 const REFUSED = 'refused'
 
 export class MuxRunner extends DurableObject<Env> {
@@ -95,7 +95,7 @@ export class MuxRunner extends DurableObject<Env> {
   }
 
   /**
-   * `refused`: every answer this dispatch got was the bot check, which starts the pause. ONLY WITH AN ALARM TO
+   * `refused`: the bot check refused this dispatch and nothing came of it, which starts the pause. ONLY WITH AN ALARM TO
    * COME: a pause means "the alarm has it", and after the last attempt that is not true. It would also leave
    * a stored value in an object nothing will ever clean up.
    */

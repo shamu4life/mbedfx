@@ -378,8 +378,8 @@ export function claimIsLive(claimedAt: unknown, now: number): boolean {
  * pause. /_api/v1 asked again every 5 s for five minutes cost 43, then 66, now 8, and docs/API.md tells
  * clients to ask again. /_media 29, 48, 8. The jar is a real account.
  *
- * SO A DISPATCH IN WHICH EVERY ANSWER WAS THE BOT CHECK PAUSES ITS VIDEO: no request starts a mux for it
- * until the pause ends, and each is answered at once with the card for a video that is not ready. The alarm
+ * SO A DISPATCH THE BOT CHECK REFUSED, AND THAT CAME TO NOTHING, PAUSES ITS VIDEO: no request starts a mux for
+ * it until the pause ends, and each is answered at once with the card for a video that is not ready. The alarm
  * is not a request. It keeps its schedule, its own refusal starts the pause again, and its success ends it
  * (MuxRunner's deleteAll). While it is muxing, requests join it as they join any other holder.
  *
@@ -392,7 +392,10 @@ export function claimIsLive(claimedAt: unknown, now: number): boolean {
  * NOT THE 20 MINUTE STEP. Refusals come in waves of minutes, and a busy link should not wait twenty for what
  * one more ask usually gets. So in that gap a request may start one dispatch per pause.
  *
- * ONLY THE BOT CHECK. Every other failure is asked for again by the next render, as before.
+ * ONLY AFTER A REFUSAL, but whatever the second try then said: a private video met during a wave is refused,
+ * asked again and only then called private, which without the pause was two tries for every request (a tab
+ * cost 44, against 40 before the second try existed). A dispatch the bot check never touched is asked for again
+ * by the next render, as before.
  */
 export const MUX_REFUSED_PAUSE_MS = MUX_RETRY_MS[0] + MUX_FIRST_ATTEMPT_MS
 

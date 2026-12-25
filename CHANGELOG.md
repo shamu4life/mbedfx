@@ -238,9 +238,9 @@ Nobody else has anything to do.
   appear, because it waits for the second try, but only up to the limit it already had for a slow video.
 - **A refused YouTube video no longer runs up an account's downloads.** Every request for a video that
   wasn't ready started another download. A converter tab left open could cost 40 tries on an account, and
-  a script that followed the API's advice and asked again every 5 seconds cost 43 in 5 minutes. After two
-  refusals in a row, only the scheduled tries keep asking for the next 155 seconds, and everything else is
-  told "not ready" at once. The same tab now costs 10 and the same script 8. A single paste went the
+  a script that followed the API's advice and asked again every 5 seconds cost 43 in 5 minutes. When a
+  refused download fails its second try as well, only the scheduled tries keep asking for the next 155
+  seconds, and everything else is told "not ready" at once. The same tab now costs 10 and the same script 8. A single paste went the
   other way, from 4 to 8, because each of its four attempts can be two tries. `docs/CREDENTIALS.md` has
   the counts.
 - **A long translated post keeps its "🌐 Translated from…" line.** When the English filled the card, the
