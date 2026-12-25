@@ -2,7 +2,7 @@ import type { ClientClass, MuxJob, Platform } from './types.ts'
 import type { HostResolver } from './netguard.ts'
 import type { SmokeResult } from './smoke.ts'
 import type { PoolResult, ProbeMark } from './poolprobe.ts'
-import type { MuxTurn, YtMuxWhy } from './muxpolicy.ts'
+import type { MuxStanding, MuxTurn, YtMuxWhy } from './muxpolicy.ts'
 
 /**
  * `api_hit`/`api_miss` are the Mastodon-spoof routes and are deliberately NOT folded into
@@ -398,7 +398,8 @@ export type Outcome2 =
    *                extraction verdict, and it must never be read as one.
    *   mux_joined   (1.15.1) this isolate found another isolate already muxing the video (the
    *                MuxRunner claim) and served its bytes instead of downloading them again. double2
-   *                is how long it waited for them. Not an attempt: no container call was made.
+   *                is how long it waited for them. Not an attempt: no container call was made. On
+   *                YouTube since 2026-12-25, every request that waited for a run it had not started.
    *
    * `blob3` IS `'none'` ON EVERY MUX ROW, deliberately — see countMux for why a mux has no client.
    */
@@ -464,12 +465,12 @@ export type Outcome2 =
    *                  wait, because the runtime cancels the invocation the moment the client hangs up
    *                  (docs/METRICS.md, the invocation-analytics section) and a row written after it is
    *                  written never for exactly the case being measured. double2 is a JOIN CODE:
-   *                  3 = already in R2, 0 = this isolate holds the mux, 1 = no mux here, polling for
-   *                  another isolate's bytes. blob3 reads `human` for Discord's media proxy, which
+   *                  3 = already in R2, 0 = this isolate holds the mux, 1 = no mux here. A YouTube mux is
+   *                  the runner's since 2026-12-25, so 0 is not written for one. blob3 reads `human` for Discord's media proxy, which
    *                  wears a browser UA on purpose (src/classify.ts).
-   *   video_dispatch the wait for somebody else's bytes found none, and this request started its own mux. Rare,
-   *                  or the early dispatch is not reaching the isolate the proxy lands on. Until 2026-12-25 it
-   *                  was written when the wait ran out, also when the claim then went to somebody else.
+   *   video_dispatch nobody was on the video, and this request is what set its mux off. Rare, or the early
+   *                  dispatch is not doing its job. Until 2026-12-25 it was written when a nine-second look for
+   *                  another isolate's bytes ran out, also when the claim then went to somebody else.
    *   video_ok       the bytes were served. double2 is the wall clock the client waited, in ms —
    *                  the number Discord's ~10s per-card budget is spent on.
    *   video_fail     503: the mux produced nothing in time. double2 as above.
@@ -535,13 +536,16 @@ export interface Env {
    * self-hosted deploy gets for free.
    */
   // claim/release are optional so a stand-in from before 1.15.1 still dispatches (see muxClaimed). `standing`
-  // is optional for the same reason (muxStanding): without it a wait runs to its budget, as it used to.
+  // is optional for the same reason (muxStanding): without it a wait runs to its budget, as it used to. And
+  // `start`/`over`: without them YouTube is muxed in the request, like everybody else (muxByRunner).
   MUX_RUNNER?: {
     getByName(name: string): {
       schedule(job: MuxJob): Promise<void>
-      claim?(): Promise<boolean | 'paused'>
-      release?(refused?: boolean): Promise<void>
-      standing?(): Promise<'busy' | 'paused' | 'free'>
+      claim?(): Promise<boolean>
+      release?(): Promise<void>
+      standing?(): Promise<MuxStanding>
+      start?(job: MuxJob, rest?: number): Promise<'started' | 'busy' | 'paused'>
+      over?(): Promise<void>
     }
   }
   /**
@@ -848,12 +852,18 @@ export interface MuxStage {
    * src/muxpolicy.ts. Every other row leaves the columns empty.
    */
   yt?: { turn: MuxTurn; why: YtMuxWhy }
+  /**
+   * HOW LATE THE RUNNER'S ALARM WENT OFF, in ms, on a YouTube dispatch's first try from the runner (2026-12-25). Every
+   * reader's mux starts from that alarm now, and Cloudflare documents it as "usually" a few milliseconds.
+   */
+  lagMs?: number
 }
 
 /**
  * THE `stage_times` ROW. blobs: platform, 'stage_times', 'none', route, result, variant, and on a YouTube
  * page attempt turn, why.
- * doubles: 1, fetchMs, runMs, r2Ms, uptimeS. `fetchMs - runMs` is boot, queueing and transfer.
+ * doubles: 1, fetchMs, runMs, r2Ms, uptimeS, and lagMs where there is one. `fetchMs - runMs` is boot, queueing
+ * and transfer.
  */
 export function countStage(env: Env, platform: Platform | 'none', s: MuxStage): void {
   const n = (x: number) => (Number.isFinite(x) ? Math.round(x) : -1)
@@ -862,7 +872,7 @@ export function countStage(env: Env, platform: Platform | 'none', s: MuxStage): 
       platform, 'stage_times', 'none', s.route, s.result, s.variant.slice(0, 16),
       ...(s.yt ? [s.yt.turn, s.yt.why] : []),
     ],
-    doubles: [1, n(s.fetchMs), n(s.runMs), n(s.r2Ms), n(s.uptimeS)],
+    doubles: [1, n(s.fetchMs), n(s.runMs), n(s.r2Ms), n(s.uptimeS), ...(s.lagMs === undefined ? [] : [n(s.lagMs)])],
   })
 }
 

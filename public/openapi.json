@@ -247,7 +247,7 @@
           "ok": { "const": true, "description": "The discriminator. `true` on this shape." },
           "muxing": {
             "type": "boolean",
-            "description": "A video is still being remuxed into the progressive MP4 this service serves, and what arrived is its poster still (`media[].still` is `true`). A re-request a few seconds later carries the `video` for every mux that finishes inline, which is most of them. One that does not is retried on an alarm (first at 35s, or 140s where the source is separate tracks rather than a page, then at +2min and +20min), so a cold long video is minutes away, not seconds. A YouTube video that YouTube's bot check has just refused is paused for 30s: a request in that time gets `true` at once and starts nothing, and the first one after it does."
+            "description": "A video is still being remuxed into the progressive MP4 this service serves, and what arrived is its poster still (`media[].still` is `true`). A re-request a few seconds later carries the `video` for every mux that finishes inline, which is most of them. One that does not is retried on an alarm (first at 35s, or 140s where the source is separate tracks rather than a page, then at +2min and +20min), so a cold long video is minutes away, not seconds. A YouTube mux runs on that alarm from its first try: the first request sets it off at once, and a failed one is tried again at 35s. A YouTube video that YouTube's bot check has just refused is paused for 45s: a request in that time gets `true` at once and starts nothing, and the first one after it does."
           },
           "pending": {
             "type": "boolean",

@@ -132,7 +132,9 @@ test('THE REFUSED RENDER IN THE OTHER COLO READS IT BACK, AND THE HEAD STANDS TH
   } finally { restore() }
   restore = stubYouTube(null)
   try {
-    const env = envWith({ r2, resolver: countingResolver() })
+    // A mux that is still running. REWRITTEN 2026-12-25: it was one that had already failed, which is no longer
+    // promised, because a promise is that the mux in flight will land.
+    const env = envWith({ r2, resolver: { getByName: () => ({ fetch: () => new Promise(() => {}) }) } })
     const post = await liveFetchPost(ref, env, 'discord')
     assert.equal(post.media[0].duration, 90, 'the record filled what the refused call could not')
     assert.notEqual(post.createdAt.getTime(), 0, 'and the date with it')
