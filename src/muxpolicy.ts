@@ -77,6 +77,9 @@ export const MUX_PAGE_WALL_MS = 360_000
  * runs nearly three times as long as a tracks mux, and every YouTube link is a page source
  * (src/platforms/youtube/normalize.ts hardcodes `remux: { page }`).
  *
+ * STILL TRUE WITH TWO TRIES. A bot-check refusal is followed at once by a second run since 2026-12-25, and
+ * ensureMuxed gives that run only what the first one left of the wall.
+ *
  * NOT USED BY THE ALARM. `firstMuxDelayMs` is when the alarm FIRES, which is still 35s for a page
  * source — the moment its inline waitUntil attempt stops existing. This is when the work that alarm
  * starts is finally walled, which is a different question and is only asked by things that watch.
@@ -124,6 +127,9 @@ export function firstMuxDelayMs(hasPage: boolean): number {
  * so its only remaining value is warming R2 for the next reader — which attempt two already delivers
  * at ~15 minutes. What is missing is a measurement of how often attempt three is the one that lands,
  * and this change had none. Cutting it is a separate decision with its own number to take first.
+ *
+ * EACH OF THESE IS A DISPATCH, AND ONE CAN BE TWO TRIES since 2026-12-25 (asksAgain below). They share the
+ * 360 s, so the slot-seconds above still hold, spread over two slots.
  */
 export const MUX_RETRY_MS: readonly number[] = [120_000, 1_200_000]
 
@@ -161,6 +167,98 @@ export function nextMuxDelayMs(spent: number): number | null {
  */
 export const MUX_TOTAL_HORIZON_MS =
   MUX_FIRST_ATTEMPT_TRACKS_MS + MUX_RETRY_MS.reduce((a, b) => a + b, 0)
+
+/**
+ * YOUTUBE'S BOT CHECK, AND THE ONE EXTRA TRY IT EARNS (2026-12-25).
+ *
+ * MEASURED ON PRODUCTION, 2026-12-24 and 12-25. YouTube refuses the container's page muxes on and off with
+ * "Sign in to confirm you're not a bot", with a working account's jar on every call: 13 of 23 attempts
+ * between 18:19Z and 18:34Z on the 24th. It followed neither the video nor the container slot (two new
+ * videos per slot, two rounds, and slot 2 went from 2 of 2 to 0 of 2). A refusal comes back in about 2 s
+ * and a mux that works takes 7 to 35 s. So asking again works, and what was missing was asking soon: the
+ * next try belonged to the alarm, 35 s away, then 2 min, then 20. An ordinary 94-second video took three
+ * tries and more than two minutes.
+ *
+ * SO ensureMuxed ASKS ONCE MORE AT ONCE, on the next container slot, inside the same dispatch. Inside, so
+ * that everybody already waiting on the dispatch (muxInflight in this isolate, the claim's pollHead in the
+ * others) gets the second answer without knowing there were two.
+ *
+ * ONLY FOR THIS REFUSAL. A private, removed, too long or unselectable video answers the same thing two
+ * seconds later, a timeout has already spent six minutes of a slot, and a session YouTube calls
+ * rate-limited is one more request worse off. Those keep the alarm's schedule, which is also still behind
+ * this one: the extra try replaces nothing.
+ *
+ * ONCE PER DISPATCH, because the jar is a real account. docs/CREDENTIALS.md counts what one video can cost.
+ */
+export type MuxTurn = 'first' | 'retry'
+
+/**
+ * NOT AFTER A SLOW REFUSAL. An inline dispatch lives in `ctx.waitUntil`, which Cloudflare cuts 30 s after
+ * the response, and the fastest YouTube mux on record needed 4.2 s with a tenth of them inside 7 s
+ * (docs/METRICS.md). A second try that starts later than about 20 s in is therefore killed before it can
+ * store anything, after spending the account, and the alarm is 15 s away with fifteen minutes to work in.
+ * A cold boot in front of a refusal is the case that gets near this; an ordinary refusal is ten times faster.
+ */
+export const MUX_RETRY_WITHIN_MS = 20_000
+
+/**
+ * WHY A YOUTUBE PAGE MUX FAILED, as one fixed word for `stage_times` (docs/METRICS.md). `bot` is the
+ * refusal above and the only one that is retried. `download` and `format` are the two ways a client list
+ * extracts and still cannot serve: googlevideo refuses the bytes, or nothing it lists can be selected.
+ * They are failures of the LIST, which is what the trial below is counting. The rest is the `mux_*`
+ * outcome without its prefix, so `gate` is yt-dlp giving up for any other reason.
+ *
+ * MATCHED ON THE CONTAINER'S `detail`, which it has sent since 2026-11-24, so an image older than this
+ * change is read the same way. NEVER STORED: the words are ours, the text is not (muxOutcomeOf's rule).
+ *
+ * THE APOSTROPHE IS A WILDCARD because YouTube types a curly one, and what arrives has been through
+ * yt-dlp's stderr and a JSON body. "Sign in to confirm your age" is a different wall and does not match.
+ */
+export type YtMuxWhy =
+  | 'none' | 'bot' | 'download' | 'format'
+  | 'gate' | 'empty' | 'incomplete' | 'timeout' | 'pool' | 'badsource' | 'error'
+export function ytGateWhy(detail: string): 'bot' | 'download' | 'format' | 'gate' {
+  if (/sign in to confirm you\S{1,3}re not a bot/i.test(detail)) return 'bot'
+  if (/unable to download video data|\[download\]|downloaded file is empty|fragment \d+ not found/i.test(detail)) return 'download'
+  if (/requested format is not available|no video formats found/i.test(detail)) return 'format'
+  return 'gate'
+}
+
+/** Does this failure get the one extra try? `tookMs` is the refused try's own wall clock. */
+export function asksAgain(turn: MuxTurn, why: YtMuxWhy, tookMs: number): boolean {
+  return turn === 'first' && why === 'bot' && tookMs <= MUX_RETRY_WITHIN_MS
+}
+
+/**
+ * THE TWO PLAYER-CLIENT LISTS ON TRIAL for a logged-in YouTube mux, by the names container/server.py's
+ * YT_MUX_CLIENTS gives them: `embed` is the list every mux ran until 2026-12-25, `tv_web` is what yt-dlp
+ * 2026.12.12 picks for a logged-in account. The why, and the rule that a changed list needs a new name,
+ * are there. test/yt-instant-retry.test.mjs holds the two files to each other.
+ *
+ * A FAIR COIN PER DISPATCH, and the other list on the extra try. Random and not alternating because a
+ * refusal comes in waves: whatever the weather, both lists meet it equally often. Only first tries are
+ * comparable. A second try happens only after a refusal, so it is asked in worse weather by construction.
+ *
+ * WHAT THE TRIAL CAN COST. A video that only ONE of the lists can play still fails when the other one leads
+ * and fails for its own reason, because only the bot check is retried. It then waits for the alarm, and one
+ * time in sixteen all four dispatches of a paste (the inline one and three alarms) lead with the wrong
+ * list and the video is marked given up for MUX_GIVE_UP_WINDOW_MS. The trial ends HERE, with no container
+ * change: return a constant from leadList.
+ */
+export const YT_CLIENT_LISTS = ['embed', 'tv_web'] as const
+export type YtClientList = typeof YT_CLIENT_LISTS[number]
+export const leadList = (pick: () => number = Math.random): YtClientList => (pick() < 0.5 ? 'embed' : 'tv_web')
+export const otherList = (list: unknown): YtClientList => (list === 'embed' ? 'tv_web' : 'embed')
+/**
+ * WHICH LIST THE CONTAINER SAYS IT RAN. `none` when no list was asked for (no jar on the call). `unknown`
+ * when one was and the answer names none: an image from before the field runs `embed` whatever it is asked,
+ * and an instance that was never reached ran nothing. Counting what was ASKED instead would file an old
+ * image's `embed` runs under `tv_web` for as long as the rollout takes.
+ */
+export function ranList(asked: boolean, echo: unknown): YtClientList | 'unknown' | 'none' {
+  if (!asked) return 'none'
+  return YT_CLIENT_LISTS.find(l => l === echo) ?? 'unknown'
+}
 
 /**
  * PROMISE-AND-STALL ON THE yt ACTIVITY SEAM — the switch, the ceiling, and the vouch.
@@ -286,7 +384,8 @@ export function promisable(
  * THE TTL IS THE INLINE ATTEMPT'S MAXIMUM LIFE PLUS SLACK. An inline mux runs in `ctx.waitUntil`,
  * which Cloudflare cancels 30 s after the response; a claim older than that belongs to an isolate
  * that is gone, and honouring it would leave the video unmuxed until the alarm's own attempt. The
- * claimant releases on completion, so the TTL only matters for a cancelled one. 40 s.
+ * claimant releases on completion, so the TTL only matters for a cancelled one. 40 s. The extra try after
+ * a bot-check refusal runs under the same claim and the same 30 s, so it needs no longer one.
  *
  * THE ALARM NEVER CLAIMS: it runs inside the object, and an RPC to the object from its own alarm
  * waits on an object busy running that alarm. runMuxJob passes `claim = false` for that reason.

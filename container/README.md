@@ -16,6 +16,8 @@ and off Cloudflare over the compose network. It is never a public route.
                                              // HLS .m3u8 as `video` with no `audio`, or the yt-dlp tracks
                                              // shortcut's pair)
 { "page": "<url>" }                          // yt-dlp resolves + merges (YouTube/Vimeo/FB/…)
+{ "page": "<url>", "cookies": "…",
+  "clients": "embed" | "tv_web" }            // a signed-in YouTube mux, naming its player-client list
 { "page": "<url>", "meta": true }            // METADATA ONLY (yt-dlp -J, no download) — see below
 { "probe": true }                            // DIAGNOSTIC (yt-dlp per client + a range fetch) — see below
 ```
@@ -31,6 +33,12 @@ and off Cloudflare over the compose network. It is never a public route.
   WebM, FLV and MPEG-TS, which a single-format `{page}` download can write under the `.mp4` name,
   pass through unjudged.
 - 4xx/5xx `application/json` `{"error"}` means the Worker falls back to the cover still.
+- `clients` picks one of the two lists in `YT_MUX_CLIENTS` (`server.py`). They're on trial against each
+  other, and `docs/METRICS.md` has the comparison. The answer names the list that ran, in an
+  `x-mux-clients` header on a 200 and in `clients` in an error body. The field is ignored without a jar,
+  in meta mode, or with any other value, and then the answer doesn't mention it. A mux that ran one of
+  the lists also fails when YouTube refuses part of a video, where yt-dlp would otherwise skip that part
+  and carry on.
 - `GET /health` answers `200 ok`.
 
 ### Meta mode (`{"page": …, "meta": true}`)
@@ -115,6 +123,7 @@ reports the bytes.
 { "video": "jNQXAC9IVRw", "ytdlp": "2026.08.19", "ms": 20233,
   "ffmpeg": "<version>", "hlsExtensionPicky": true,   // since 2026-10-04; null = probe could not run
   "muxCheck": "boxes",                                 // since 2026-10-05; absent = stores short muxes
+  "muxClients": { "embed": "…", "tv_web": "…" },       // since 2026-12-25; absent = ignores `clients`
   "serving": ["default", "web_embedded", "tv_simply", "mweb", "web_safari"],
   "clients": [ { "client": "default", "extracted": true, "formats": 24,
                  "gvs": "ok", "bytes": 65536, "ms": 3378 }, … ],
@@ -456,7 +465,8 @@ production) and open `/_media/<refKey>/0`.
   YouTube requests are refused where residential succeeds every time. That is a rate, which points to
   IP reputation and not a missing credential, and a PO token buys nothing against it (see
   `container/Dockerfile` for that measurement). "Only Deno" is also no longer the whole list.
-  `YT_PLAYER_CLIENTS` in `server.py` names the player clients instead of taking yt-dlp's defaults,
+  `YT_PLAYER_CLIENTS` in `server.py` names the player clients instead of taking yt-dlp's defaults
+  (a signed-in mux may be asked for the other list in `YT_MUX_CLIENTS`),
   and the pin in `container/Dockerfile` had to move forward to pick up yt-dlp's GVS PO-token
   handling. No version is quoted here on purpose: the pin is bumped weekly, and a copy in prose goes
   stale within days.

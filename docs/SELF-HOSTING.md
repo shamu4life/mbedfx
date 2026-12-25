@@ -851,6 +851,9 @@ From the module docstring and `do_POST` in `container/server.py`. `POST /resolve
                                               // PROBE_CLIENTS, then range-fetch each chosen format
 ```
 
+A `{"page"}` mux with cookies also accepts `"clients"`, `"embed"` or `"tv_web"`: which of two YouTube
+player-client lists to run. Any other value is ignored.
+
 Any shape also accepts `"cookies"`, the contents of a Netscape `cookies.txt`. The jar is
 written `0600` for the length of the call, unlinked afterwards whether the call succeeded or raised,
 and never logged, echoed into an error, or returned. Without a jar, yt-dlp answers `formats: 0` for
@@ -862,8 +865,8 @@ The resolver's responses:
 | | |
 |---|---|
 | `200 video/mp4` | the result file, streamed. Where ffmpeg writes it (a `{video}` tracks mux, a yt-dlp merge, the HLS fixup) it is a remux, never a transcode: `-c copy -movflags +faststart`. A single-format `{page}` download is the site's own file written verbatim, so not necessarily faststart. An ISO-BMFF result is sent only once its top-level boxes all walk as whole and an mdat carries data, else `502 incomplete result`; that catches a file cut off inside a box, not a short input ffmpeg rewrote into whole boxes. WebM, FLV and MPEG-TS are passed through unjudged |
-| `200 application/json` | meta mode, a passthrough of `yt-dlp -J`; or probe mode, `{video, ytdlp, ffmpeg, hlsExtensionPicky, muxCheck, metaGate, ms, serving, clients, tiktok, hls}`. `GET /_clients` on the Worker wraps that in an `ok` |
-| `4xx/5xx application/json` | `{"error": "..."}`, plus a `detail` line and `run_ms`, `uptime_s`, `variant` on a `502` mux failed. A `200` mux carries the same three as `x-mux-run-ms`, `x-mux-uptime-s` and `x-mux-variant` headers. `400` bad json / `need 'page' or 'video'` / invalid source; `401` unauthorized; `404` not found; `502` mux failed, meta failed, empty or oversized result, incomplete result; `504` mux timed out, meta timed out; `500` internal error |
+| `200 application/json` | meta mode, a passthrough of `yt-dlp -J`; or probe mode, `{video, ytdlp, ffmpeg, hlsExtensionPicky, muxCheck, metaGate, muxClients, ms, serving, clients, tiktok, hls}`. `GET /_clients` on the Worker wraps that in an `ok` |
+| `4xx/5xx application/json` | `{"error": "..."}`, plus a `detail` line and `run_ms`, `uptime_s`, `variant` on a `502` mux failed. A `200` mux carries the same three as `x-mux-run-ms`, `x-mux-uptime-s` and `x-mux-variant` headers. A mux that ran a named client list also says which, as `clients` in the error body or an `x-mux-clients` header. `400` bad json / `need 'page' or 'video'` / invalid source; `401` unauthorized; `404` not found; `502` mux failed, meta failed, empty or oversized result, incomplete result; `504` mux timed out, meta timed out; `500` internal error |
 | `GET /health` | `200 ok` |
 
 A failed mux's stderr can carry the source URL, so it is never passed through. The container keeps

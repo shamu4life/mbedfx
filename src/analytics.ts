@@ -2,6 +2,7 @@ import type { ClientClass, MuxJob, Platform } from './types.ts'
 import type { HostResolver } from './netguard.ts'
 import type { SmokeResult } from './smoke.ts'
 import type { PoolResult, ProbeMark } from './poolprobe.ts'
+import type { MuxTurn, YtClientList, YtMuxWhy } from './muxpolicy.ts'
 
 /**
  * `api_hit`/`api_miss` are the Mastodon-spoof routes and are deliberately NOT folded into
@@ -832,16 +833,26 @@ export interface MuxStage {
   r2Ms: number
   /** Seconds since the container process started (x-mux-uptime-s); -1 when unknown. Small = cold boot. */
   uptimeS: number
+  /**
+   * A YOUTUBE PAGE ATTEMPT ONLY (2026-12-25): which player-client list the container says it ran, whether
+   * this was the dispatch's first try or the one after a bot-check refusal, and why it failed (`none` when
+   * it did not). Three closed vocabularies from src/muxpolicy.ts. Every other row leaves the columns empty.
+   */
+  yt?: { list: YtClientList | 'unknown' | 'none'; turn: MuxTurn; why: YtMuxWhy }
 }
 
 /**
- * THE `stage_times` ROW. blobs: platform, 'stage_times', 'none', route, result, variant.
+ * THE `stage_times` ROW. blobs: platform, 'stage_times', 'none', route, result, variant, and on a YouTube
+ * page attempt client list, turn, why.
  * doubles: 1, fetchMs, runMs, r2Ms, uptimeS. `fetchMs - runMs` is boot, queueing and transfer.
  */
 export function countStage(env: Env, platform: Platform | 'none', s: MuxStage): void {
   const n = (x: number) => (Number.isFinite(x) ? Math.round(x) : -1)
   env.AE?.writeDataPoint({
-    blobs: [platform, 'stage_times', 'none', s.route, s.result, s.variant.slice(0, 16)],
+    blobs: [
+      platform, 'stage_times', 'none', s.route, s.result, s.variant.slice(0, 16),
+      ...(s.yt ? [s.yt.list, s.yt.turn, s.yt.why] : []),
+    ],
     doubles: [1, n(s.fetchMs), n(s.runMs), n(s.r2Ms), n(s.uptimeS)],
   })
 }

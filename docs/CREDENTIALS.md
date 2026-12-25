@@ -272,6 +272,25 @@ Emptying the pool walls these videos again on their next build. A post built whi
 configured can still be served from the post cache for up to 15 minutes, and in that window its
 card can carry the note above a video that still plays from R2.
 
+### How often YouTube spends them
+
+Every YouTube video that isn't stored yet is downloaded with an account's cookies, gated or not. Since
+2026-12-25 a download that YouTube refuses with "Sign in to confirm you're not a bot" is tried once
+more straight away, with the same account, from another container. Other failures aren't.
+
+What one video costs if YouTube refuses it every time:
+
+- A paste in Discord makes four attempts: one right away, then the alarm's at 35 seconds, 2 minutes
+  after that and another 20 minutes later. An attempt is now up to two tries, so eight instead of four.
+  Then the video is left alone for six hours.
+- Until the alarm gives up, every new view of the card can start an attempt of its own, one at a time
+  per video. The converter page is the worst case, because an open tab asks again every 2.5 to 10
+  seconds for six and a half minutes. If every try is refused in 2.3 seconds, one tab adds about 62
+  tries, up from 38.
+
+The first try that works ends it, and the stored copy is served without an account. The signed-in lookup
+behind "How YouTube decides" and the six-hourly check cost what they did before.
+
 ## Getting a cookies.txt
 
 Use a browser extension that exports Netscape format; "Get cookies.txt LOCALLY" is the usual one. A
@@ -302,8 +321,10 @@ card read as a broken extract.
 Two changes since then have put that mechanism out of reach, so today this is a standing precaution
 and not a live defect. Since 2026-08-18 the container names its own clients on both the mux and the
 meta call (`player_client=web_embedded,tv_simply,mweb`, `YT_PLAYER_CLIENTS`,
-`container/server.py`). That list replaces yt-dlp's default instead of extending it, so cookies
-choose nothing, and no `web_safari` is asked for with or without a jar. On the rung above the
+`container/server.py`). Since 2026-12-25 half the signed-in muxes name `tv_downgraded,web` instead
+(`YT_MUX_CLIENTS`), but the meta call, where the date comes from, doesn't. Either list replaces
+yt-dlp's default instead of extending it, so cookies choose nothing, and no `web_safari` is asked for
+with or without a jar. On the rung above the
 container, the date, description, duration and view count come from `youtubei/v1/player` first
 (`fetchInnertube`, `src/platforms/youtube/innertube.ts`), which is cookie-free and touches no client
 list at all. Both are reversible. `container/server.py` argues that dropping the client override
