@@ -284,33 +284,36 @@ in (`test/yt-refused-pause.test.mjs` counts them):
 | What happens | Before | Now |
 |---|---|---|
 | One paste | 4 | 8 |
-| A converter tab left open (6.5 minutes) | 40 | 10 |
-| `/_api/v1` asked again every 5 seconds for 5 minutes | 43 | 8 |
-| `/_media` asked again as soon as it answers, for 5 minutes | 29 | 8 |
-| `/_prep` pressed 12 times in a minute | 15 | 8 |
-| A link viewed once a second for 10 minutes | 157 | 12 |
-| A link viewed once a second until the alarm gives up | 358 | 22 |
+| A converter tab left open (6.5 minutes) | 40 | 30 |
+| `/_api/v1` asked again every 5 seconds for 5 minutes | 43 | 22 |
+| `/_media` asked again as soon as it answers, for 5 minutes | 29 | 18 |
+| `/_prep` pressed 12 times in a minute | 15 | 10 |
+| A link viewed once a second for 10 minutes | 157 | 40 |
+| A link viewed once a second until the alarm gives up | 358 | 84 |
 
 One paste can now cost 8 tries, twice what it did: four attempts of up to two tries each. The first try
 that works ends it. After the last attempt the video is left alone for six hours.
 
 When the second try fails too, for whatever reason, the video is paused: no request for it starts a
-download for the next 155 seconds (`MUX_REFUSED_PAUSE_MS`, `src/muxpolicy.ts`). A first refusal that
-took over 20 seconds gets no second try and starts the pause as well. Every card, `/_media` and the API
-say "not ready" at once. The alarm still tries: 35 seconds after the paste, 2 minutes after that, and 20
-minutes after that. Each refusal restarts the pause, and a download that works ends it. The pause is
-shorter than the 20-minute wait, so in that gap one request can start an attempt each time it runs out.
+download for the next 30 seconds (`MUX_REFUSED_PAUSE_MS`, `src/muxpolicy.ts`). A first refusal that took
+over 20 seconds gets no second try and starts the pause as well. Every card, `/_media` and the API say
+"not ready" at once. The first request after the pause may start an attempt, and a refusal starts the
+pause again. The alarm keeps its own times whatever the pause says: 35 seconds after the paste, 2
+minutes after that, and 20 minutes after that. A download that works ends all of it.
 
-The video's own Durable Object keeps the pause, which makes it hold in every Cloudflare location. Without
-the `MUX_RUNNER` binding there is no alarm and no pause.
+The video's own Durable Object keeps the pause, which makes it hold in every Cloudflare location. A
+deployment without the `MUX_RUNNER` binding has no alarm and no pause, and there the second try
+costs more: the tab makes 60 tries where it made 37, and the API script 60 where it made 40.
 
-One case isn't in the table. A second try that YouTube accepts can still be downloading when the alarm goes
-off at 35 seconds, and the alarm may then download the same video alongside it.
+The table leaves out videos that YouTube does let through but that take more than 30 seconds to fetch.
+Cloudflare cuts the paste's own download off 30 seconds after the card goes out, and the alarm downloads
+the video again from the start. If the paste was refused first, that makes three tries for one video.
 
 A video the bot check never refused isn't paused. A private one, for example, is still asked for by every
-new request until the alarm gives up. The signed-in lookup behind "How YouTube decides" isn't paused either. When
-YouTube won't give a video's date, each Worker instance can repeat that lookup about once a minute while
-somebody keeps asking. In a test, one tab left open on such a video caused 14 across two instances.
+new request until the alarm gives up. The signed-in lookup behind "How YouTube decides" isn't paused
+either. When YouTube won't give a video's date, each Worker instance can repeat that lookup about once a
+minute while somebody keeps asking. In a test, one tab left open on such a video caused 14 across two
+instances.
 
 ## Getting a cookies.txt
 

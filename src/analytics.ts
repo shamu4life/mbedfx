@@ -467,8 +467,9 @@ export type Outcome2 =
    *                  3 = already in R2, 0 = this isolate holds the mux, 1 = no mux here, polling for
    *                  another isolate's bytes. blob3 reads `human` for Discord's media proxy, which
    *                  wears a browser UA on purpose (src/classify.ts).
-   *   video_dispatch the poll expired and this isolate started its own mux. Rare, or the early dispatch
-   *                  is not reaching the isolate the proxy lands on.
+   *   video_dispatch the wait for somebody else's bytes found none, and this request started its own mux. Rare,
+   *                  or the early dispatch is not reaching the isolate the proxy lands on. Until 2026-12-25 it
+   *                  was written when the wait ran out, also when the claim then went to somebody else.
    *   video_ok       the bytes were served. double2 is the wall clock the client waited, in ms —
    *                  the number Discord's ~10s per-card budget is spent on.
    *   video_fail     503: the mux produced nothing in time. double2 as above.
@@ -533,14 +534,14 @@ export interface Env {
    * 30 seconds. That is what makes this safe to ship ahead of the binding, and it is what a
    * self-hosted deploy gets for free.
    */
-  // claim/release are optional so a stand-in from before 1.15.1 still dispatches (see muxClaimed). `paused`
-  // is optional for the same reason; a runner without it never pauses anything (MUX_REFUSED_PAUSE_MS).
+  // claim/release are optional so a stand-in from before 1.15.1 still dispatches (see muxClaimed). `standing`
+  // is optional for the same reason (muxStanding): without it a wait runs to its budget, as it used to.
   MUX_RUNNER?: {
     getByName(name: string): {
       schedule(job: MuxJob): Promise<void>
       claim?(): Promise<boolean | 'paused'>
       release?(refused?: boolean): Promise<void>
-      paused?(): Promise<boolean>
+      standing?(): Promise<'busy' | 'paused' | 'free'>
     }
   }
   /**

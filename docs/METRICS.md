@@ -290,10 +290,11 @@ WHERE timestamp > NOW() - INTERVAL '24' HOUR AND blob1 = 'yt'
 `served / promised` is the conversion rate. `promised - asked` counts documents Discord read without
 asking for the video. `asked - served - refused` counts hang-ups, and each one pairs with a
 `clientDisconnected` invocation row at the same second (below) whose wall time is how long Discord
-waited. That pairing is why `video_wait` is written before the wait starts. `blob3` is `human` on the
-`video_*` rows, because Discord's media proxy sends a browser UA on purpose (`src/classify.ts`).
-`card_promised` carries the duration in `double2`, so the ceiling can be widened per length, from
-data instead of argument:
+waited. That pairing is why `video_wait` is written before the wait starts. `dispatched_here` counts
+the downloads `/_media` started itself. Until 2026-12-25 it also counted requests that went on waiting
+because another isolate had the video. `blob3` is `human` on the `video_*` rows, because Discord's
+media proxy sends a browser UA on purpose (`src/classify.ts`). `card_promised` carries the duration in
+`double2`, so the ceiling can be widened per length, from data instead of argument:
 
 ```sql
 SELECT quantileExactWeighted(0.5)(double2, _sample_interval) AS wait_p50_ms,
@@ -336,8 +337,9 @@ GROUP BY platform, route, variant
 A YouTube mux that YouTube's bot check refuses is tried once more at once, on another container
 (`asksAgain`, `src/muxpolicy.ts`), so one mux can leave two `stage_times` rows. The `mux_*` rows still
 count it once, by how it ended, and `mux_ok`'s milliseconds include the refused try. If the
-second try fails too, the video is paused for 155 seconds (`MUX_REFUSED_PAUSE_MS`). Its cards still count `card_degraded`, with no
-`mux_*` or `stage_times` row beside them, because nothing was started.
+second try fails too, the video is paused for 30 seconds (`MUX_REFUSED_PAUSE_MS`). Its cards still count
+`card_degraded`, with no `mux_*` or `stage_times` row beside them, because nothing was started. A try that
+Cloudflare cuts off, 30 seconds after the response, writes no row at all.
 
 ```sql
 -- How often YouTube's bot check refuses, and how often the second try gets through.

@@ -2,7 +2,7 @@ import { DurableObject } from 'cloudflare:workers'
 import type { Env } from './analytics.ts'
 import type { MuxJob } from './types.ts'
 import { clearMuxGiveUp, recordMuxGiveUp, runMuxJob } from './worker.ts'
-import { claimAnswer, firstMuxDelayMs, nextMuxDelayMs } from './muxpolicy.ts'
+import { claimAnswer, firstMuxDelayMs, nextMuxDelayMs, standingOf } from './muxpolicy.ts'
 
 /**
  * THE MUX RUNNER — one Durable Object per video, whose ALARM does the work a request is not allowed
@@ -83,9 +83,13 @@ export class MuxRunner extends DurableObject<Env> {
     return answer
   }
 
-  /** Is this video paused with nobody running it? Asks without claiming, for a reader about to wait. */
-  async paused(): Promise<boolean> {
-    return await this.#answer() === 'paused'
+  /**
+   * Who is on this video, for a reader that waits (muxStanding). What a claim would be told, except beside the
+   * alarm: a claim there is still granted for a video that was never refused, and yet the alarm IS making it, so
+   * nobody waiting for its bytes should be sent away.
+   */
+  async standing(): Promise<'busy' | 'paused' | 'free'> {
+    return this.#running ? 'busy' : standingOf(await this.#answer())
   }
 
   async #answer(): Promise<boolean | 'paused'> {

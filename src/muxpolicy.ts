@@ -191,9 +191,9 @@ export const MUX_TOTAL_HORIZON_MS =
  * ONCE PER DISPATCH, because the jar is a real account. docs/CREDENTIALS.md counts what one video can cost.
  *
  * IT CAN OVERLAP THE ALARM. The alarm goes off 35 s after the paste, and a second try that began a few seconds
- * in and runs 35 s is not done by then. In the same isolate the alarm joins it (muxOnce), but from anywhere
- * else it finds no bytes and downloads the video as well, one more use of the account. A first try that slow
- * always did this. Making the alarm wait would cost every long video, whose inline try is dead by then.
+ * in and runs 35 s is not done by then. The alarm finds no bytes and downloads the video as well, one more use
+ * of the account. A first try that slow always did this. Making the alarm wait would cost every long video,
+ * whose inline try is dead by then (muxOnce); on Node, where nothing is cut, it does wait.
  */
 export type MuxTurn = 'first' | 'retry'
 
@@ -374,30 +374,28 @@ export function claimIsLive(claimedAt: unknown, now: number): boolean {
  * WHAT IT STOPS. A refusal takes 2 s and frees the claim, and every render of a card with no bytes starts a
  * mux, so a refused video was asked for again by whoever looked next. Counted with every try refused in 2.3 s,
  * by the time the alarm gives up (test/yt-refused-pause.test.mjs): a converter tab polling /_card for its six
- * and a half minutes cost 40 signed-in tries, 66 once a dispatch could be two (asksAgain above), and 10 with the
- * pause. /_api/v1 asked again every 5 s for five minutes cost 43, then 66, now 8, and docs/API.md tells
- * clients to ask again. /_media 29, 48, 8. The jar is a real account.
+ * and a half minutes cost 40 signed-in tries, 66 once a dispatch could be two (asksAgain above), and 30 with the
+ * pause. /_api/v1 asked again every 5 s for five minutes cost 43, then 66, now 22, and docs/API.md tells
+ * clients to ask again. /_media 29, 48, 18. The jar is a real account.
  *
  * SO A DISPATCH THE BOT CHECK REFUSED, AND THAT CAME TO NOTHING, PAUSES ITS VIDEO: no request starts a mux for
  * it until the pause ends, and each is answered at once with the card for a video that is not ready. The alarm
  * is not a request. It keeps its schedule, its own refusal starts the pause again, and its success ends it
  * (MuxRunner's deleteAll). While it is muxing, requests join it as they join any other holder.
  *
- * TWO MINUTES AND THIRTY-FIVE SECONDS, the alarm's second step plus its first. A pause has to outlast the
- * wait that follows the refusal it came from. After the paste's own refusal that is what is left of the 35 s;
- * after the alarm's first, it is the full 2 min, and a pause of 35 s there would let requests back in twice
- * before the alarm's turn. At exactly 2 min it would end as the alarm fires, and the request that happened
- * to come first would spend the try. The extra 35 s is the time this file already allows a try to take.
- *
- * NOT THE 20 MINUTE STEP. Refusals come in waves of minutes, and a busy link should not wait twenty for what
- * one more ask usually gets. So in that gap a request may start one dispatch per pause.
+ * THIRTY SECONDS. 155 was tried in review: it kept requests off until the alarm had had its second turn, which
+ * is the cheapest for an account and the slowest for a reader. The review of 2026-12-25 simulated
+ * 1,500 videos with a converter tab open and 57% of tries refused, independently and in waves. At 155 s nine
+ * tabs in ten had their video by 173 s and 341 s, and 0.8% and 5.3% never did; at 30 s, by 82 s and 175 s, and
+ * 0% and 0.5%. (With no pause and no second try, 32 s and 110 s.) Somebody still asking should get a try. What
+ * it costs is counted in docs/CREDENTIALS.md, and stays below what every one of those paths cost before.
  *
  * ONLY AFTER A REFUSAL, but whatever the second try then said: a private video met during a wave is refused,
  * asked again and only then called private, which without the pause was two tries for every request (a tab
  * cost 44, against 40 before the second try existed). A dispatch the bot check never touched is asked for again
  * by the next render, as before.
  */
-export const MUX_REFUSED_PAUSE_MS = MUX_RETRY_MS[0] + MUX_FIRST_ATTEMPT_MS
+export const MUX_REFUSED_PAUSE_MS = 30_000
 
 /**
  * WHAT A REQUEST THAT WANTS TO MUX IS TOLD, for MuxRunner.claim and the Node adapter's copy of it. `true`:
@@ -419,6 +417,10 @@ export function claimAnswer(
   const age = now - s.refusedAt
   return age >= 0 && age < MUX_REFUSED_PAUSE_MS ? 'paused' : true
 }
+
+/** The same answer as a word, for a reader that is waiting and not asking to mux (MuxRunner.standing). */
+export const standingOf = (answer: boolean | 'paused'): 'busy' | 'paused' | 'free' =>
+  (answer === 'paused' ? 'paused' : answer ? 'free' : 'busy')
 
 /**
  * A VIDEO THE ALARM GAVE UP ON, and how long that verdict holds.

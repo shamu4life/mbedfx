@@ -2433,8 +2433,8 @@ function mbedfxPrepResolved(asked, answer) {
    * card, and a render starts a mux when the bytes are missing and nobody is making them. While one is
    * running, a poll joins it. After a failure the next poll asks again, which on YouTube meant dozens of
    * signed-in downloads from one tab. The Worker bounds that now, for the refusal that repeats: when
-   * YouTube's bot check turns a video away, polls start nothing for MUX_REFUSED_PAUSE_MS (155s,
-   * src/muxpolicy.ts) and the alarm does the asking. Any other failure is still asked again by the next poll.
+   * YouTube's bot check turns a video away, a poll starts nothing for MUX_REFUSED_PAUSE_MS (30s,
+   * src/muxpolicy.ts), and the first one after that asks again. Any other failure is still asked again by the next poll.
    *
    * THE INTERVAL STAYS AS IT IS. During a pause a poll is answered at once and costs a few storage reads, so
    * asking less often would save no account anything. It already drops to 10s at 35s, which is when the

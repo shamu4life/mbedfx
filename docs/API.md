@@ -668,8 +668,8 @@ half-answer out of any cache in between.
   instead, first at 35 s where the source is a page and 140 s where it is separate tracks, then again
   at +2 min and +20 min (`MUX_RETRY_MS`, `src/muxpolicy.ts`). Each attempt may itself run to the
   container's wall, 360 s on a page mux. For a cold long video, expect minutes rather than seconds.
-  A YouTube video that YouTube's bot check has just refused is left to that alarm for 155 s
-  (`MUX_REFUSED_PAUSE_MS`). A request in that time gets `muxing: true` at once and starts nothing.
+  A YouTube video that YouTube's bot check has just refused is paused for 30 s (`MUX_REFUSED_PAUSE_MS`).
+  A request in that time gets `muxing: true` at once and starts nothing. The first one after it does.
 - `pending: true`: `text` is the original and should have come with a translation. Usually the
   translation lost its race and is still being written, and a re-request carries it. It can also mean
   that nothing translated the post this time: Google refused, and the model behind it returned an

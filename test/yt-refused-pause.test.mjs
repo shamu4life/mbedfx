@@ -5,7 +5,10 @@ import { handle, runMuxJob } from '../src/worker.ts'
 import { inProcessMuxRunner } from '../adapters/node/bindings.ts'
 import { refKey } from '../src/refkey.ts'
 import { encodeStatusId } from '../src/statusid.ts'
-import { MUX_FIRST_ATTEMPT_MS, MUX_REFUSED_PAUSE_MS, MUX_RETRY_MS, MUX_RETRY_WITHIN_MS } from '../src/muxpolicy.ts'
+import { AsyncLocalStorage } from 'node:async_hooks'
+import {
+  MUX_FIRST_ATTEMPT_MS, MUX_REFUSED_PAUSE_MS, MUX_RETRY_MS, MUX_RETRY_WITHIN_MS, claimAnswer,
+} from '../src/muxpolicy.ts'
 
 /**
  * A VIDEO YOUTUBE'S BOT CHECK REFUSED IS LEFT TO THE ALARM FOR A WHILE (2026-12-25, MUX_REFUSED_PAUSE_MS in
@@ -46,6 +49,26 @@ const video = () => new Response('MP4', { headers: { 'content-type': 'video/mp4'
 const sleep = ms => new Promise(r => setTimeout(r, ms))
 const flush = async () => { for (let i = 0; i < 30; i++) await new Promise(r => setImmediate(r)) }
 
+/**
+ * A REQUEST CAN BE CUT, as Cloudflare cuts one 30 s after its response: nothing it was waiting for comes back,
+ * its timers never fire, no `finally` runs. That is what `request` carries, and only a deployment made with
+ * `cuts` does it. Checked against workerd itself on 2026-12-25 by closing a response under a running mux.
+ */
+const request = new AsyncLocalStorage()
+const unlessCut = async work => {
+  const mine = request.getStore()
+  const never = new Promise(() => {})
+  try { const v = await work; return mine?.cut ? await never : v } catch (err) { if (mine?.cut) await never; throw err }
+}
+const cuttable = o => Object.fromEntries(Object.entries(o).map(([k, f]) => [k, typeof f === 'function' ? (...a) => unlessCut(f(...a)) : f]))
+/** After the timers are mocked: a cut request's timers go quiet. Undone by the mock's own reset. */
+function cuttableTimers() {
+  for (const name of ['setTimeout', 'setInterval']) {
+    const set = globalThis[name]
+    globalThis[name] = (f, ms, ...a) => { const mine = request.getStore(); return set(() => { if (!mine?.cut) f(...a) }, ms) }
+  }
+}
+
 /** The Durable Object namespace: one MuxRunner per key, with storage and an alarm the test fires itself. */
 function objects(env) {
   const all = new Map()
@@ -63,39 +86,46 @@ function objects(env) {
     }
     return all.get(key)
   }
-  return { at, getByName: key => at(key).runner }
+  const stub = r => cuttable({
+    schedule: j => r.schedule(j), claim: () => r.claim(), release: x => r.release(x), standing: () => r.standing(),
+  })
+  return { at, getByName: key => stub(at(key).runner) }
 }
 
 /** One deployment: a container that answers from `say.answer`, one bucket, one namespace, two isolates. */
-function deployment(answer, over = JAR) {
+function deployment(answer, over = JAR, cuts = false) {
   const say = { answer, calls: [] }
   const store = new Map()
   const env = {
     AE: { rows: [], writeDataPoint(d) { this.rows.push(d) } }, ASSETS: { async fetch() { return new Response('a') } }, TRANSLATE_GOOGLE: 'off',
-    MEDIA_CACHE: {
+    MEDIA_CACHE: cuttable({
       store,
       async head(k) { const v = store.get(k); return v ? { size: v.bytes.length, uploaded: v.at } : null },
       async get(k) { const v = store.get(k); return v ? { body: new Response(v.bytes).body, size: v.bytes.length, uploaded: v.at } : null },
       async put(k, body) { store.set(k, { bytes: new Uint8Array(await new Response(body).arrayBuffer()), at: new Date() }) },
       async delete(k) { store.delete(k) },
-    },
-    MEDIA_RESOLVER: { getByName: () => ({ fetch: async (_u, init) => { const b = JSON.parse(init.body); if (b.meta) return new Response('', { status: 502 }); say.calls.push(b); return say.answer(b) } }) },
+    }),
+    MEDIA_RESOLVER: { getByName: () => cuttable({ fetch: async (_u, init) => { const b = JSON.parse(init.body); if (b.meta) return new Response('', { status: 502 }); say.calls.push(b); return say.answer(b) } }) },
     ...over,
   }
-  env.MUX_RUNNER ??= objects(env)
+  // `null` is a deployment that binds no runner.
+  if (env.MUX_RUNNER === null) delete env.MUX_RUNNER
+  else env.MUX_RUNNER ??= objects(env)
   const caches = [new Map(), new Map()]
-  const isolates = [handle, elsewhere.handle].map((serve, i) => async (req, id) => {
+  const isolates = [handle, elsewhere.handle].map((serve, i) => async (req, id, make = post) => {
     const waits = []
     const m = caches[i]
     const t0 = performance.now()
-    const res = await serve(req, env, { waitUntil(p) { waits.push(Promise.resolve(p).catch(() => null)) } }, {
+    const mine = { cut: false }
+    const res = await request.run(mine, () => serve(req, env, { waitUntil(p) { waits.push(Promise.resolve(p).catch(() => null)) } }, {
       // Kept as text and rebuilt per read: a thousand clones of one Response is more than undici puts up with.
       cache: {
         async match(k) { const v = m.get(k); return v ? new Response(v.body, v.init) : undefined },
         async put(k, v) { const init = { status: v.status, headers: [...v.headers] }; m.set(k, { body: await v.text(), init }) },
       },
-      fetchPost: async () => post(id), resolveShortlink: async () => ({ kind: 'unresolved' }), resolveRedditShare: async () => null,
-    })
+      fetchPost: async () => make(id), resolveShortlink: async () => ({ kind: 'unresolved' }), resolveRedditShare: async () => null,
+    }))
+    if (cuts) setTimeout(() => { mine.cut = true }, 30_000)
     return { res, ms: performance.now() - t0, settled: () => Promise.all(waits), pages: () => [...m.keys()].filter(k => /resp|card|_api/.test(k)) }
   })
   const key = id => `mux/yt:${id}/0`
@@ -125,7 +155,7 @@ for (const [name, make] of [
   }],
 ]) {
   test(`THE PAUSE ON ${name}: a refused dispatch starts it, it ends by itself, and only while an alarm is still to come`, async t => {
-    t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: 1_800_000_000_000 })
+    t.mock.timers.enable({ apis: ['Date', 'setTimeout', 'setInterval'], now: 1_800_000_000_000 })
     const { env } = deployment(refusal)
     const it = make(env)
     const job = k => ({ key: k, slotKey: k.slice(4, -2), source: { page: page('x') } })
@@ -145,7 +175,7 @@ for (const [name, make] of [
     assert.equal(await s.claim(), true, 'a dispatch that failed any other way pauses nothing')
     await s.release(true)
     assert.equal(await s.claim(), 'paused')
-    assert.equal(await s.paused(), true)
+    assert.equal(await s.standing(), 'paused')
     // A different video is a different object.
     assert.equal(await it.stub('mux/yt:rule-aaaa02/0').claim(), true)
     it.close()
@@ -162,13 +192,13 @@ for (const [name, make] of [
     t.mock.timers.tick(MUX_REFUSED_PAUSE_MS - 1)
     assert.equal(await s2.claim(), 'paused')
     t.mock.timers.tick(1)
-    assert.equal(await s2.paused(), false)
+    assert.equal(await s2.standing(), 'free')
     assert.equal(await s2.claim(), true)
     it2.close()
   })
 
   test(`THE ALARM ON ${name}: requests join it while it muxes, its refusal starts the pause again, its success ends it at once`, async t => {
-    t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: 1_800_000_000_000 })
+    t.mock.timers.enable({ apis: ['Date', 'setTimeout', 'setInterval'], now: 1_800_000_000_000 })
     let answer
     const d = deployment(() => new Promise(r => { answer = r }))
     const it = make(d.env)
@@ -180,7 +210,7 @@ for (const [name, make] of [
     await it.fire(t, k, MUX_FIRST_ATTEMPT_MS)
     assert.equal(d.say.calls.length, 1, 'the alarm is not a request: the pause does not stop it')
     assert.equal(await s.claim(), false, 'and while it muxes a request waits for its bytes')
-    assert.equal(await s.paused(), false)
+    assert.equal(await s.standing(), 'busy')
     // Past the claim's own lifetime, which is far shorter than a mux in an alarm may run.
     t.mock.timers.tick(60_000)
     assert.equal(await s.claim(), false)
@@ -188,17 +218,19 @@ for (const [name, make] of [
     answer(refusal()); await flush()
     assert.equal(d.say.calls.length, 1, 'a refusal a minute late gets no second try (MUX_RETRY_WITHIN_MS)')
     assert.equal(await s.claim(), 'paused', 'refused again, so paused again')
-    t.mock.timers.tick(MUX_RETRY_MS[0] - 1)
-    assert.equal(await s.claim(), 'paused', 'right up to the alarm\'s next turn')
+    t.mock.timers.tick(MUX_REFUSED_PAUSE_MS - 1)
+    assert.equal(await s.standing(), 'paused')
+    t.mock.timers.tick(1)
+    assert.equal(await s.standing(), 'free', 'well before the alarm\'s next turn')
 
-    await it.fire(t, k, 1)
+    await it.fire(t, k, MUX_RETRY_MS[0] - MUX_REFUSED_PAUSE_MS)
     assert.equal(d.say.calls.length, 2)
     // Every render arms the alarm, and while it runs there is none armed, so this arms another. The job that is
     // about to finish must still take the pause with it.
     await s.schedule({ key: k, slotKey: 'yt:alarm-aaa01', source: { page: page('alarm-aaa01') } })
     answer(video()); await flush()
     assert.equal(d.env.MEDIA_CACHE.store.has(k), true)
-    assert.equal(await s.paused(), false, 'its success ends the pause')
+    assert.equal(await s.standing(), 'free', 'its success leaves nothing behind')
     assert.equal(await s.claim(), true)
     it.close()
   })
@@ -213,10 +245,40 @@ test('BESIDE THE ALARM, A VIDEO THAT WAS NEVER REFUSED IS HANDLED AS BEFORE', as
   assert.equal(await o.runner.claim(), true)
 })
 
-test('THE PAUSE OUTLASTS THE ALARM\'S TWO SHORT STEPS AND NOT ITS LONG ONE', () => {
-  assert.ok(MUX_REFUSED_PAUSE_MS > MUX_RETRY_MS[0], 'or requests are back before the alarm\'s second turn')
-  assert.ok(MUX_REFUSED_PAUSE_MS >= MUX_RETRY_MS[0] + 30_000, 'with room for an alarm that fires late')
-  assert.ok(MUX_REFUSED_PAUSE_MS < MUX_RETRY_MS[1] / 4, 'and a busy link does not wait out the twenty minutes')
+test('THE PAUSE IS SHORT ENOUGH THAT SOMEBODY STILL ASKING GETS A TRY BETWEEN THE ALARM\'S', () => {
+  // REWRITTEN 2026-12-25 after review: this held it to outlast the alarm's 2 minute step. That kept an open tab
+  // waiting twice as long for a video YouTube would have given it (MUX_REFUSED_PAUSE_MS has the simulation).
+  assert.equal(MUX_REFUSED_PAUSE_MS, 30_000)
+  assert.ok(MUX_REFUSED_PAUSE_MS < MUX_FIRST_ATTEMPT_MS && MUX_REFUSED_PAUSE_MS * 3 < MUX_RETRY_MS[0])
+  // A clock that went backwards is no reason to refuse a video for longer than that.
+  const at = 1_800_000_000_000
+  const asked = refusedAt => claimAnswer({ claimedAt: undefined, refusedAt, alarmRunning: false }, at)
+  assert.deepEqual([at, at - 29_999, at - 30_000, at + 1, at + 9_000_000].map(asked), ['paused', 'paused', true, true, true])
+})
+
+test('ONLY YOUTUBE IS EVER PAUSED, whatever another platform\'s error says', async () => {
+  const d = deployment(refusal, { ...JAR, IG_ACCOUNTS: JAR.YT_ACCOUNTS })
+  const k = 'mux/ig:p:Fixture03X2/0'
+  const o = d.env.MUX_RUNNER.at(k)
+  await o.runner.schedule({ key: k, slotKey: 'ig:p:Fixture03X2', source: { page: 'https://www.instagram.com/p/Fixture03X2/' } })
+  await o.fire()
+  assert.equal(d.say.calls.length, 1)
+  assert.equal('cookies' in d.say.calls[0], true, 'the one other platform whose mux carries a jar')
+  assert.equal(await o.runner.standing(), 'free')
+})
+
+test('A REFUSAL THAT COMES IN WHILE THE ALARM IS MUXING IS KEPT, although no alarm is armed at that moment', async () => {
+  let answer
+  const d = deployment(() => new Promise(r => { answer = r }))
+  const o = d.object('beside-aa01')
+  await o.runner.schedule({ key: d.key('beside-aa01'), slotKey: 'yt:beside-aa01', source: { page: page('beside-aa01') } })
+  const done = o.fire()
+  await flush()
+  assert.equal(await o.runner.claim(), true, 'never refused, so a request may still mux beside the alarm')
+  await o.runner.release(true)
+  answer(fails('ERROR: [youtube] x: Private video')())
+  await done
+  assert.equal(await o.runner.standing(), 'paused')
 })
 
 // ── What a reader gets.
@@ -285,7 +347,9 @@ for (const [name, nodeRunner] of [['the Durable Object', false], ['the Node adap
     const d = deployment(refusal)
     // The Node runner fires its own alarm, by a timer; `track` is where it says so.
     const byTimer = !nodeRunner ? null : new Promise(r => {
-      d.env.MUX_RUNNER = inProcessMuxRunner(d.env, p => r({ done: p }), { first: () => 1000, next: () => null, run: runMuxJob })
+      d.env.MUX_RUNNER = inProcessMuxRunner(d.env, p => r({ done: p }), {
+        first: () => 1000, next: () => null, run: (env, job, report) => runMuxJob(env, job, report, true),
+      })
     })
     // Its timer is unref'd, so something else has to keep the process up until it goes off.
     const fire = async () => { if (byTimer) await sleep(1100); return byTimer ?? { done: d.object(id).fire() } }
@@ -313,17 +377,73 @@ for (const [name, nodeRunner] of [['the Durable Object', false], ['the Node adap
   })
 }
 
-test('THE ALARM STILL JOINS A MUX THAT IS RUNNING BESIDE IT, rather than downloading the video twice', async () => {
-  let answer
-  const d = deployment(() => new Promise(r => { answer = r }))
-  const drawing = d.isolates[0](card('besides-a01'), 'besides-a01')
+test('BESIDE A RUNNING MUX THE NODE ALARM WAITS, AND THE DURABLE OBJECT\'S DOES NOT, because only there can it be cut', async () => {
+  // REWRITTEN 2026-12-25 after review: both used to wait. See the acceptance test below for what that cost.
+  for (const [id, node, calls] of [['besides-a01', false, 2], ['besides-a02', true, 1]]) {
+    const answers = []
+    const d = deployment(() => new Promise(r => { answers.push(r) }))
+    const fired = !node ? null : new Promise(r => {
+      d.env.MUX_RUNNER = inProcessMuxRunner(d.env, p => r({ done: p }), {
+        first: () => 300, next: () => null, run: (env, job, report) => runMuxJob(env, job, report, true),
+      })
+    })
+    const drawing = d.isolates[0](card(id), id)
+    await sleep(500)
+    const done = node ? (await fired).done : d.object(id).fire()
+    await sleep(50)
+    assert.equal(d.say.calls.length, calls, id)
+    for (const a of answers) a(video())
+    await Promise.all([drawing, done])
+    assert.equal(d.say.calls.length, calls, id)
+  }
+  // And if the mux the Node alarm waited for comes to nothing, or throws, the attempt is not spent on it.
+  for (const [id, end] of [['besides-a03', fails('ERROR: [youtube] x: Video unavailable')], ['besides-a04', () => Promise.reject(new Error('Network connection lost'))]]) {
+    const answers = []
+    const d = deployment(() => new Promise(r => { answers.push(r) }))
+    const drawing = d.isolates[0](card(id), id)
+    await sleep(50)
+    const job = runMuxJob(d.env, { key: d.key(id), slotKey: `yt:${id}`, source: { page: page(id) } }, {}, true)
+    await sleep(50)
+    answers[0](end())
+    await sleep(50)
+    assert.equal(d.say.calls.length, 2, id)
+    answers[1](video())
+    assert.equal(await job, true, id)
+    await drawing
+  }
+})
+
+test('AN ENTRY IS ONLY EVER REMOVED BY ITS OWN MUX, or a request beside the alarm would start a third one', async () => {
+  const answers = []
+  const d = deployment(() => new Promise(r => { answers.push(r) }))
+  const id = 'ownentry-01'
+  const first = d.isolates[0](card(id), id)
   await sleep(50)
-  assert.equal(d.say.calls.length, 1)
-  const done = d.object('besides-a01').fire()
+  const joined = d.isolates[0](card(id), id)
   await sleep(50)
-  answer(video())
-  await Promise.all([drawing, done])
-  assert.equal(d.say.calls.length, 1)
+  const done = d.object(id).fire()
+  await sleep(50)
+  assert.equal(d.say.calls.length, 2, 'the alarm\'s mux took the request\'s place')
+  answers[0](fails('ERROR: [youtube] x: Video unavailable')())
+  await Promise.all([first, joined])
+  const last = d.isolates[0](card(id), id)
+  await sleep(100)
+  assert.equal(d.say.calls.length, 2, 'the first one ending left the alarm\'s where it was')
+  answers[1](video())
+  await done
+  assert.equal((await (await last).res.json()).media[0].kind, 'video')
+})
+
+test('THE LAST LOOK FINDS BYTES THAT LANDED AS THE WAIT ENDED', async () => {
+  const id = 'lastlook-01'
+  let d
+  const runner = { getByName: () => ({
+    async schedule() {}, async claim() { return false }, async release() {},
+    async standing() { d.env.MEDIA_CACHE.store.set(d.key(id), { bytes: new TextEncoder().encode('MP4'), at: new Date() }); return 'free' },
+  }) }
+  d = deployment(refusal, { ...JAR, MUX_RUNNER: runner })
+  const { res } = await d.isolates[0](card(id), id)
+  assert.equal((await res.json()).media[0].kind, 'video')
 })
 
 test('A READER WAITING ON A MUX THAT IS THEN REFUSED IS LET GO, not kept for the rest of nine seconds', async () => {
@@ -392,13 +512,13 @@ test('A REFUSAL PAUSES HOWEVER THE SECOND TRY THEN FAILED, and a second try that
     await paste(d, id)
     await paste(d, id, 1)
     assert.equal(d.say.calls.length, 2, `case ${i}`)
-    assert.equal(await d.object(id).runner.paused(), true, `case ${i}`)
+    assert.equal(await d.object(id).runner.standing(), 'paused', `case ${i}`)
   }
   const works = deployment(refusal)
   works.say.answer = () => (works.say.calls.length % 2 ? refusal() : video())
   await paste(works, 'mixedf-aa09')
   assert.equal(works.env.MEDIA_CACHE.store.has(works.key('mixedf-aa09')), true)
-  assert.equal(await works.object('mixedf-aa09').runner.paused(), false)
+  assert.equal(await works.object('mixedf-aa09').runner.standing(), 'free')
 })
 
 test('A REFUSAL TOO SLOW FOR A SECOND TRY PAUSES TOO, or each slow one would be asked for again by the next poll', async t => {
@@ -435,7 +555,7 @@ test('A PAUSED VIDEO IS NEVER PROMISED, where the promise is on: no mux is comin
 test('THE PAUSE IS STORED BEFORE THE DISPATCH IS OVER, so the runtime cannot end it with the message unsent', async () => {
   let stored = false
   const runner = { getByName: () => ({
-    async schedule() {}, async claim() { return true }, async paused() { return false },
+    async schedule() {}, async claim() { return true }, async standing() { return 'free' },
     async release(refused) { await sleep(60); stored = refused },
   }) }
   await paste(deployment(refusal, { ...JAR, MUX_RUNNER: runner }), 'stored-aa01')
@@ -445,9 +565,9 @@ test('THE PAUSE IS STORED BEFORE THE DISPATCH IS OVER, so the runtime cannot end
 test('A RUNNER THAT CANNOT SAY, OR IS NOT THERE, PAUSES NOTHING, which is what it did before', async () => {
   const lost = () => Promise.reject(new Error('Network connection lost'))
   for (const [i, over] of [
-    { MUX_RUNNER: { getByName: () => ({ async schedule() {}, claim: lost, release: lost, paused: lost }) } },
-    // An object still on the previous deploy: it answers claim() with a boolean and has no paused().
-    { MUX_RUNNER: { getByName: () => ({ async schedule() {}, async claim() { return true }, async release() {}, paused: lost }) } },
+    { MUX_RUNNER: { getByName: () => ({ async schedule() {}, claim: lost, release: lost, standing: lost }) } },
+    // An object still on the previous deploy: it answers claim() with a boolean and has no standing().
+    { MUX_RUNNER: { getByName: () => ({ async schedule() {}, async claim() { return true }, async release() {}, standing: lost }) } },
     { MUX_RUNNER: null },
   ].entries()) {
     const d = deployment(refusal, { ...JAR, ...over })
@@ -458,7 +578,7 @@ test('A RUNNER THAT CANNOT SAY, OR IS NOT THERE, PAUSES NOTHING, which is what i
   }
   // And where the promise is on, a call that fails is not a reason to break the document or withhold it.
   const on = deployment(() => new Promise(() => {}), {
-    ...JAR, YT_PROMISE: 'on', MUX_RUNNER: { getByName: () => ({ async schedule() {}, async claim() { return true }, async release() {}, paused: lost }) },
+    ...JAR, YT_PROMISE: 'on', MUX_RUNNER: { getByName: () => ({ async schedule() {}, async claim() { return true }, async release() {}, standing: lost }) },
   })
   const { res } = await on.isolates[0](activity('norunn-aa09'), 'norunn-aa09')
   assert.equal((await res.json()).media_attachments[0].type, 'video')
@@ -467,30 +587,35 @@ test('A RUNNER THAT CANNOT SAY, OR IS NOT THERE, PAUSES NOTHING, which is what i
 // ── What one video can cost.
 
 /**
- * ONE VIDEO, EVERY TRY REFUSED AFTER 2.3 s (the median), on a clock the test drives: requests, the container,
- * the nine-second waits and the alarm all run on it, overlapping as they would. `reader` is what somebody does;
- * its requests land in the two isolates by turns. Answers with the container tries made by the time the reader
- * stops, and with all of them once the alarm has given up. `answer(n)` is what the nth try gets.
+ * ONE VIDEO ON A CLOCK THE TEST DRIVES: requests, the container, the nine-second waits and the alarm all run on
+ * it, overlapping as they would. `reader` is what somebody does; its requests land in `isolates` by turns.
+ * `answer(n)` is how long the container's nth try takes and what it says, a refusal after 2.3 s (the median)
+ * unless told otherwise. Answers with the tries made by the time the reader stops and once the alarm has given
+ * up, and when the video was stored.
  */
-async function replay(t, id, reader, answer = refusal) {
+async function replay(t, id, reader, { answer = () => [2300, refusal], over = JAR, cuts = false, isolates = [0, 1] } = {}) {
   const T0 = 1_800_000_000_000
-  t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: T0 })
-  const d = deployment(() => new Promise(r => { const nth = d.say.calls.length; setTimeout(() => r(answer(nth)), 2300) }))
-  const o = d.object(id)
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout', 'setInterval'], now: T0 })
+  cuttableTimers()
+  const now = () => Date.now() - T0
+  const d = deployment(() => new Promise(r => { const [ms, say] = answer(d.say.calls.length); setTimeout(() => r(say()), ms) }), over, cuts)
+  const o = d.env.MUX_RUNNER ? d.object(id) : { due: null }
   let n = 0
   let alarms = 0
-  let during = null
-  const ask = req => d.isolates[n++ % 2](req(id), id).then(r => r.res)
-  void reader(ask, () => Date.now() - T0).then(() => { during = d.say.calls.length })
+  const out = { during: null, storedAt: null, env: d.env }
+  const ask = async req => (await d.isolates[isolates[n++ % isolates.length]](req(id), id)).res
+  void reader(ask, now, out).then(() => { out.during = d.say.calls.length })
   for (let tick = 0; tick < 4 * 7200; tick++) {
     for (let i = 0; i < 12; i++) await new Promise(r => setImmediate(r))
-    if (o.due !== null && Date.now() >= o.due) { alarms++; void o.fire().finally(() => { alarms-- }) }
-    else if (during !== null && o.due === null && !alarms) break
+    if (out.storedAt === null && d.env.MEDIA_CACHE.store.has(d.key(id))) out.storedAt = now()
+    // One alarm at a time, as Cloudflare runs them: one that comes due meanwhile waits for the other to end.
+    if (o.due !== null && Date.now() >= o.due && !alarms) { alarms++; void o.fire().finally(() => { alarms-- }) }
+    else if (out.during !== null && o.due === null && !alarms) break
     t.mock.timers.tick(250)
   }
-  assert.ok(d.env.MEDIA_CACHE.store.size > 0, 'the alarm gave up and left its mark')
   t.mock.timers.reset()
-  return [during, d.say.calls.length]
+  out.total = d.say.calls.length
+  return out
 }
 const api = id => new Request(`https://mbedfx.app/_api/v1?url=${encodeURIComponent(page(id))}`)
 const prep = id => new Request(`https://mbedfx.app/_prep?p=${encodeURIComponent(`/watch?v=${id}`)}`)
@@ -522,20 +647,209 @@ test('WHAT ONE VIDEO CAN COST WHEN YOUTUBE REFUSES EVERY TRY, by every way of as
   // old comment in public/index.html got wrong. [when the reader stops, once the alarm has given up]
   const want = {
     'one paste': [1, 8],
-    'a converter tab left open': [8, 10],
-    '/_api/v1 asked again every 5 s for 5 min': [6, 8],
-    '/_media asked again at once for 5 min': [6, 8],
-    '/_prep pressed 12 times in a minute': [4, 8],
-    'a link viewed once a second for 10 min': [10, 12],
-    'a link viewed once a second until the alarm gives up': [22, 22],
+    'a converter tab left open': [28, 30],
+    '/_api/v1 asked again every 5 s for 5 min': [20, 22],
+    '/_media asked again at once for 5 min': [16, 18],
+    '/_prep pressed 12 times in a minute': [6, 10],
+    'a link viewed once a second for 10 min': [38, 40],
+    'a link viewed once a second until the alarm gives up': [84, 84],
   }
   const got = {}
   let i = 0
-  for (const [what, reader] of Object.entries(READERS)) got[what] = await replay(t, `costs-aaa0${i++}`, reader)
-  assert.deepEqual(got, want)
-  // The same when every second try fails some other way, as a private video's does during a wave of refusals.
-  const mixed = nth => (nth % 2 ? refusal() : fails('ERROR: [youtube] x: Private video')())
-  for (const what of ['a converter tab left open', '/_api/v1 asked again every 5 s for 5 min']) {
-    assert.deepEqual(await replay(t, `costs-aaa${i++}`.padEnd(11, 'x'), READERS[what], mixed), want[what], what)
+  for (const [what, reader] of Object.entries(READERS)) {
+    const r = await replay(t, `costs-aaa0${i++}`, reader)
+    got[what] = [r.during, r.total]
   }
+  assert.deepEqual(got, want)
+  // What the same readers cost before any of this, run through this same clock on the commit before it. One paste
+  // is the only one that went up: its four dispatches can each be two tries.
+  const before = {
+    'a converter tab left open': 40, '/_api/v1 asked again every 5 s for 5 min': 43, '/_media asked again at once for 5 min': 29,
+    '/_prep pressed 12 times in a minute': 15, 'a link viewed once a second for 10 min': 157, 'a link viewed once a second until the alarm gives up': 358,
+  }
+  for (const [what, was] of Object.entries(before)) assert.ok(got[what][1] < was, `${what}: ${got[what][1]} against ${was}`)
+  // The same when every second try fails some other way, as a private video's does during a wave of refusals.
+  const mixed = nth => [2300, nth % 2 ? refusal : fails('ERROR: [youtube] x: Private video')]
+  for (const what of ['a converter tab left open', '/_api/v1 asked again every 5 s for 5 min']) {
+    const r = await replay(t, `costs-aaa${i++}`.padEnd(11, 'x'), READERS[what], { answer: mixed })
+    assert.ok(r.total < before[what], `${what}, mixed: ${r.total} against ${before[what]}`)
+  }
+  // And with no runner bound there is no pause, so the second try is simply more of them.
+  const bare = []
+  for (const what of ['a converter tab left open', '/_api/v1 asked again every 5 s for 5 min']) {
+    bare.push((await replay(t, `costs-bar${10 + bare.length}`, READERS[what], { over: { ...JAR, MUX_RUNNER: null } })).total)
+  }
+  assert.deepEqual(bare, [60, 60], 'against 37 and 40 before')
+})
+
+// ── A request that is cut.
+
+/** Paste it, and once the video is stored ask for the card again. */
+const untilShown = pasted => async (ask, now, out) => {
+  await ask(pasted)
+  while (out.storedAt === null && now() < 400_000) await sleep(250)
+  out.shown = await (await ask(card)).json()
+}
+
+test('A SECOND TRY THAT IS CUT LEAVES NOTHING BEHIND: the video is stored no later than without one, and the next card shows it', async t => {
+  // THE REVIEW'S SCENARIO, everything in one isolate. The refusal's second try was cut 30 s after the response with
+  // its entry still in the map, the alarm joined that and spent its attempts, and a video main stores 40 s after
+  // the alarm's 35 was not there minutes later. Main had it for a first try as long. Run against workerd too.
+  const slow = [40_000, video]
+  for (const [id, pasted, answer] of [
+    ['cutshrt-a01', head, n => (n === 1 ? [2300, refusal] : slow)],
+    ['cutshrt-a02', card, n => (n === 1 ? [2300, refusal] : slow)],
+    ['cutshrt-a03', head, () => slow],
+  ]) {
+    const r = await replay(t, id, untilShown(pasted), { answer, cuts: true, isolates: [0] })
+    assert.ok(r.storedAt !== null && r.storedAt <= MUX_FIRST_ATTEMPT_MS + 40_000 + 1000, `${id}: stored at ${r.storedAt} ms`)
+    assert.deepEqual([r.shown.muxing, r.shown.media[0].kind], [false, 'video'], id)
+  }
+})
+
+test('A CARD NEVER WAITS ON A REQUEST THAT WAS CUT FOR LONGER THAN IT TAKES TO NOTICE, and finds stored bytes even before', async t => {
+  // No alarm here, so the only way out is for the requests themselves to see that nobody is there.
+  const seen = []
+  const r = await replay(t, 'cutjoin-a01', async (ask, now, out) => {
+    await ask(head)
+    while (now() < 32_000) await sleep(250)
+    out.env.MEDIA_CACHE.store.set('mux/yt:cutjoin-a01/0', { bytes: new TextEncoder().encode('MP4'), at: new Date() })
+    const at = now()
+    seen.push((await (await ask(card)).json()).media[0].kind, now() - at < 1000)
+    out.env.MEDIA_CACHE.store.delete('mux/yt:cutjoin-a01/0')
+    while (now() < 40_000) await sleep(250)
+    void ask(card)
+    await sleep(500)
+  }, { answer: () => [3_000_000, video], cuts: true, isolates: [0], over: { ...JAR, MUX_RUNNER: null } })
+  assert.deepEqual(seen, ['video', true], 'at once, right after the cut, with the entry not yet known to be dead')
+  assert.equal(r.during, 2, 'and once it is, the next card starts a mux instead of joining it')
+})
+
+test('A READER ALREADY WAITING ON A REQUEST WHEN IT IS CUT IS LET GO, with the bytes if somebody else has stored them', async t => {
+  // /_media has no deadline of its own, so waiting for a promise that will never settle was waiting for good.
+  const nobody = { answer: () => [3_000_000, video], cuts: true, isolates: [0], over: { ...JAR, MUX_RUNNER: null } }
+  let left
+  await replay(t, 'cutwait-a01', async (ask, now) => {
+    await ask(head)
+    while (now() < 20_000) await sleep(250)
+    assert.equal((await ask(file)).status, 503)
+    left = now()
+  }, nobody)
+  assert.ok(left < 40_000, `let go at ${left} ms, for a request cut at about 31500`)
+  let drawn
+  await replay(t, 'cutwait-a02', async (ask, now, out) => {
+    await ask(head)
+    while (now() < 30_000) await sleep(250)
+    const waiting = ask(card)
+    while (now() < 33_000) await sleep(250)
+    out.env.MEDIA_CACHE.store.set('mux/yt:cutwait-a02/0', { bytes: new TextEncoder().encode('MP4'), at: new Date() })
+    drawn = await (await waiting).json()
+  }, nobody)
+  assert.equal(drawn.media[0].kind, 'video')
+})
+
+test('THE NODE ADAPTER\'S OWN ALARM WAITS FOR A MUX THAT OUTLIVES IT, with the policy it really runs', async t => {
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout', 'setInterval'], now: 1_800_000_000_000 })
+  const d = deployment(() => new Promise(r => setTimeout(() => r(video()), 50_000)))
+  const runner = d.env.MUX_RUNNER = inProcessMuxRunner(d.env, () => {})
+  const drawing = d.isolates[0](card('nodeown-a01'), 'nodeown-a01')
+  for (let at = 0; at < 60_000; at += 250) { await flush(); t.mock.timers.tick(250) }
+  await drawing
+  assert.equal(d.env.MEDIA_CACHE.store.has(d.key('nodeown-a01')), true)
+  assert.equal(d.say.calls.length, 1, 'the alarm went off at 35 s and did not start a second download')
+  runner.close()
+  t.mock.timers.reset()
+})
+
+test('A REQUEST THAT WAS CUT GIVES ITS PLACE UNDER THE SPECULATIVE CAP BACK', async t => {
+  // Two places per isolate (SPECULATIVE_MUX_CAP). Two cut YouTube muxes held both for the life of the isolate, and
+  // from then on no Bluesky or Reddit video in it was started before Discord asked for the file.
+  const bs = rkey => ({
+    ref: { p: 'bs', did: 'did:plc:capped', rkey }, canonical: `https://bsky.app/profile/did:plc:capped/post/${rkey}`,
+    author: { name: 'a', handle: 'a.bsky.social', url: 'https://bsky.app/profile/a.bsky.social' }, text: 'a clip', createdAt: new Date('2026-12-01T00:00:00Z'), counts: {}, sensitive: false,
+    media: [{ kind: 'video', url: 'https://video.bsky.app/x.m3u8', w: 0, h: 0, poster: 'https://video.bsky.app/t.jpg', remux: { video: 'https://video.bsky.app/x.m3u8' } }],
+  })
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout', 'setInterval'], now: 1_800_000_000_000 })
+  cuttableTimers()
+  const d = deployment(() => new Promise(() => {}), { ...JAR, MUX_RUNNER: null }, true)
+  const go = async ms => { for (let at = 0; at < ms; at += 250) { await flush(); t.mock.timers.tick(250) } await flush() }
+  const bluesky = rkey => void d.isolates[0](new Request(`https://mbedfx.app/profile/did:plc:capped/post/${rkey}`, BOT), rkey, bs)
+  for (const id of ['capcut-aa01', 'capcut-aa02']) void d.isolates[0](head(id), id)
+  await go(5000)
+  bluesky('cap0001')
+  await go(1000)
+  assert.equal(d.say.calls.length, 2, 'both places taken')
+  await go(40_000)
+  bluesky('cap0002')
+  await go(1000)
+  assert.equal(d.say.calls.at(-1).video, 'https://video.bsky.app/x.m3u8')
+  t.mock.timers.reset()
+})
+
+// ── How long a reader waits, and what is counted.
+
+test('A WAIT ENDS WHEN THE MUX IT WAS FOR FAILS, whatever it failed on, and /_media then takes its own turn', async t => {
+  // It used to run to the end of the reader's budget: nine seconds for the card, for a mux over after 2.3.
+  for (const [id, req, least, most] of [['holdend-a01', card, 1, 3500], ['holdend-a02', file, 2, 6500]]) {
+    let took
+    const r = await replay(t, id, async (ask, now) => {
+      void ask(card)
+      await sleep(500)
+      const at = now()
+      const res = await ask(req)
+      if (req === file) assert.equal(res.status, 503)
+      took = now() - at
+    }, { answer: () => [2300, fails('ERROR: [youtube] x: Private video')] })
+    assert.ok(took <= most, `${id}: ${took} ms`)
+    assert.equal(r.during, least, `${id}: a card shows what it has, /_media asks the container itself`)
+  }
+})
+
+test('A WAIT IS NOT CALLED OFF WHILE THE ALARM IS MUXING, for a video nobody ever recorded a refusal of', async t => {
+  // A long first try, or a second try that was cut before it could report its refusal. The claim is granted beside
+  // the alarm there (BESIDE THE ALARM above), so asking what a claim would be told says "nobody", at 40 s when the
+  // cut request's own claim runs out, with the alarm five seconds into the download.
+  const seen = {}
+  await replay(t, 'unrefus-a01', async (ask, now) => {
+    await ask(head)
+    while (now() < 20_000) await sleep(250)
+    const media = ask(file).then(res => { seen.media = [res.status, now()] })
+    while (now() < 34_000) await sleep(250)
+    void ask(api)
+    const drawing = ask(card).then(async res => { seen.card = [(await res.json()).media[0].kind, now()] })
+    await Promise.all([media, drawing])
+  }, { answer: n => [n === 1 ? 3_000_000 : 6_000, video], cuts: true, isolates: [0, 1, 1, 1] })
+  assert.equal(seen.media[0], 200, `/_media: ${seen.media}`)
+  assert.equal(seen.card[0], 'video', `card: ${seen.card}`)
+  assert.ok(seen.card[1] > 40_000, 'past the claim that ran out')
+  // The Node adapter's runner says the same of itself.
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout', 'setInterval'], now: 1_800_000_000_000 })
+  const d = deployment(() => new Promise(() => {}))
+  const k = d.key('unrefus-a02')
+  const node = inProcessMuxRunner(d.env, () => {})
+  await node.getByName(k).schedule({ key: k, slotKey: 'yt:unrefus-a02', source: { page: page('unrefus-a02') } })
+  t.mock.timers.tick(MUX_FIRST_ATTEMPT_MS)
+  await flush()
+  assert.deepEqual([await node.getByName(k).standing(), await node.getByName(k).claim()], ['busy', true])
+  node.close()
+  t.mock.timers.reset()
+})
+
+test('/_media STAYS WITH A LONG MUX THAT IS STILL RUNNING, and counts a dispatch only when it made one', async t => {
+  const dispatches = r => r.env.AE.rows.filter(x => x.blobs[1] === 'video_dispatch').length
+  // The alarm has it, for a minute: longer than the nine seconds and the 25 of a lost claim together.
+  let status
+  const long = await replay(t, 'patient-a01', async (ask, now) => {
+    await ask(card)
+    while (now() < 36_000) await sleep(250)
+    status = (await ask(file)).status
+  }, { answer: n => (n <= 2 ? [2300, refusal] : [60_000, video]) })
+  assert.equal(status, 200)
+  assert.equal(dispatches(long), 0, 'it dispatched nothing')
+  assert.equal(long.total, 3)
+  // Nobody has it: nine seconds of looking, as ever, and then its own.
+  let took
+  const own = await replay(t, 'patient-a02', async (ask, now) => { status = (await ask(file)).status; took = now() }, { answer: () => [2300, video] })
+  assert.deepEqual([status, dispatches(own), own.during], [200, 1, 1])
+  assert.ok(took >= 9000 && took <= 12_500, `${took} ms`)
 })
