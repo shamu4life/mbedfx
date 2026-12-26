@@ -38,6 +38,7 @@ import tempfile
 import threading
 import time
 import unittest
+import unittest.mock
 import urllib.error
 import urllib.request
 
@@ -814,6 +815,37 @@ class NoRedirectOpener(unittest.TestCase):
         broke.
         """
         self.assertTrue(issubclass(srv._NoRedirect, urllib.request.HTTPRedirectHandler))
+
+
+class OneHop(unittest.TestCase):
+    """`{redirect}` answers a TikTok head, often from a container that started a second ago."""
+
+    def _ask(self, *answers):
+        """What _one_hop reports when each connection ends as the next of `answers` says."""
+        def open_(_request, timeout):
+            a = answers[min(len(calls), len(answers) - 1)]
+            calls.append(a)
+            if isinstance(a, Exception):
+                raise a
+            raise urllib.error.HTTPError("https://x.example/", a, "", {"location": "https://cdn.example/v.mp4"} if a == 302 else {}, None)
+        calls = []
+        opener = unittest.mock.Mock(open=open_)
+        clock = unittest.mock.Mock(monotonic=lambda: 0.25 * len(calls), sleep=lambda _s: None)
+        with unittest.mock.patch.object(srv, "_safe_url", lambda u: u), unittest.mock.patch.object(srv, "time", clock), \
+             unittest.mock.patch.object(srv.urllib.request, "build_opener", lambda *_: opener):
+            return srv._one_hop("https://x.example/", "ua")
+
+    def test_a_connection_that_fails_is_tried_again(self):
+        no_dns = urllib.error.URLError(socket.gaierror(-3, "Temporary failure in name resolution"))
+        got = self._ask(no_dns, no_dns, 302)
+        self.assertEqual((got["location"], got["tries"]), ("https://cdn.example/v.mp4", 3))
+
+    def test_it_gives_up_after_two_seconds_and_says_why(self):
+        got = self._ask(urllib.error.URLError(socket.gaierror(-3, "x")))
+        self.assertEqual((got["location"], got["error"], got["tries"]), (None, "gaierror", 9))
+
+    def test_an_answer_is_never_asked_for_twice(self):
+        self.assertEqual(self._ask(404, 302), {"location": None, "status": 404, "tries": 1})
 
 
 def _box(kind, payload=b""):

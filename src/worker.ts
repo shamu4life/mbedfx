@@ -13,7 +13,7 @@ import { clampText, statParts } from './render/text.ts'
 import { proxyableVideoUrl, serveDirectVideo } from './mediaproxy.ts'
 import { PIN_ID, parseRefKey, refKey } from './refkey.ts'
 import {
-  count, countWait, countMux, countPhases, countStage, type Env, type GateReason, type MuxOutcome, type MuxStage, type Outcome2,
+  count, countWait, countMux, countPhases, countStage, type Env, type GateReason, type HopNote, type MuxOutcome, type MuxStage, type Outcome2,
   type TranslateSeam,
 } from './analytics.ts'
 import {
@@ -862,7 +862,8 @@ export async function liveFetchPost(
        */
       const post = normalizeTikTok(got.html, ref)
       if (post) {
-        const resolved = await withResolvedVideo(post, awemeViaContainer(env, ref))
+        const hop: { note?: HopNote } = {}
+        const resolved = await withResolvedVideo(post, awemeViaContainer(env, ref, hop))
         /**
          * COUNT WHICH URL WE ACTUALLY SHIPPED, because the degrade above is silent by design and
          * that is how it went unnoticed for three weeks. See Outcome2's tt_onehop/tt_twohop.
@@ -876,7 +877,7 @@ export async function liveFetchPost(
           ? resolved.media.find(m => m?.kind === 'video' && typeof m.url === 'string')
           : undefined
         if (shipped) {
-          count(env, 'tt', String(shipped.url).includes(AWEME_PLAY) ? 'tt_twohop' : 'tt_onehop', client)
+          count(env, 'tt', String(shipped.url).includes(AWEME_PLAY) ? 'tt_twohop' : 'tt_onehop', client, undefined, hop.note)
         }
         return resolved
       }
@@ -2368,7 +2369,7 @@ const RESOLVER_SLOTS = 4
  *   also the meta-cache generation, the bump additionally discards every pre-g5 R2 record.
  */
 // g6 (2026-07-30): _meta_page gained `age_limit` and --ignore-no-formats-error. A pooled instance
-// keeps running the image it booted with until sleepAfter, so without this bump the new field
+// keeps running the image it booted with until it sleeps or is replaced, so without this bump the new field
 // stays undefined and age-gated videos keep rendering 1 January 1970 with no explanation.
 // g6 -> g7, 2026-08-01. NOT because the container's dict changed — it did not; `description` has been
 // in _meta_page all along — but because the STORED RECORD SHAPE did. ytMetaValid correctly does not
@@ -2663,18 +2664,20 @@ export const META_GENERATION = 'g13'
  * card keeps the two-hop url, and the container is awake for the next one.
  */
 const AWEME_VIA_CONTAINER_MS = 3000
-function awemeViaContainer(env: Env, ref: PostRef): AwemeResolver | undefined {
+function awemeViaContainer(env: Env, ref: PostRef, hop: { note?: HopNote }): AwemeResolver | undefined {
   const resolver = env.MEDIA_RESOLVER
   if (!resolver) return undefined
   const ask = async (url: string): Promise<string | null> => {
+    hop.note = 'late'   // until something answers
     try {
       const headers: Record<string, string> = { 'content-type': 'application/json' }
       if (env.RESOLVER_SECRET) headers['x-resolver-secret'] = env.RESOLVER_SECRET
       const r = await resolverStub(resolver, refKey(ref)).fetch('http://media-resolver/resolve', {
         method: 'POST', body: JSON.stringify({ redirect: url, ua: TIKTOK_UA }), headers,
       })
-      if (!r.ok) return null
+      if (!r.ok) throw new Error('no answer')
       const j = await r.json() as Record<string, unknown>
+      hop.note = j.location || !j.error ? 'refused' : 'neterr'
       const loc = typeof j?.location === 'string' ? j.location : ''
       if (!loc) return null
       const u = new URL(loc)
@@ -2684,8 +2687,10 @@ function awemeViaContainer(env: Env, ref: PostRef): AwemeResolver | undefined {
       if (u.protocol !== 'https:') return null
       if (!isTikTokCdnHost(u.hostname)) return null
       if (u.pathname.includes(AWEME_PLAY)) return null
+      hop.note = Number(j.tries) > 1 ? 'again' : 'first'
       return u.href
     } catch {
+      hop.note = 'down'
       return null
     }
   }
@@ -3113,7 +3118,7 @@ async function muxJoined(env: Env, key: string, entry: MuxEntry): Promise<{ size
  * The primary bound there is that the ref must already be in the post cache (so a real fetch+normalize
  * has vouched for it); this caps how many downloads ONE isolate will have outstanding before it adds
  * another one nobody has asked for yet. Deliberately small: RESOLVER_SLOTS is 4, an instance stays
- * `sleepAfter` past its last request, and "Maximum number of running container instances exceeded" degrades every legitimate post
+ * awake five minutes past its last request, and "Maximum number of running container instances exceeded" degrades every legitimate post
  * on the pool to a video-less card. A skipped prewarm costs latency on one card; an exhausted pool
  * costs every card.
  *
@@ -5218,7 +5223,7 @@ export const YT_MUX_BOT_MS = 4000
  *
  * VALIDATED BEFORE USE **AND** BEFORE WRITE. A pooled instance still running a pre-g3 image has no
  * `timestamp` in its dict; nothing validates, nothing is cached, no date, no throw, and it self-heals
- * when that instance idles out. Trusting the field instead would persist a hole for 30 days.
+ * when that instance is replaced. Trusting the field instead would persist a hole for 30 days.
  */
 /**
  * AN INNERTUBE ANSWER AS A STORED RECORD — one builder for both places one is persisted: the render

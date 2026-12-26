@@ -354,6 +354,44 @@ def _safe_url(url: object) -> str:
     return url
 
 
+ONE_HOP_TRY_S = 2.0
+
+
+def _one_hop(url: str, ua: str) -> dict:
+    """Where one redirect of `url` points, and how that was learnt: {location, status, tries, error?}.
+
+    A CONNECTION THAT FAILS IS TRIED AGAIN for ONE_HOP_TRY_S. An answer never is, whatever it says.
+    """
+    out = {"location": None, "status": 0, "tries": 0}
+    began = time.monotonic()
+    while True:
+        out["tries"] += 1
+        try:
+            target = _safe_url(url)
+            r = urllib.request.Request(target, method="GET", headers={"user-agent": ua, "accept": "video/mp4,*/*"})
+            try:
+                with urllib.request.build_opener(_NoRedirect).open(r, timeout=20) as resp:
+                    out["status"] = resp.status
+                    resp.read(0)
+            except urllib.error.HTTPError as e:
+                out["status"] = e.code
+                loc = e.headers.get("location")
+                e.close()
+                if loc:
+                    try:
+                        out["location"] = _safe_url(urljoin(target, loc))
+                    except ValueError:
+                        pass
+            return out
+        except ValueError:
+            raise
+        except Exception as e:
+            out["error"] = type(getattr(e, "reason", e)).__name__
+            if time.monotonic() - began > ONE_HOP_TRY_S:
+                return out
+            time.sleep(0.25)
+
+
 def _ffmpeg_has_extension_picky() -> bool:
     """Whether this ffmpeg's hls demuxer has `extension_picky` (7.1.1 and later). Asked once.
 
@@ -1685,31 +1723,10 @@ class Handler(BaseHTTPRequestHandler):
         # prevent.
         redirect_url = req.get("redirect")
         if isinstance(redirect_url, str) and redirect_url:
-            out = {"location": None, "status": 0}
             try:
-                target = _safe_url(redirect_url)
-                r = urllib.request.Request(target, method="GET", headers={
-                    "user-agent": req.get("ua") if isinstance(req.get("ua"), str) else _PROBE_UA,
-                    "accept": "video/mp4,*/*",
-                })
-                opener = urllib.request.build_opener(_NoRedirect)
-                try:
-                    with opener.open(r, timeout=20) as resp:
-                        out["status"] = resp.status
-                        resp.read(0)
-                except urllib.error.HTTPError as e:
-                    out["status"] = e.code
-                    loc = e.headers.get("location")
-                    if loc:
-                        try:
-                            out["location"] = _safe_url(urljoin(target, loc))
-                        except ValueError:
-                            out["location"] = None
-                    e.close()
+                out = _one_hop(redirect_url, req.get("ua") if isinstance(req.get("ua"), str) else _PROBE_UA)
             except ValueError:
                 return self._json_error(400, "invalid source")
-            except Exception as e:
-                out["error"] = type(e).__name__
             body = json.dumps(out).encode()
             self.send_response(200)
             self.send_header("content-type", "application/json")

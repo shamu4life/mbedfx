@@ -42,3 +42,20 @@ test('ONE THAT DOES NOT ANSWER COSTS THREE SECONDS, and the card keeps the url i
   assert.deepEqual([early, done], [false, true])
   assert.match(url, /aweme\/v1\/play/)
 })
+
+test('THE HOP COUNT SAYS HOW THE CONTAINER ANSWERED, so a two-hop card can be explained from the numbers', async () => {
+  const noted = async answer => {
+    const rows = []
+    const env = {
+      TRANSLATE_GOOGLE: 'off', AE: { writeDataPoint: p => { rows.push(p.blobs) } },
+      MEDIA_RESOLVER: { getByName: () => ({ fetch: async () => answer }) },
+    }
+    await liveFetchPost(ref, env)
+    return rows.filter(b => b[1].startsWith('tt_')).map(b => `${b[1]} ${b[3]}`).join()
+  }
+  assert.equal(await noted(Response.json({ location: CDN, status: 302, tries: 1 })), 'tt_onehop first')
+  assert.equal(await noted(Response.json({ location: CDN, status: 302, tries: 3, error: 'gaierror' })), 'tt_onehop again')
+  assert.equal(await noted(Response.json({ location: null, status: 0, tries: 9, error: 'gaierror' })), 'tt_twohop neterr')
+  assert.equal(await noted(Response.json({ location: null, status: 404, tries: 1 })), 'tt_twohop refused')
+  assert.equal(await noted(new Response('no instance', { status: 503 })), 'tt_twohop down')
+})
