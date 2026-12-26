@@ -538,8 +538,9 @@ class _CookieJar:
 # WHAT IT IS FOR. On 2026-12-25 containers up for under two minutes took 22-31 s a mux and older ones 8-16 s, and
 # run_ms cannot say on what. Cloudflare's own 10-second samples of those containers show some of those runs standing
 # still, almost no CPU and no bytes received, between solving YouTube's JS challenge and the download. yt-dlp has a wait
-# there: `[download] Sleeping N seconds as required by the site`, as long as the ad in front of the video or until it
-# can be skipped. That is `wait`. In a Preview of this file on 2026-12-26, with no account, 37 of 42 muxes in North
+# there: `[download] Sleeping N seconds as required by the site`. The download may start when the ad in front of the video
+# is over or can be skipped, counted from YouTube's player answer, and `wait` is what is left of that once everything
+# else is ready: a slower JS challenge makes it shorter and the run no faster. In a Preview of this file on 2026-12-26, with no account, 37 of 42 muxes in North
 # America waited 2-5 s and 5 waited 12-14, as often in containers over seven minutes old as in new ones, and no other
 # phase differed by age either. Whether production's new containers get the long ads more often is what its rows are for.
 #
@@ -554,7 +555,7 @@ class _PhaseClock:
     """Sorts one yt-dlp run into `_PHASES` by the lines it prints.
 
     start  process start, imports, options      api   player and API requests
-    js     the JS challenge                     wait  yt-dlp sleeping because the site told it to
+    js     the JS challenge                     wait  what is left of the ad by the time all that is done
     dl     connecting and downloading           join  ffmpeg putting the file together
     """
 
@@ -696,7 +697,11 @@ def _cpu_limit() -> int:
 
 
 class _Peer:
-    """One running mux, and the most that ran in this container while it did, itself included."""
+    """One piece of yt-dlp or ffmpeg work, and the most that ran in this container while it did, itself included.
+
+    A METADATA CALL AND THE CLIENT PROBE COUNT TOO: they are a yt-dlp on the same CPU. One `-J` beside a mux took its run
+    from 4.4 s to 6.5 (measured in review, 2026-12-26).
+    """
     most = 0
 
 
@@ -716,6 +721,15 @@ def _enter_peer() -> _Peer:
 def _leave_peer(me: _Peer) -> None:
     with _peers_lock:
         _peers.remove(me)
+
+
+@contextlib.contextmanager
+def _as_peer():
+    me = _enter_peer()
+    try:
+        yield
+    finally:
+        _leave_peer(me)
 
 
 class _MuxReport:
@@ -1641,7 +1655,8 @@ class Handler(BaseHTTPRequestHandler):
             return
 
         if req.get("probe") is True:
-            body = json.dumps(_probe_clients()).encode()
+            with _as_peer():
+                body = json.dumps(_probe_clients()).encode()
             self.send_response(200)
             self.send_header("content-type", "application/json")
             self.send_header("content-length", str(len(body)))
@@ -1659,7 +1674,7 @@ class Handler(BaseHTTPRequestHandler):
         # Metadata-only mode: {page, meta: true} -> yt-dlp -J, return {title, thumbnail} JSON. No temp file.
         if isinstance(page, str) and page and req.get("meta") is True:
             try:
-                with _CookieJar(cookies) as jar:
+                with _as_peer(), _CookieJar(cookies) as jar:
                     body = json.dumps(_meta_page(page, jar)).encode()
                 self.send_response(200)
                 self.send_header("content-type", "application/json")
