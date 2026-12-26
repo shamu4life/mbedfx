@@ -24,6 +24,7 @@ catch a bug. GitHub Actions runs it on ubuntu-latest, where python3 always exist
 NO NETWORK. Every test either avoids _safe_url's DNS lookup or stubs the resolver, matching the Node
 suite's rule. subprocess.run is stubbed everywhere so no yt-dlp or ffmpeg ever runs.
 """
+import http.client
 import importlib.util
 import io
 import json
@@ -1834,10 +1835,17 @@ class Stopping(unittest.TestCase):
 
     def test_a_second_request_on_the_connection_still_gets_its_error(self):
         self._start()
-        with socket.create_connection(("127.0.0.1", self.port), timeout=10) as s:
-            for path, status in ((b"/health", b"200"), (b"/nope", b"404")):
-                s.sendall(b"GET %s HTTP/1.1\r\nhost: x\r\n\r\n" % path)
-                self.assertIn(b" " + status + b" ", s.recv(4096))
+        c = http.client.HTTPConnection("127.0.0.1", self.port, timeout=10)
+        self.addCleanup(c.close)
+        c.connect()
+        sock = c.sock
+        for path, status in (("/health", 200), ("/nope", 404)):
+            c.request("GET", path)
+            with c.getresponse() as answer:
+                # To its end: the body can come after the headers, and a late one would be read as the next answer.
+                answer.read()
+            self.assertEqual(answer.status, status)
+            self.assertIs(c.sock, sock, "the same connection")
 
     def test_quiet_is_counted_from_the_last_work_and_not_from_the_signal(self):
         work, done = srv._Work(), []
