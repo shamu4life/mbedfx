@@ -35,14 +35,20 @@ but this defends in depth anyway:
   * ARGUMENT INJECTION — a url beginning with '-' is rejected outright, subprocesses are argv lists
     (never a shell), and yt-dlp gets a `--` end-of-options guard so a url is never parsed as a flag.
 """
+import contextlib
+import glob
 import ipaddress
 import json
 import os
+import random
 import re
+import shutil
+import signal
 import socket
 import struct
 import subprocess
 import tempfile
+import threading
 import time
 import urllib.error
 import urllib.request
@@ -102,7 +108,7 @@ PROC_TIMEOUT = int(os.environ.get("PROC_TIMEOUT", "120"))     # per-subprocess w
 #   - the caller is the MuxRunner alarm handler, which Cloudflare gives 15 minutes.
 #   - Cloudflare's limits page says "There is no set time limit on individual subrequests"
 #     (quoted in src/smoke.ts, read 2026-08-12).
-#   - `sleepAfter` (5m) is an IDLE timer; an instance serving a request is not idle.
+#   - `sleepAfter` is an IDLE timer; an instance serving a request is not idle (see LEAVING below).
 #   - UNTESTED: no request through this binding has actually run past 180s in production. If some
 #     ceiling does sit between the Worker and the container below 360s, the effective wall is that
 #     one — the change is still a strict improvement over 180, but the arithmetic above would want a
@@ -529,7 +535,258 @@ class _CookieJar:
         return ["--cookies", self.path] if self.path else []
 
 
-def _mux_page(page: str, out: str, jar=None) -> None:
+# WHERE A YOUTUBE MUX'S TIME GOES (2026-12-26), sent as the `x-mux-phases` header for the Worker's `phase_times` row.
+#
+# WHAT IT IS FOR. On 2026-12-25 containers up for under two minutes took 22-31 s a mux and older ones 8-16 s, and
+# run_ms cannot say on what. Cloudflare's own 10-second samples of those containers show some of those runs standing
+# still, almost no CPU and no bytes received, between solving YouTube's JS challenge and the download. yt-dlp has a wait
+# there: `[download] Sleeping N seconds as required by the site`. The download may start when the ad in front of the video
+# is over or can be skipped, counted from YouTube's player answer, and `wait` is what is left of that once everything
+# else is ready: a slower JS challenge makes it shorter and the run no faster. In a Preview of this file on 2026-12-26, with no account, 37 of 42 muxes in North
+# America waited 2-5 s and 5 waited 12-14, as often in containers over seven minutes old as in new ones, and no other
+# phase differed by age either. Whether production's new containers get the long ads more often is what its rows are for.
+#
+# NOTHING HERE MAY COST A MUX. yt-dlp's output is only ever read for the marks below and never kept, every step is
+# guarded, and a clock that could not be made or read is no header and the same file.
+_PHASES = ("start", "api", "js", "wait", "dl", "join")
+_SLEEPING = re.compile(rb"^\[download\] Sleeping (\d{1,4}(?:\.\d+)?) seconds")
+_LOCATION = re.compile(r"[a-z]{3}\d{0,3}")
+
+
+class _PhaseClock:
+    """Sorts one yt-dlp run into `_PHASES` by the lines it prints.
+
+    start  process start, imports, options      api   player and API requests
+    js     the JS challenge                     wait  what is left of the ad by the time all that is done
+    dl     connecting and downloading           join  ffmpeg putting the file together
+    """
+
+    def __init__(self):
+        self.ms = dict.fromkeys(_PHASES, 0.0)
+        self._phase, self._since, self._awake = "start", time.monotonic(), 0.0
+
+    def _to(self, phase, now):
+        since = self._since
+        if self._phase == "wait":
+            # NOTHING IS PRINTED WHEN THE SLEEP ENDS, only once googlevideo has answered. The line said how long, so
+            # the rest of the gap is the connection's.
+            awake = min(max(self._awake, since), now)
+            self.ms["wait"] += (awake - since) * 1000
+            self.ms["dl"] += (now - awake) * 1000
+        else:
+            self.ms[self._phase] += (now - since) * 1000
+        self._phase, self._since = phase, now
+
+    def line(self, line: bytes) -> None:
+        now = time.monotonic()
+        slept = _SLEEPING.match(line)
+        if slept:
+            self._to("wait", now)
+            self._awake = now + float(slept[1])
+        elif line.startswith(b"[youtube] [jsc") and b"Solving" in line:
+            self._to("js", now)
+        elif line.startswith(b"[youtube]"):
+            self._to("api", now)
+        elif line.startswith(b"[info]") and b": Downloading " in line:
+            self._to("dl", now)
+        elif line.startswith((b"[Merger]", b"[Fixup")):
+            self._to("join", now)
+
+    def stop(self) -> None:
+        self._to(self._phase, time.monotonic())
+
+
+class _Screen:
+    """`with _Screen(on_line) as out:` gives a subprocess a stdout whose lines reach `on_line` as they are printed.
+
+    A PIPE NOBODY EMPTIES STOPS THE PROCESS WRITING TO IT, so the thread reads to the end whatever `on_line` makes of
+    it. With no pipe or no thread to be had, `out` is DEVNULL, which is what every mux had before.
+    """
+
+    def __init__(self, on_line):
+        self._on_line, self._w, self._thread = on_line, None, None
+
+    def __enter__(self):
+        try:
+            r, w = os.pipe()
+        except OSError:
+            return subprocess.DEVNULL
+        try:
+            thread = threading.Thread(target=self._drain, args=(r,), daemon=True)
+            thread.start()
+        except RuntimeError:
+            os.close(r)
+            os.close(w)
+            return subprocess.DEVNULL
+        self._w, self._thread = w, thread
+        return w
+
+    def _drain(self, r) -> None:
+        rest = b""
+        try:
+            while chunk := os.read(r, CHUNK):
+                try:
+                    *lines, rest = (rest + chunk).split(b"\n")
+                    rest = rest[-4096:]
+                    for line in lines:
+                        self._on_line(line)
+                except Exception:
+                    rest = b""
+        finally:
+            os.close(r)
+
+    def __exit__(self, *exc):
+        if self._w is not None:
+            os.close(self._w)
+            # BRIEFLY. The end of the output comes when every holder of the pipe is gone, and a mux killed at its wall
+            # can leave an ffmpeg or a Deno holding it.
+            self._thread.join(0.5)
+
+
+def _probe_cpu_us() -> int:
+    """A fixed loop, in microseconds: about 7000 on an idle 2023 laptop-class core. The machine's speed at this moment."""
+    started, x = time.perf_counter(), 0
+    for i in range(60_000):
+        x ^= i * 2654435761
+    return int((time.perf_counter() - started) * 1e6)
+
+
+def _probe_disk_us() -> int:
+    """Microseconds per MB read from the image, off the disk and not out of memory. Asks for nothing more after 30 ms.
+
+    ONE READ CAN TAKE FAR LONGER, so this never runs in a mux's way (_MuxReport). In a Preview on 2026-12-26 two first
+    reads in 44 took 0.2 and 0.6 s for 64 KB, where the others were done in a few ms.
+    """
+    # A file of the image's own. `deno` on the PATH is a script here, and what it runs was written after the start (deno.sh).
+    fd = os.open(next(iter(glob.glob("/opt/deno/part.*")), None) or shutil.which("ffmpeg") or "", os.O_RDONLY)
+    try:
+        want = 1 << 20
+        at = random.randrange(0, max(1, os.fstat(fd).st_size - want)) & ~(CHUNK - 1)
+        os.posix_fadvise(fd, at, want, os.POSIX_FADV_DONTNEED)
+        started = time.perf_counter()
+        got = 0
+        while got < want and time.perf_counter() - started < 0.03:
+            piece = len(os.pread(fd, CHUNK, at + got))
+            if not piece:
+                break
+            got += piece
+        return int((time.perf_counter() - started) * 1e6 * want / got)
+    finally:
+        os.close(fd)
+
+
+def _cpu_times() -> dict:
+    """What the kernel has counted so far, in ms: this machine's `busy`, `iowait`, `steal`, and its cgroup's `throttled`."""
+    with open("/proc/stat") as f:
+        user, nice, system, _idle, iowait, irq, softirq, steal = map(int, f.readline().split()[1:9])
+    tick = 1000 / os.sysconf("SC_CLK_TCK")
+    out = {"busy": (user + nice + system + irq + softirq) * tick, "iowait": iowait * tick, "steal": steal * tick}
+    try:
+        with open("/sys/fs/cgroup/cpu.stat") as f:
+            out["throttled"] = next(int(ln.split()[1]) / 1000 for ln in f if ln.startswith("throttled_usec "))
+    except (OSError, StopIteration, ValueError):
+        pass   # no cgroup limit to be throttled by, or none this process can see
+    return out
+
+
+def _cpu_limit() -> int:
+    """How much CPU this container may use, in percent of one: the cgroup's quota, else the number of processors."""
+    try:
+        with open("/sys/fs/cgroup/cpu.max") as f:
+            quota, period = f.read().split()
+        return int(quota) * 100 // int(period)
+    except (OSError, ValueError):
+        return (os.cpu_count() or 0) * 100
+
+
+class _Peer:
+    """One piece of yt-dlp or ffmpeg work, and the most that ran in this container while it did, itself included.
+
+    A METADATA CALL AND THE CLIENT PROBE COUNT TOO: they are a yt-dlp on the same CPU. One `-J` beside a mux took its run
+    from 4.4 s to 6.5 (measured in review, 2026-12-26).
+    """
+    most = 0
+
+
+_peers: list[_Peer] = []
+_peers_lock = threading.Lock()
+
+
+def _enter_peer() -> _Peer:
+    me = _Peer()
+    with _peers_lock:
+        _peers.append(me)
+        for p in _peers:
+            p.most = max(p.most, len(_peers))
+    return me
+
+
+def _leave_peer(me: _Peer) -> None:
+    with _peers_lock:
+        _peers.remove(me)
+
+
+@contextlib.contextmanager
+def _as_peer():
+    me = _enter_peer()
+    try:
+        yield
+    finally:
+        _leave_peer(me)
+
+
+class _MuxReport:
+    """Everything the header says about one YouTube mux. Made before the run's own clock starts, in about 10 ms."""
+
+    def __init__(self, me: _Peer):
+        self.me = me
+        self.once = {}
+        for name, probe in (("cpu", _probe_cpu_us), ("limit", _cpu_limit)):
+            self._ask(name, probe)
+        try:
+            # BESIDE THE RUN and not before it. One that is not back by the end is left out.
+            threading.Thread(target=self._ask, args=("disk", _probe_disk_us), daemon=True).start()
+        except RuntimeError:
+            pass
+        self.before = self._times()
+        self.clock = _PhaseClock()
+
+    def _ask(self, name, probe) -> None:
+        try:
+            self.once[name] = probe()
+        except Exception:
+            pass   # a number that could not be had is left out, and the Worker writes -1
+
+    @staticmethod
+    def _times() -> dict:
+        try:
+            return _cpu_times()
+        except Exception:
+            return {}
+
+    def header(self, stage: dict, size: int = 0) -> str | None:
+        """`name=number` pairs and one location code, and nothing that came from yt-dlp or the request."""
+        try:
+            after = self._times()
+            place = os.environ.get("CLOUDFLARE_LOCATION", "").lower()
+            numbers = {"run": stage["run_ms"], "up": stage["uptime_s"], **self.clock.ms, "bytes": size, **self.once.copy(),
+                       **{k: after[k] - v for k, v in self.before.items() if k in after}, "peers": self.me.most}
+            return ";".join([f"loc={place if _LOCATION.fullmatch(place) else 'none'}",
+                             *(f"{k}={int(v)}" for k, v in numbers.items())])
+        except Exception:
+            return None
+
+
+def _report_for(page, me: _Peer) -> _MuxReport | None:
+    """A report for a YouTube page, and None for any other source or when one cannot be made."""
+    try:
+        host = urlsplit(page).hostname or "" if isinstance(page, str) else ""
+        return _MuxReport(me) if host == "youtu.be" or f".{host}".endswith(".youtube.com") else None
+    except Exception:
+        return None
+
+
+def _mux_page(page: str, out: str, jar=None, clock: _PhaseClock | None = None) -> None:
     # `--` ends option parsing so the (validated) url can never be read as a flag. yt-dlp shells out
     # to the ffmpeg in the image for the merge; it fetches media urls the site returns, which is why
     # the WORKER only ever hands this a page on an allowlisted site.
@@ -583,13 +840,22 @@ def _mux_page(page: str, out: str, jar=None) -> None:
     # which the negative index silently could.
     if jar is not None:
         cmd[1:1] = jar.args()
+    # `--quiet` prints nothing, and the clock needs the lines. They go to stdout, so stderr is still only the errors.
+    # YouTube only: everybody else's argv is the one they always had.
+    if clock is not None:
+        cmd[cmd.index("--quiet")] = "--no-progress"
     # MUX_PAGE_TIMEOUT, NOT PROC_TIMEOUT + 60. This one call downloads the whole video before it can
     # write a byte, so its wall scales with the source; the other two subprocesses do not, and one of
     # them is what src/muxpolicy.ts's tracks alarm is timed against. See MUX_PAGE_TIMEOUT's own note.
     # stderr is CAPTURED for the 502's `detail` (see _error_detail); `--quiet --no-warnings` above keep
     # it to the ERROR lines, so this is a few hundred bytes, not a progress log.
-    subprocess.run(cmd, check=True, timeout=MUX_PAGE_TIMEOUT, stdin=subprocess.DEVNULL,
-                   stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+    try:
+        with _Screen(clock.line) if clock is not None else contextlib.nullcontext(subprocess.DEVNULL) as screen:
+            subprocess.run(cmd, check=True, timeout=MUX_PAGE_TIMEOUT, stdin=subprocess.DEVNULL,
+                           stdout=screen, stderr=subprocess.PIPE)
+    finally:
+        if clock is not None:
+            clock.stop()   # after the last line has been read
 
 
 # A MUX RESULT HAS TO BE A WHOLE FILE, NOT MERELY A NON-EMPTY ONE.
@@ -876,7 +1142,7 @@ def _meta_page(page: str, jar=None) -> dict:
     # and caption available (measured 2026-07-25: uploader 'PhillyBanana ', description 'Are you
     # "Disturbed"', against a title of '3.9K reactions · 292 shares | Are you "Disturbed" | PhillyBanana').
     # CHANGING THIS DICT REQUIRES BUMPING BOTH GENERATIONS in src/worker.ts. RESOLVER_GENERATION,
-    # because pooled instances keep running the image they booted with until sleepAfter, so otherwise
+    # because a pooled instance keeps running the image it booted with until it sleeps or is replaced, so otherwise
     # the new fields just stay undefined. And META_GENERATION, because records already persisted in the
     # OLD shape are read back for up to 30 days. They were one string until 2026-08-29 and the reason
     # given here only ever covered the first of the two.
@@ -1256,6 +1522,9 @@ def _probe_clients():
         # old image looks from outside exactly like a jar that cannot play: both leave the age note on
         # the card. The value names the field, so a later check can say so without a new key.
         "metaGate": "format_selected",
+        # THE SHAPE MARKER for the phase clock (_MuxReport). Its presence says a YouTube mux on this instance answers
+        # with the header it names, which is what the Worker's `phase_times` rows are made of.
+        "muxPhases": "x-mux-phases",
         "ms": int((time.monotonic() - started) * 1000),
         "serving": [r["client"] for r in rows if r["gvs"] == "ok"],
         "clients": rows,
@@ -1282,20 +1551,104 @@ def _ffmpeg_version():
         return "unknown"
 
 
+# LEAVING: WHEN IDLE, AND WHEN ASKED (2026-12-26). Until that day no container ever slept, whatever `sleepAfter` in
+# src/container.ts said. One ran from 12-17 to 12-23 through hours with nothing to do. There were two reasons:
+#
+#   - `sleepAfter` only sends SIGTERM (@cloudflare/containers 0.3.7, Container.stop), and this process is process 1 of
+#     its container. The kernel gives process 1 no signal it has no handler for, and Python installs none for SIGTERM.
+#   - the library sends it only when it counts no request as running, and a request that is cut stays counted: the code
+#     that would count it out is cut with it. Seen in a Preview with the first reason fixed: three of the four objects
+#     slept, and the one that had had a request cancelled stayed up. A mux still running 30 s after its card is cut.
+#
+# SO THIS PROCESS KEEPS THE TIME ITSELF. It is the one place that knows whether anything is running. IDLE_EXIT_S after
+# the last work ended it leaves, and SIGTERM, which is also how a rollout begins, only shortens that to DRAIN_QUIET_S.
+#
+# NEVER WITH WORK RUNNING, a six-minute mux included, and NOTHING IS REFUSED ON THE WAY OUT. A Durable Object has one
+# container, so work turned away here would have nowhere else to go until this process is gone. A rollout allows 15
+# minutes (developers.cloudflare.com/containers/configuration/rollouts) and a page mux takes MUX_PAGE_TIMEOUT at most.
+#
+# NOT THE MOMENT THE LAST WORK ENDS, because write() returns when the kernel has the bytes, and the machine they are in
+# goes with this process.
+IDLE_EXIT_S = float(os.environ.get("IDLE_EXIT_S", "0"))   # 0: never, for whoever runs this beside something else
+DRAIN_QUIET_S = 2.0
+
+
+class _Work:
+    """How many requests are being answered, and a way to wait for none."""
+
+    def __init__(self):
+        self._changed = threading.Condition()
+        self._running = self._ended = 0
+
+    def __enter__(self):
+        with self._changed:
+            self._running += 1
+
+    def __exit__(self, *exc):
+        with self._changed:
+            self._running -= 1
+            self._ended += 1
+            self._changed.notify_all()
+
+    def wait_quiet(self, seconds: float) -> None:
+        """Returns once nothing has run, and nothing has ended, for `seconds`."""
+        with self._changed:
+            while True:
+                ended = self._ended
+                self._changed.wait(seconds)
+                # Not by what wait() returns: that is a timeout too when a request ends in the moment it runs out.
+                if not self._running and self._ended == ended:
+                    return
+
+
+_work = _Work()
+
+
+def _leave_after(seconds: float) -> None:
+    """Ends the process once nothing has run for `seconds`. In a thread: this one accepts requests, and runs handlers."""
+    def leave():
+        _work.wait_quiet(seconds)
+        os._exit(0)
+    threading.Thread(target=leave, daemon=True).start()
+
+
 class Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
+    # For one read or write on the socket, not for a request: a reader that stops reading without hanging up would
+    # otherwise hold its thread, and this process, for ever.
+    timeout = 120
+    _begun = False   # whether this request's answer has begun
+
+    def parse_request(self):
+        ok = super().parse_request()
+        self._begun = False   # one connection carries several, and a "100 Continue" is no answer
+        return ok
+
+    def end_headers(self):
+        self._begun = True
+        super().end_headers()
 
     def log_message(self, format, *args):  # no request logging (privacy: no urls in logs)
         pass
 
-    def _json_error(self, code: int, msg: str, detail: str = "", stage: dict | None = None) -> None:
+    def _json_error(self, code: int, msg: str, detail: str = "", stage: dict | None = None,
+                    phases: str | None = None) -> None:
         # `error` stays FIRST and unchanged: the Worker classifies on it (muxOutcomeOf). `detail` is
         # only ever _error_detail's url-free line, and is left out when there is none. `stage` is the
         # mux path's timing (run_ms, uptime_s, variant): numbers and a fixed word, never a url.
+        if self._begun:
+            # The reader stopped reading, or hung up, in the middle of the video. An error sent now would block for
+            # another `timeout`, and a reader that goes on would take it for the rest of the bytes.
+            self.close_connection = True
+            return
         body = json.dumps({"error": msg, **({"detail": detail} if detail else {}), **(stage or {})}).encode()
         self.send_response(code)
         self.send_header("content-type", "application/json")
         self.send_header("content-length", str(len(body)))
+        if phases:
+            # IN A HEADER, NEVER IN THIS BODY: the Worker reads 512 characters of it, and a longer one no longer
+            # parses, which loses the reason a mux failed and with it the second try after a bot check.
+            self.send_header("x-mux-phases", phases)
         self.end_headers()
         self.wfile.write(body)
 
@@ -1310,6 +1663,10 @@ class Handler(BaseHTTPRequestHandler):
             self._json_error(404, "not found")
 
     def do_POST(self):
+        with _work:
+            self._answer()
+
+    def _answer(self):
         if self.path != "/resolve":
             return self._json_error(404, "not found")
         if RESOLVER_SECRET and self.headers.get("x-resolver-secret") != RESOLVER_SECRET:
@@ -1384,7 +1741,8 @@ class Handler(BaseHTTPRequestHandler):
             return
 
         if req.get("probe") is True:
-            body = json.dumps(_probe_clients()).encode()
+            with _as_peer():
+                body = json.dumps(_probe_clients()).encode()
             self.send_response(200)
             self.send_header("content-type", "application/json")
             self.send_header("content-length", str(len(body)))
@@ -1402,7 +1760,7 @@ class Handler(BaseHTTPRequestHandler):
         # Metadata-only mode: {page, meta: true} -> yt-dlp -J, return {title, thumbnail} JSON. No temp file.
         if isinstance(page, str) and page and req.get("meta") is True:
             try:
-                with _CookieJar(cookies) as jar:
+                with _as_peer(), _CookieJar(cookies) as jar:
                     body = json.dumps(_meta_page(page, jar)).encode()
                 self.send_response(200)
                 self.send_header("content-type", "application/json")
@@ -1424,6 +1782,8 @@ class Handler(BaseHTTPRequestHandler):
         # THE MUX'S OWN CLOCK. The Worker times the whole fetch; the gap between that and run_ms is
         # boot, queueing and transfer, which is the split the 8-15 s cold muxes of 2026-11-24 needed.
         info = {"variant": "page"}
+        me = _enter_peer()
+        report = _report_for(page, me)
         run_started = time.monotonic()
         def stage() -> dict:
             return {"run_ms": int((time.monotonic() - run_started) * 1000), "uptime_s": _uptime_s(),
@@ -1431,7 +1791,7 @@ class Handler(BaseHTTPRequestHandler):
         try:
             if isinstance(page, str) and page:
                 with _CookieJar(cookies) as jar:
-                    _mux_page(page, out, jar)
+                    _mux_page(page, out, jar, report.clock if report else None)
             elif isinstance(video, str) and video:
                 _mux_tracks(video, req.get("audio") if isinstance(req.get("audio"), str) else None, out, info)
             else:
@@ -1464,6 +1824,9 @@ class Handler(BaseHTTPRequestHandler):
             self.send_header("x-mux-run-ms", str(st["run_ms"]))
             self.send_header("x-mux-uptime-s", str(st["uptime_s"]))
             self.send_header("x-mux-variant", st["variant"])
+            phases = report.header(st, size) if report else None
+            if phases:
+                self.send_header("x-mux-phases", phases)
             self.end_headers()
             with open(out, "rb") as f:
                 while True:
@@ -1484,16 +1847,25 @@ class Handler(BaseHTTPRequestHandler):
             # nor served. Either way it means "ffmpeg or yt-dlp exited non-zero", which includes OUR
             # ffmpeg refusing an input: every 2024-05..2025-11 Reddit video with audio landed here
             # until REDDIT_HLS_HOST above.
-            self._json_error(502, "mux failed", _error_detail(e.stderr), stage())
+            st = stage()
+            self._json_error(502, "mux failed", _error_detail(e.stderr), st, report.header(st) if report else None)
         except Exception:
             self._json_error(500, "internal error")
         finally:
+            _leave_peer(me)
             try:
                 os.remove(out)
             except OSError:
                 pass
 
 
-if __name__ == "__main__":
+def _serve() -> None:
+    signal.signal(signal.SIGTERM, lambda *_: _leave_after(DRAIN_QUIET_S))
+    if IDLE_EXIT_S > 0:
+        _leave_after(IDLE_EXIT_S)
     port = int(os.environ.get("PORT", "8080"))
     ThreadingHTTPServer(("0.0.0.0", port), Handler).serve_forever()
+
+
+if __name__ == "__main__":
+    _serve()

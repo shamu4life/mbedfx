@@ -206,29 +206,37 @@ Then:
    and it carries the mbedfx.app wordmark ([The front page's link preview](#the-front-pages-link-preview)).
 
 `RESOLVER_SECRET` does nothing on Cloudflare today. The Worker sends it, but `MediaResolver` in
-`src/container.ts` passes the container no environment, so the container never checks it. Only the
+`src/container.ts` doesn't pass it on, so the container never checks it. Only the
 Durable Object binding reaches that container. `container/README.md`, "Deploying it", has the detail.
 
 ### What it costs
 
 Cloudflare bills a container instance for the wall-clock time it is awake, idle included, and bills
-memory and disk on their provisioned size. `src/container.ts` puts one to sleep after 5 minutes
-without a request. The Worker spreads its container calls over 4 pooled instances
+memory and disk on their provisioned size. An instance sleeps after 5 minutes with nothing to do
+(`IDLE_S` in `src/container.ts`). The Worker spreads its container calls over 4 pooled instances
 (`RESOLVER_SLOTS`), so four awake around the clock is the ceiling to plan for. `wrangler.jsonc`
-models that at about $166 a month on `standard-2` and $29 on `basic`, on top of Workers Paid. A quiet
-instance costs a fraction of that, but the half-hourly check can wake a container too.
+models that at about $166 a month on `standard-2` and $29 on `basic`, on top of Workers Paid.
 
-For scale, mbedfx.app's own container bill for 2026-07-27 to 2026-08-26, read on 2026-08-16 with 21
-of the 31 days in, was $21.63: $21.23 of uptime and $0.41 of work. That cycle ran on `basic` (1/4
-vCPU, 1 GiB, 4 GB) with a 10-minute sleep timer, before production moved to `standard-2` on
-2026-08-28. On `standard-2`, which provisions 6 GiB and 12 GB, the same hours cost several times as
-much. The measurement and the reasoning for 5 minutes are the comment on `sleepAfter` in
-`src/container.ts`.
+mbedfx.app paid close to that ceiling until 2026-12-26, because no container could sleep: 94
+container-hours a day, or about $163 a month on `standard-2`, for about five minutes of CPU a day. The
+same requests with sleeping containers come to 17 hours a day and about $30 a month. That is a replay of
+27 days of requests, not a bill. About 12 of the 17 hours are the half-hourly check, which usually wakes
+three containers, so a quiet instance pays for that too. The comment on `sleepAfter` in
+`src/container.ts` has the cost of other idle times.
 
 `basic` is cheaper and slower. The measured YouTube extract is 14.1 s on `basic`, 9.1 s on
 `standard-1` and 5.7 s on `standard-2`, and a slower extract makes a first paste more likely to miss
 Discord's window and show the cover still. Nothing faster than one vCPU helps
 ([Size the host](#size-the-host)).
+
+### Where the containers run
+
+Cloudflare starts a container wherever it has room, and one that slept can wake up somewhere else.
+TikTok gives a container in Europe no video address, so some TikTok videos get a plainer card in
+Discord. mbedfx.app keeps its containers in North America for that reason. To do the same, add
+`"constraints": { "regions": ["ENAM", "WNAM"] }` to the container entry in `wrangler.jsonc`.
+[Cloudflare's placement page](https://developers.cloudflare.com/containers/concepts/placement/) lists
+the other regions.
 
 ---
 
@@ -559,8 +567,9 @@ disagrees.
 | `PROC_TIMEOUT` | `120` s | The wall clock per subprocess, except the `{page}` mux |
 | `MUX_PAGE_TIMEOUT` | `360` s | The wall clock for a `{page}` mux, which downloads the whole video |
 | `PROBE_TIMEOUT` | `45` s | Per player client, read only by the `/_clients` probe |
+| `IDLE_EXIT_S` | `0`, meaning never | The process exits after this many seconds with nothing to do. Leave it unset unless something starts the container again on the next request, as Cloudflare does |
 
-On Cloudflare none of these can be set: the container gets no environment from the Worker. Under
+On Cloudflare only `IDLE_EXIT_S` is set, from `IDLE_S` in `src/container.ts`. Under
 compose only `RESOLVER_SECRET` is passed ([What compose passes through](#what-compose-passes-through)).
 
 `MUX_PAGE_TIMEOUT` is the one most worth setting deliberately. It was `PROC_TIMEOUT + 60` (180 s)
@@ -862,8 +871,8 @@ The resolver's responses:
 | | |
 |---|---|
 | `200 video/mp4` | the result file, streamed. Where ffmpeg writes it (a `{video}` tracks mux, a yt-dlp merge, the HLS fixup) it is a remux, never a transcode: `-c copy -movflags +faststart`. A single-format `{page}` download is the site's own file written verbatim, so not necessarily faststart. An ISO-BMFF result is sent only once its top-level boxes all walk as whole and an mdat carries data, else `502 incomplete result`; that catches a file cut off inside a box, not a short input ffmpeg rewrote into whole boxes. WebM, FLV and MPEG-TS are passed through unjudged |
-| `200 application/json` | meta mode, a passthrough of `yt-dlp -J`; or probe mode, `{video, ytdlp, ffmpeg, hlsExtensionPicky, muxCheck, metaGate, ms, serving, clients, tiktok, hls}`. `GET /_clients` on the Worker wraps that in an `ok` |
-| `4xx/5xx application/json` | `{"error": "..."}`, plus a `detail` line and `run_ms`, `uptime_s`, `variant` on a `502` mux failed. A `200` mux carries the same three as `x-mux-run-ms`, `x-mux-uptime-s` and `x-mux-variant` headers. `400` bad json / `need 'page' or 'video'` / invalid source; `401` unauthorized; `404` not found; `502` mux failed, meta failed, empty or oversized result, incomplete result; `504` mux timed out, meta timed out; `500` internal error |
+| `200 application/json` | meta mode, a passthrough of `yt-dlp -J`; or probe mode, `{video, ytdlp, ffmpeg, hlsExtensionPicky, muxCheck, metaGate, muxPhases, ms, serving, clients, tiktok, hls}`. `GET /_clients` on the Worker wraps that in an `ok` |
+| `4xx/5xx application/json` | `{"error": "..."}`, plus a `detail` line and `run_ms`, `uptime_s`, `variant` on a `502` mux failed. A `200` mux carries the same three as `x-mux-run-ms`, `x-mux-uptime-s` and `x-mux-variant` headers. A YouTube mux adds `x-mux-phases` on both, `name=number` pairs for the `phase_times` counter (`docs/METRICS.md`); an image without it is fine. `400` bad json / `need 'page' or 'video'` / invalid source; `401` unauthorized; `404` not found; `502` mux failed, meta failed, empty or oversized result, incomplete result; `504` mux timed out, meta timed out; `500` internal error |
 | `GET /health` | `200 ok` |
 
 A failed mux's stderr can carry the source URL, so it is never passed through. The container keeps
@@ -872,8 +881,8 @@ The Worker strips URLs again and writes it only to its log.
 
 The resolver's environment variables aren't in one block. `MAX_SECONDS`, `MAX_BYTES` and
 `PROC_TIMEOUT` sit at the top of `container/server.py`, `MUX_PAGE_TIMEOUT` under the note that argues
-it, `RESOLVER_SECRET` further down among the module constants and `PROBE_TIMEOUT` beside the client
-probe, and `PORT` is read once in the entry point. [The resolver](#the-resolver) has the defaults. The
+it, `RESOLVER_SECRET` further down among the module constants, `PROBE_TIMEOUT` beside the client
+probe and `IDLE_EXIT_S` under "LEAVING", and `PORT` is read once in the entry point. [The resolver](#the-resolver) has the defaults. The
 README has carried stale values for one pair before: `MAX_SECONDS` and `MAX_BYTES`, which were raised
 together on 2026-08-03.
 

@@ -52,7 +52,7 @@ plays inline.
 | `public/index.html` | the converter page |
 | `docs/API.md` | the published `/_api/v1` contract. Read it before changing anything it names |
 | `src/index.ts` | the deploy entry: the fetch handler plus the three Durable Object exports |
-| `src/container.ts` | `MediaResolver`, the container's Durable Object, and the only importer of `@cloudflare/containers`. It sets no `envVars`, so `RESOLVER_SECRET` never reaches the container on Cloudflare |
+| `src/container.ts` | `MediaResolver`, the container's Durable Object, and the only importer of `@cloudflare/containers`. It passes only `IDLE_EXIT_S`, so `RESOLVER_SECRET` never reaches the container on Cloudflare |
 | `src/instance.ts` | what a deployment calls itself: the one `PUBLIC_ORIGIN` parser, `SITE_NAME`, the Reddit and archive user agents |
 | `src/sitepage.ts` | the config block the Worker writes into the converter page as it serves it |
 | `src/netguard.ts`, `src/platforms/fedihost.ts` | the private-address guard, and the own-host list the fediverse fetchers refuse (additive only) |
@@ -90,12 +90,13 @@ plays inline.
   to force pooled container instances onto a new image. `RESOLVER_GENERATION` does that by naming
   the Durable Objects, which makes it the lever that ends a bad-image outage: it was spent for
   exactly that on 2026-08-28 with every record perfectly fine, because a pooled instance keeps
-  running the image it booted with until it idles out, `sleepAfter` is five minutes that ANY request
-  resets, and under live traffic the broken instances were being held open by the very requests they
-  were failing. Bump it in a deploy AFTER the image change, not with it: the Worker goes live
-  about two minutes before the container rollout finishes (measured 2026-11-30, g18 -> g19 in
-  `src/worker.ts`), and an instance that boots under the new name in that window keeps the old
-  image. The last two were one string until 2026-08-29; splitting them made
+  running the image it booted with until it sleeps or is replaced. Until 2026-12-26 none ever slept:
+  `server.py` ignored the SIGTERM that `sleepAfter` sends, so no amount of quiet cleared them. One
+  now exits 300 s after its last work (`IDLE_S` in `src/container.ts`), but under live traffic the
+  requests it is failing still keep it awake. Bump it in a deploy AFTER the image change, not with
+  it: the Worker goes live about two minutes before the container rollout finishes (measured
+  2026-11-30, g18 -> g19 in `src/worker.ts`), and an instance that boots under the new name in that
+  window keeps the old image. The last two were one string until 2026-08-29; splitting them made
   UNDER-invalidation possible for the first time, and that is the worse direction, so when it is
   unclear, bump `META_GENERATION`.
 - And a TTL has to match how long the answer stays true, not how long it is convenient to keep.

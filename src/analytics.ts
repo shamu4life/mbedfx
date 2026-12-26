@@ -136,6 +136,9 @@ export type Outcome2 =
   // no card ever says which url it names. `tt_twohop` climbing while `tt_onehop` sits at zero is the
   // one signal that would have said so on day one.
   | 'tt_onehop' | 'tt_twohop'
+  // A request whose container went away under it and that worked when it was asked again (src/container.ts). Platform
+  // and client are `none`: the container's object knows neither.
+  | 'container_again'
   // WHICH PATH DISCORD FETCHES A STATUS FROM, counted from the /_wait experiment documents only
   // (platform `none`). The activity link advertises `/users/{handle}/statuses/{id}`; this codebase
   // has asserted since Phase 1 that Discord ignores it and calls `/api/v1/statuses/{id}`, and
@@ -453,6 +456,8 @@ export type Outcome2 =
    * published average (card_degraded's warning above). docs/METRICS.md has the column layout.
    */
   | 'stage_times'
+  /** WHERE A YOUTUBE MUX'S TIME WENT, phase by phase (2026-12-26), beside its `stage_times` row. See countPhases. */
+  | 'phase_times'
   /**
    * THE PROMISE FUNNEL (1.15.0) — the four rows that say, without a paste, whether a cold YouTube
    * paste is getting the native player. None is `mux_`-prefixed, for card_degraded's reason.
@@ -765,6 +770,13 @@ export interface Env {
 export type TranslateSeam = 'head' | 'activity' | 'card'
 
 /**
+ * HOW THE CONTAINER ANSWERED FOR A TIKTOK'S ADDRESS, beside `tt_onehop` and `tt_twohop`. `late` is the one to watch now
+ * that containers sleep: no answer in AWEME_VIA_CONTAINER_MS. `refused`: TikTok answered without an address we use.
+ * `neterr`: the container could not reach TikTok. `down`: the container call failed. Empty when it wasn't asked.
+ */
+export type HopNote = 'found' | 'refused' | 'neterr' | 'late' | 'down'
+
+/**
  * Counters only. No URLs, no post IDs, no IPs, no verbatim user agents.
  *
  * The historically demonstrated way a fixer dies is not lawyers — it is logging.
@@ -784,12 +796,12 @@ export type TranslateSeam = 'head' | 'activity' | 'card'
  */
 export function count(
   env: Env, platform: Platform | 'none', outcome: Outcome2, client: ClientClass, double2?: number,
-  mark?: ProbeMark | TranslateSeam,
+  mark?: ProbeMark | TranslateSeam | HopNote,
 ): void {
   // double2 is optional and documented per outcome (docs/METRICS.md): a duration on card_promised,
   // a join code or a wait on the video_* rows. Every other caller leaves it unset.
   // `mark` is blob4: the account-pool probe's own reads (POOL_PROBE_MARK, src/poolprobe.ts) and the
-  // translate rows (TranslateSeam). No outcome is written with both.
+  // translate rows (TranslateSeam), and a TikTok's hop count (HopNote). No outcome is written with two.
   env.AE?.writeDataPoint({
     blobs: mark ? [platform, outcome, client, mark] : [platform, outcome, client],
     doubles: double2 === undefined ? [1] : [1, double2],
@@ -824,6 +836,11 @@ export type MuxOutcome = Extract<Outcome2, `mux_${string}`>
  */
 export function countRelay(env: Env, outcome: 'relay_ok' | 'relay_fallback'): void {
   env.AE?.writeDataPoint({ blobs: ['rd', outcome, 'none'], doubles: [1] })
+}
+
+/** A second try after a lost container that worked. See `container_again` above. */
+export function countContainerAgain(env: Env): void {
+  env.AE?.writeDataPoint({ blobs: ['none', 'container_again', 'none'], doubles: [1] })
 }
 
 export function countMux(env: Env, platform: Platform | 'none', outcome: MuxOutcome, ms: number): void {
@@ -873,6 +890,41 @@ export function countStage(env: Env, platform: Platform | 'none', s: MuxStage): 
       ...(s.yt ? [s.yt.turn, s.yt.why] : []),
     ],
     doubles: [1, n(s.fetchMs), n(s.runMs), n(s.r2Ms), n(s.uptimeS), ...(s.lagMs === undefined ? [] : [n(s.lagMs)])],
+  })
+}
+
+/**
+ * THE NUMBERS IN THE CONTAINER'S `x-mux-phases` HEADER, in the order they take in the row, double2 on
+ * (container/server.py, _MuxReport.header; docs/METRICS.md says what each is). NEW ONES GO AT THE END: a column that
+ * moves changes what every stored row means. Two are left of the twenty Analytics Engine takes.
+ */
+export const PHASE_NUMBERS = [
+  'run', 'up', 'start', 'api', 'js', 'wait', 'dl', 'join', 'bytes',
+  'cpu', 'disk', 'busy', 'iowait', 'steal', 'throttled', 'limit', 'peers',
+] as const
+
+/**
+ * ONE YOUTUBE CONTAINER ATTEMPT, BY PHASE. A row of its own and not more columns on `stage_times`, whose queries and
+ * averages stay what they are. blobs: platform, 'phase_times', 'none', slot (`s0` to `s3`), result, location, turn,
+ * why. doubles: 1, then PHASE_NUMBERS, -1 for a number the container did not have.
+ *
+ * NO HEADER, OR ONE WITHOUT A RUN TIME, IS NO ROW: an older image, or one that could not keep the clock. What is
+ * taken from it is whole numbers under known names and a location that looks like one, so nothing else it might
+ * say can reach the dataset.
+ */
+export function countPhases(
+  env: Env, platform: Platform | 'none', header: string | null, slot: number, result: 'ok' | 'fail', yt: NonNullable<MuxStage['yt']>,
+): void {
+  const said = new Map((header ?? '').split(';').map((pair): [string, string] => {
+    const [name = '', value = ''] = pair.split('=', 2)
+    return [name, value]
+  }))
+  const numbers = PHASE_NUMBERS.map(name => (/^\d{1,12}$/.test(said.get(name) ?? '') ? Number(said.get(name)) : -1))
+  if (numbers[0] < 0) return
+  const loc = said.get('loc') ?? ''
+  env.AE?.writeDataPoint({
+    blobs: [platform, 'phase_times', 'none', `s${slot}`, result, /^[a-z]{3}\d{0,3}$/.test(loc) ? loc : 'none', yt.turn, yt.why],
+    doubles: [1, ...numbers],
   })
 }
 

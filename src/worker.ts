@@ -13,7 +13,7 @@ import { clampText, statParts } from './render/text.ts'
 import { proxyableVideoUrl, serveDirectVideo } from './mediaproxy.ts'
 import { PIN_ID, parseRefKey, refKey } from './refkey.ts'
 import {
-  count, countWait, countMux, countStage, type Env, type GateReason, type MuxOutcome, type MuxStage, type Outcome2,
+  count, countWait, countMux, countPhases, countStage, type Env, type GateReason, type HopNote, type MuxOutcome, type MuxStage, type Outcome2,
   type TranslateSeam,
 } from './analytics.ts'
 import {
@@ -862,7 +862,8 @@ export async function liveFetchPost(
        */
       const post = normalizeTikTok(got.html, ref)
       if (post) {
-        const resolved = await withResolvedVideo(post, awemeViaContainer(env, ref))
+        const hop: { note?: HopNote } = {}
+        const resolved = await withResolvedVideo(post, awemeViaContainer(env, ref, hop))
         /**
          * COUNT WHICH URL WE ACTUALLY SHIPPED, because the degrade above is silent by design and
          * that is how it went unnoticed for three weeks. See Outcome2's tt_onehop/tt_twohop.
@@ -876,7 +877,7 @@ export async function liveFetchPost(
           ? resolved.media.find(m => m?.kind === 'video' && typeof m.url === 'string')
           : undefined
         if (shipped) {
-          count(env, 'tt', String(shipped.url).includes(AWEME_PLAY) ? 'tt_twohop' : 'tt_onehop', client)
+          count(env, 'tt', String(shipped.url).includes(AWEME_PLAY) ? 'tt_twohop' : 'tt_onehop', client, undefined, hop.note)
         }
         return resolved
       }
@@ -2289,9 +2290,9 @@ async function serveMuxed(
  *
  * THE DEFECT (found 2026-07-24, and the biggest cause of "the video doesn't play"): both call sites used
  * a per-item instance name (`mux/{ref}/{i}`, `meta/{ref}`), so EVERY distinct video woke its own container
- * instance. wrangler caps that (`max_instances`) and an instance lingered ~10min (`sleepAfter` was 10m then; it
- * is 5m now, for reasons of cost argued at the field itself), so after a
- * handful of different videos in ten minutes EVERY mux failed with "Maximum number of running container
+ * instance. wrangler caps that (`max_instances`) and an instance stayed (it was read as ~10min, `sleepAfter` then;
+ * in fact none slept before 2026-12-26, see src/container.ts), so after a
+ * handful of different videos EVERY mux failed with "Maximum number of running container
  * instances exceeded" — which the route then degraded, silently, into a video-less card. The per-item name
  * bought nothing: `container/server.py` is a ThreadingHTTPServer, so ONE instance serves many muxes
  * concurrently, and "mux at most once" is enforced by the R2 head check, not by instance identity.
@@ -2315,8 +2316,8 @@ const RESOLVER_SLOTS = 4
  * jobs; the split happened after g13, and this log is what both of them inherit.
  *
  * WHY THE STRING EXISTS AT ALL. Pooling gave instances STABLE names, and a container instance keeps
- * running the image it started with until it idles out (`sleepAfter`) — so with steady traffic a
- * redeploy never takes effect: the 20-min duration cap shipped and every mux kept enforcing the old
+ * running the image it started with until it sleeps (`sleepAfter`) or a rollout replaces it — and until 2026-12-26
+ * none ever slept (src/container.ts), so a redeploy could go without effect: the 20-min duration cap shipped and every mux kept enforcing the old
  * 10-min one, because the four pooled instances were still the previous build. (The per-key naming this
  * replaced hid the problem — a new video meant a new name meant a new instance on the new image.)
  * Changing the string changes the instance names, which forces the new image in immediately. It was
@@ -2368,7 +2369,7 @@ const RESOLVER_SLOTS = 4
  *   also the meta-cache generation, the bump additionally discards every pre-g5 R2 record.
  */
 // g6 (2026-07-30): _meta_page gained `age_limit` and --ignore-no-formats-error. A pooled instance
-// keeps running the image it booted with until sleepAfter, so without this bump the new field
+// keeps running the image it booted with until it sleeps or is replaced, so without this bump the new field
 // stays undefined and age-gated videos keep rendering 1 January 1970 with no explanation.
 // g6 -> g7, 2026-08-01. NOT because the container's dict changed — it did not; `description` has been
 // in _meta_page all along — but because the STORED RECORD SHAPE did. ytMetaValid correctly does not
@@ -2477,11 +2478,13 @@ const RESOLVER_SLOTS = 4
 // live traffic the seven broken instances were being kept alive by the very requests they were
 // failing. Six minutes of deliberate quiet did not clear it; `/_media/` still answered 503 and the
 // probe still answered 501, on an image that had been correct for ten minutes.
+// CORRECTED 2026-12-26: it was not the traffic. No amount of quiet could have cleared it, because `sleepAfter` only
+// sends SIGTERM and server.py, as process 1, never received one (container/server.py, LEAVING).
 //
 // THE COST IS PAID TO END AN OUTAGE RATHER THAN TO AVOID A WRONG RECORD, which is a use this constant
 // has not been put to before and is worth naming so the next reader does not think the records were
-// suspect. If this recurs, the cheaper permanent answer is a shorter `sleepAfter` (see
-// src/container.ts, which already argues 3m is available), not another bump.
+// suspect. (This ended by calling a shorter `sleepAfter` the cheaper permanent answer. It would have changed
+// nothing, for the reason above.)
 //
 // (no bump, 2026-11-24): META_GENERATION stays g13 although resolveFacebookMeta now stores a date it
 // used to drop. It falls back to `upload_date` when `timestamp` is missing (issue #49). The test at the
@@ -2536,9 +2539,10 @@ const RESOLVER_SLOTS = 4
  * 1.12.2's code. Not a response cache: a cache-busted request took 19s and did the real work.
  *
  * SEVEN MINUTES OF DELIBERATE QUIET DID NOT CLEAR IT, which is the same result the 2026-08-28 note
- * records for six. Take that pairing as the standing lesson rather than a coincidence: idling is not
- * a reliable way to cycle these instances, the platform's own instance census reports the DESIRED
- * image rather than the running one, and this constant is the only lever measured to work.
+ * records for six. The pairing was no coincidence, and its cause was found on 2026-12-26: the container ignored
+ * SIGTERM, which is all that `sleepAfter` sends, so idling could never cycle an instance. It does now. The other
+ * half still stands: the platform's own instance census reports the DESIRED image rather than the running one, and
+ * this constant is the lever that does not depend on either.
  *
  * THE MARKER FIELD IS THE PART WORTH COPYING. Without `hdrs` the stale image was indistinguishable
  * from a platform gate — the probe's `fetch: http-403` reads exactly like the `*-webapp-prime` cookie
@@ -2600,8 +2604,8 @@ const RESOLVER_SLOTS = 4
  * g19 -> g20, 2026-12-23, IN A SECOND DEPLOY, AFTER THE ROLLOUT FINISHED, the order the note above asks
  * for. #177 moved yt-dlp from 2026.11.23 to 2026.12.12 with no bump. The rollout to version 208 started
  * at 18:22:44 UTC and read `completed`, last updated 18:25:00. `/_clients` still answered
- * `ytdlp: 2026.11.23` at 18:27:30: an instance that booted on version 207 and was kept awake. So a
- * finished rollout does not move a running instance, and an image change needs this bump even when the
+ * `ytdlp: 2026.11.23` at 18:27:30: an instance that booted on version 207 and had not slept, as none could
+ * until 2026-12-26. So a finished rollout did not move a running instance, and an image change needs this bump even when the
  * change is only a pin. This deploy changes nothing in container/. The marker is `ytdlp` in `/_clients`.
  * Every record is fine. Give-up marks written under g19 are retired with it.
  */
@@ -2654,19 +2658,26 @@ export const META_GENERATION = 'g13'
  * attacker-influenced, the container is a separate program that can change independently, and the
  * value goes on to become og:video — so the rule that produced today's url is applied to tomorrow's
  * too, in the file that ships it.
+ *
+ * BOUNDED SINCE 2026-12-26, when containers began to sleep. The head waits for this, a container that has to be woken
+ * first takes 1.5 s longer, and one that will not start holds the library for half a minute. Past the bound the
+ * card keeps the two-hop url, and the container is awake for the next one.
  */
-function awemeViaContainer(env: Env, ref: PostRef): AwemeResolver | undefined {
+const AWEME_VIA_CONTAINER_MS = 3000
+function awemeViaContainer(env: Env, ref: PostRef, hop: { note?: HopNote }): AwemeResolver | undefined {
   const resolver = env.MEDIA_RESOLVER
   if (!resolver) return undefined
-  return async (url: string) => {
+  const ask = async (url: string): Promise<string | null> => {
+    hop.note = 'late'   // until something answers
     try {
       const headers: Record<string, string> = { 'content-type': 'application/json' }
       if (env.RESOLVER_SECRET) headers['x-resolver-secret'] = env.RESOLVER_SECRET
       const r = await resolverStub(resolver, refKey(ref)).fetch('http://media-resolver/resolve', {
         method: 'POST', body: JSON.stringify({ redirect: url, ua: TIKTOK_UA }), headers,
       })
-      if (!r.ok) return null
+      if (!r.ok) throw new Error('no answer')
       const j = await r.json() as Record<string, unknown>
+      hop.note = j.location || !j.error ? 'refused' : 'neterr'
       const loc = typeof j?.location === 'string' ? j.location : ''
       if (!loc) return null
       const u = new URL(loc)
@@ -2676,11 +2687,14 @@ function awemeViaContainer(env: Env, ref: PostRef): AwemeResolver | undefined {
       if (u.protocol !== 'https:') return null
       if (!isTikTokCdnHost(u.hostname)) return null
       if (u.pathname.includes(AWEME_PLAY)) return null
+      hop.note = 'found'
       return u.href
     } catch {
+      hop.note = 'down'
       return null
     }
   }
+  return url => deadline(ask(url), AWEME_VIA_CONTAINER_MS)
 }
 
 /**
@@ -2689,12 +2703,15 @@ function awemeViaContainer(env: Env, ref: PostRef): AwemeResolver | undefined {
  * instance.
  */
 function resolverStub(resolver: NonNullable<Env['MEDIA_RESOLVER']>, slotKey: string, shift = 0) {
+  return resolver.getByName(`resolver-${RESOLVER_GENERATION}-${resolverSlot(slotKey, shift)}`)
+}
+function resolverSlot(slotKey: string, shift: number): number {
   let h = 2166136261
   for (let i = 0; i < slotKey.length; i++) {
     h ^= slotKey.charCodeAt(i)
     h = Math.imul(h, 16777619)
   }
-  return resolver.getByName(`resolver-${RESOLVER_GENERATION}-${(Math.abs(h) + shift) % RESOLVER_SLOTS}`)
+  return (Math.abs(h) + shift) % RESOLVER_SLOTS
 }
 
 /**
@@ -2900,13 +2917,14 @@ async function ensureMuxed(
   for (let i = 0; i < attempts.length; i++) {
     const { body, turn } = attempts[i]
     const route: MuxStage['route'] = typeof body.page === 'string' ? 'page' : 'tracks'
+    const shift = turn === 'retry' ? 1 : 0
     const ytOf = (why: YtMuxWhy): Pick<MuxStage, 'yt' | 'lagMs'> => (site === 'yt' && route === 'page'
       ? { yt: { turn, why }, ...(turn === 'first' ? { lagMs: report.lagMs } : {}) } : {})
     const t0 = Date.now()
     // THE SECOND TRY GOES TO THE NEXT SLOT, a different container, so one bad instance is not asked twice. The
     // refusals followed no slot, so that is not known to help, and it has a price: the next slot may be asleep,
     // and then this try waits for a cold boot that the first slot had already paid for.
-    const asked = resolverStub(resolver, slotKey, turn === 'retry' ? 1 : 0).fetch('http://media-resolver/resolve', {
+    const asked = resolverStub(resolver, slotKey, shift).fetch('http://media-resolver/resolve', {
       method: 'POST', body: JSON.stringify(body), headers,
     })
     /**
@@ -2934,7 +2952,11 @@ async function ensureMuxed(
     // THE CONTAINER ANSWERS ONLY AFTER ITS MUX FINISHED (container/server.py streams the file after the
     // run), so time-to-headers is boot + queueing + run, and run_ms inside it is the run alone.
     const fetchMs = Date.now() - t0
+    const phasesOf = (result: 'ok' | 'fail', why: YtMuxWhy): void => {
+      if (site === 'yt' && route === 'page') countPhases(env, site, attempt.headers.get('x-mux-phases'), resolverSlot(slotKey, shift), result, { turn, why })
+    }
     if (attempt.ok && attempt.body) {
+      phasesOf('ok', 'none')
       muxed = attempt
       okStage = {
         route, result: 'ok', fetchMs, r2Ms: 0,
@@ -2954,6 +2976,7 @@ async function ensureMuxed(
     const outcome = muxOutcomeOf(attempt.status, detail)
     const why = ytWhy(outcome, detail)
     countStage(env, site, { route, result: 'fail', fetchMs, r2Ms: 0, ...stageOfError(detail), ...ytOf(why) })
+    phasesOf('fail', why)
     // SET AT THE REFUSAL AND TAKEN BACK ONLY BY A SUCCESS, so it holds however the dispatch ends: refused again,
     // or a second try that failed some other way, got no answer or could not be stored. Left out, that last
     // group would cost two tries for every request where it used to be one.
@@ -3094,8 +3117,8 @@ async function muxJoined(env: Env, key: string, entry: MuxEntry): Promise<{ size
  * A SECOND, INDEPENDENT BOUND ON SPECULATIVE CONTAINER WORK — see the prewarm site in renderPostRoute.
  * The primary bound there is that the ref must already be in the post cache (so a real fetch+normalize
  * has vouched for it); this caps how many downloads ONE isolate will have outstanding before it adds
- * another one nobody has asked for yet. Deliberately small: RESOLVER_SLOTS is 4, an instance lingers
- * ~5min, and "Maximum number of running container instances exceeded" degrades every legitimate post
+ * another one nobody has asked for yet. Deliberately small: RESOLVER_SLOTS is 4, an instance stays
+ * awake five minutes past its last request, and "Maximum number of running container instances exceeded" degrades every legitimate post
  * on the pool to a video-less card. A skipped prewarm costs latency on one card; an exhausted pool
  * costs every card.
  *
@@ -3870,7 +3893,7 @@ async function settleMux(
  * Before it, the container was reachable only AFTER a successful fetch+normalize proved the ref named a
  * real post; with an unbounded prewarm, `GET /watch/?v=<any 11-char id>` boots an instance and runs
  * yt-dlp against an attacker-chosen page — and a loop over distinct ids saturates the pool
- * (RESOLVER_SLOTS 4, sleepAfter ~5min, PROC_TIMEOUT 120s, MAX_BYTES 300MB), which is exactly the
+ * (RESOLVER_SLOTS 4, PROC_TIMEOUT 120s, MAX_BYTES 300MB), which is exactly the
  * documented "Maximum number of running container instances exceeded" failure that degrades EVERY
  * legitimate post to a video-less card. So the call site prewarms only for a ref the POST CACHE already
  * holds — i.e. one a real fetch+normalize has already vouched for, restoring the pre-prewarm
@@ -4582,7 +4605,7 @@ const YTDLP_TTL: Record<'dm' | 'st' | 'im', number> = {
  * cachedMeta — read that gate chain before touching this. It matters more on this tier than anywhere
  * else in the file: there is NO cheaper upstream to vouch for the id first (the container is the tier's
  * only source, by definition), and the ids are short, so `/e/{2-16 alnum}` enumerates cheaply. Without
- * the gate, a loop over distinct ids saturates a 4-slot pool whose instances linger ~5 minutes and
+ * the gate, a loop over distinct ids saturates a 4-slot pool and
  * degrades EVERY platform's card to a video-less still.
  */
 function cachedYtdlpMeta(
@@ -5200,7 +5223,7 @@ export const YT_MUX_BOT_MS = 4000
  *
  * VALIDATED BEFORE USE **AND** BEFORE WRITE. A pooled instance still running a pre-g3 image has no
  * `timestamp` in its dict; nothing validates, nothing is cached, no date, no throw, and it self-heals
- * when that instance idles out. Trusting the field instead would persist a hole for 30 days.
+ * when that instance is replaced. Trusting the field instead would persist a hole for 30 days.
  */
 /**
  * AN INNERTUBE ANSWER AS A STORED RECORD — one builder for both places one is persisted: the render

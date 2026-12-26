@@ -24,14 +24,20 @@ catch a bug. GitHub Actions runs it on ubuntu-latest, where python3 always exist
 NO NETWORK. Every test either avoids _safe_url's DNS lookup or stubs the resolver, matching the Node
 suite's rule. subprocess.run is stubbed everywhere so no yt-dlp or ffmpeg ever runs.
 """
+import http.client
 import importlib.util
 import io
 import json
 import os
 import shutil
 import socket
+import re
 import struct
+import subprocess
+import sys
 import tempfile
+import threading
+import time
 import unittest
 import urllib.error
 import urllib.request
@@ -1419,6 +1425,457 @@ class RedditReuseAndStage(unittest.TestCase):
         self.assertEqual(h.get("x-mux-variant"), "reuse")
         self.assertTrue(h.get("x-mux-run-ms", "").isdigit())
         self.assertTrue(h.get("x-mux-uptime-s", "").isdigit())
+
+
+# Lines as yt-dlp 2026.12.12 printed them on 2026-12-26, run from a home line with this file's own argv (a merge's from
+# its source). The id is made up, and so are the seconds each comes at.
+YT_LINES = [
+    (0.4, b"[youtube] Extracting URL: https://www.youtube.com/watch?v=SECRETIDxyz"),
+    (0.4, b"[youtube] SECRETIDxyz: Downloading webpage"),
+    (1.6, b"[youtube] SECRETIDxyz: Downloading web embedded player API JSON"),
+    (2.6, b"[youtube] [jsc:deno] Solving JS challenges using deno"),
+    (4.1, b"[youtube] SECRETIDxyz: Downloading m3u8 information"),
+    (4.5, b"[info] SECRETIDxyz: Downloading 1 format(s): 134+140"),
+    (4.5, b"Deleting existing file /tmp/x.mp4"),
+    (4.5, b"[download] Sleeping 14.00 seconds as required by the site..."),
+    (18.9, b"[download] Destination: /tmp/x.f134.mp4"),
+    (20.5, b"[download] Download completed"),
+    (20.6, b"[Merger] Merging formats into \"/tmp/x.mp4\""),
+]
+
+
+class PhaseClock(unittest.TestCase):
+    """WHERE A YOUTUBE MUX'S TIME GOES (2026-12-26): sorted by what yt-dlp prints, and never at the mux's expense."""
+
+    def setUp(self):
+        self._saved = (srv.subprocess.run, srv.socket.getaddrinfo, srv.RESOLVER_SECRET, srv.time.monotonic, srv.os.pipe,
+                       srv.threading.Thread, srv._cpu_times, srv._probe_cpu_us, srv._probe_disk_us, srv._cpu_limit,
+                       srv.os.environ.get("CLOUDFLARE_LOCATION"), srv._MuxReport.header, srv.os.pread)
+        self.takes = 0
+        srv.RESOLVER_SECRET = None
+        srv.socket.getaddrinfo = lambda host, port, **kw: [
+            (socket.AF_INET, socket.SOCK_STREAM, socket.IPPROTO_TCP, "", ("93.184.216.34", port))
+        ]
+
+    def tearDown(self):
+        (srv.subprocess.run, srv.socket.getaddrinfo, srv.RESOLVER_SECRET, srv.time.monotonic, srv.os.pipe,
+         srv.threading.Thread, srv._cpu_times, srv._probe_cpu_us, srv._probe_disk_us, srv._cpu_limit,
+         place, srv._MuxReport.header, srv.os.pread) = self._saved
+        os.environ.pop("CLOUDFLARE_LOCATION", None)
+        if place is not None:
+            os.environ["CLOUDFLARE_LOCATION"] = place
+
+    def _sort(self, lines, end):
+        at = [100.0]
+        srv.time.monotonic = lambda: at[0]
+        clock = srv._PhaseClock()
+        for t, line in lines:
+            at[0] = 100.0 + t
+            clock.line(line)
+        at[0] = 100.0 + end
+        clock.stop()
+        return {k: round(v) for k, v in clock.ms.items()}
+
+    def _writes(self, data=None, printed=b"", fail=None):
+        """yt-dlp stood in for: writes `data`, prints `printed` to whatever stdout it was given, and may fail."""
+        def run(cmd, **kw):
+            self.cmd, self.kw = cmd, kw
+            if printed and isinstance(kw.get("stdout"), int) and kw["stdout"] >= 0:
+                os.write(kw["stdout"], printed)
+            time.sleep(self.takes)
+            if fail is not None:
+                raise srv.subprocess.CalledProcessError(1, cmd, stderr=fail)
+            with open(cmd[cmd.index("-o") + 1], "wb") as f:
+                f.write(WHOLE if data is None else data)
+            return type("R", (), {"returncode": 0, "stdout": b""})()
+        srv.subprocess.run = run
+
+    def test_every_second_lands_in_one_phase_and_the_sites_wait_in_its_own(self):
+        got = self._sort(YT_LINES, 21.0)
+        self.assertEqual(got, {"start": 400, "api": 2600, "js": 1500, "wait": 14000, "dl": 2100, "join": 400})
+        self.assertEqual(sum(got.values()), 21000)
+
+    def test_a_connection_that_hangs_after_the_wait_is_the_downloads_and_not_the_waits(self):
+        """Nothing is printed when the sleep ends, so the length it announced is what separates the two."""
+        lines = [(t if t < 18 else t + 10, line) for t, line in YT_LINES]
+        self.assertEqual({k: v for k, v in self._sort(lines, 31.0).items() if k in ("wait", "dl")}, {"wait": 14000, "dl": 12100})
+
+    def test_with_no_wait_the_connection_is_still_the_downloads(self):
+        lines = [(t, line) for t, line in YT_LINES if b"Sleeping" not in line]
+        got = self._sort(lines, 21.0)
+        self.assertEqual((got["api"], got["wait"], got["dl"]), (2600, 0, 16100))
+
+    def test_a_run_that_ends_inside_the_wait_is_not_given_the_rest_of_it(self):
+        self.assertEqual(self._sort(YT_LINES[:8], 9.5)["wait"], 5000)
+
+    def test_a_run_that_prints_nothing_is_all_start(self):
+        self.assertEqual(self._sort([], 3.0)["start"], 3000)
+
+    def test_only_youtube_changes_its_argv_and_only_by_the_one_word(self):
+        """`--quiet` would print none of the lines. The other platforms keep the call they always had."""
+        self._writes()
+        srv._mux_page(PAGE, OUT, None)
+        plain, kw = self.cmd, self.kw
+        self.assertEqual(kw["stdout"], subprocess.DEVNULL)
+        srv._mux_page(PAGE, OUT, None, srv._PhaseClock())
+        self.assertEqual([a if a != "--no-progress" else "--quiet" for a in self.cmd], plain)
+        self.assertIn("--no-progress", self.cmd)
+        self.assertEqual({k: v for k, v in self.kw.items() if k != "stdout"}, {k: v for k, v in kw.items() if k != "stdout"})
+        for page, clocked in ((PAGE, True), ("https://youtu.be/abc123", True), ("https://m.youtube.com/watch?v=a", True),
+                              ("https://www.facebook.com/x", False), ("https://notyoutube.com/x", False),
+                              ("https://x.example/?u=www.youtube.com", False)):
+            _, headers, _ = _drive_post({"page": page})
+            self.assertEqual(("--no-progress" in self.cmd, "x-mux-phases" in headers), (clocked, clocked), page)
+
+    def test_the_header_is_numbers_and_one_location_and_nothing_yt_dlp_said(self):
+        os.environ["CLOUDFLARE_LOCATION"] = "EWR14"
+        self.takes = 0.2
+        self._writes(printed=b"".join(line + b"\n" for _, line in YT_LINES))
+        status, headers, body = _drive_post({"page": PAGE})
+        self.assertEqual((status, body), (200, WHOLE))
+        said = headers["x-mux-phases"]
+        self.assertRegex(said, r"^loc=ewr14(;[a-z]+=-?\d+)+$")
+        got = dict(p.split("=") for p in said.split(";"))
+        self.assertEqual(int(got["bytes"]), len(WHOLE))
+        self.assertEqual(got["peers"], "1")
+        self.assertEqual((got["run"], got["up"]), (headers["x-mux-run-ms"], headers["x-mux-uptime-s"]))
+        self.assertAlmostEqual(sum(int(got[k]) for k in srv._PHASES), int(got["run"]), delta=100, msg="to the end of the run")
+        self.assertNotIn("SECRET", said)
+        for place in ("", "New York", "ewr14;x=1", "https://x"):
+            os.environ["CLOUDFLARE_LOCATION"] = place
+            self.assertTrue(_drive_post({"page": PAGE})[1]["x-mux-phases"].startswith("loc=none;run="), place)
+
+    def test_a_failure_carries_it_in_a_header_and_its_body_is_what_it_was(self):
+        """The Worker cuts the body at 512 characters before it parses it, and reads the bot check out of it."""
+        self._writes(fail=b"ERROR: [youtube] x: Sign in to confirm you're not a bot. " + b"y" * 400)
+        status, headers, body = _drive_post({"page": PAGE})
+        self.assertEqual((status, set(json.loads(body))), (502, {"error", "detail", "run_ms", "uptime_s", "variant"}))
+        self.assertLess(len(body), 512)
+        self.assertIn(";api=", headers["x-mux-phases"])
+
+    def test_whatever_is_printed_the_mux_is_the_same(self):
+        """Output that is not lines, not text, or more than a pipe holds, and a clock that raises at every one of them."""
+        def raises(_line):
+            raise RuntimeError("clock")
+        code = ("import os, time\n"
+                "for c in (b'\\n' * 5000, b'[download] Sleeping 99999999 seconds\\n', b'[info]\\n', b'\\xff\\xfe\\0' * 200000):\n"
+                "    os.write(1, c); time.sleep(0.05)")
+        for on_line in (srv._PhaseClock().line, raises):
+            started = time.perf_counter()
+            with srv._Screen(on_line) as out:
+                done = subprocess.run([sys.executable, "-c", code], stdout=out, timeout=20)
+            self.assertEqual(done.returncode, 0)
+            self.assertLess(time.perf_counter() - started, 10)
+
+    def test_every_line_is_seen_before_the_screen_closes(self):
+        seen = []
+        def slowly(line):
+            time.sleep(0.05)
+            seen.append(line)
+        code = "import os, time\nos.write(1, b'one\\ntw'); time.sleep(0.2); os.write(1, b'o\\nthree\\nfour')"
+        with srv._Screen(slowly) as out:
+            subprocess.run([sys.executable, "-c", code], stdout=out, timeout=20)
+        self.assertEqual(seen, [b"one", b"two", b"three"], "one that arrives in two pieces is one line")
+        with self.assertRaises(OSError, msg="and this side's end is closed, or every mux would leave one open"):
+            os.fstat(out)
+
+    def test_a_line_that_never_ends_is_not_kept(self):
+        sizes = []
+        with srv._Screen(lambda line: sizes.append(len(line))) as out:
+            subprocess.run([sys.executable, "-c", "import os\nos.write(1, b'x' * 3000000 + b'\\n')"], stdout=out, timeout=20)
+        self.assertEqual(len(sizes), 1)
+        self.assertLess(sizes[0], 100_000)
+
+    def test_a_child_still_holding_the_pipe_does_not_hold_the_answer(self):
+        """A mux killed at its wall can leave an ffmpeg or a Deno behind with the same stdout."""
+        with srv._Screen(lambda line: None) as out:
+            child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"], stdout=out)
+            started = time.perf_counter()
+        try:
+            self.assertLess(time.perf_counter() - started, 2)
+        finally:
+            child.kill()
+            child.wait()
+
+    def test_no_pipe_and_no_thread_mean_the_mux_runs_as_it_did(self):
+        def no(*a, **kw):
+            raise OSError("too many open files")
+        def no_thread(*a, **kw):
+            raise RuntimeError("can't start new thread")
+        real_pipe, made = srv.os.pipe, []
+        for name in ("pipe", "thread"):
+            srv.os.pipe = no if name == "pipe" else lambda: made.append(real_pipe()) or made[-1]
+            srv.threading.Thread = no_thread if name == "thread" else self._saved[5]
+            self._writes()
+            status, _, body = _drive_post({"page": PAGE})
+            self.assertEqual((status, body, self.kw["stdout"]), (200, WHOLE, subprocess.DEVNULL), name)
+        for fd in made[0]:
+            with self.assertRaises(OSError):
+                os.fstat(fd)
+
+    def test_a_report_that_cannot_be_made_or_written_is_no_header_and_the_same_file(self):
+        def broken(*a, **kw):
+            raise ValueError("no")
+        self._writes()
+        srv._cpu_times = srv._probe_cpu_us = srv._probe_disk_us = srv._cpu_limit = broken
+        status, headers, body = _drive_post({"page": PAGE})
+        self.assertEqual((status, body), (200, WHOLE))
+        got = dict(p.split("=") for p in headers["x-mux-phases"].split(";"))
+        self.assertEqual(set(got), {"loc", "run", "up", *srv._PHASES, "bytes", "peers"}, "what could not be had is left out")
+        srv._PhaseClock, real = broken, srv._PhaseClock
+        try:
+            status, headers, body = _drive_post({"page": PAGE})
+        finally:
+            srv._PhaseClock = real
+        self.assertEqual((status, body, "x-mux-phases" in headers), (200, WHOLE, False))
+
+    def test_the_machines_numbers_are_what_they_moved_by_during_the_run(self):
+        readings = iter([{"busy": 1000, "iowait": 50, "steal": 7, "throttled": 3}, {"busy": 7900, "iowait": 170, "steal": 37, "throttled": 1203}])
+        srv._cpu_times = lambda: next(readings)
+        self._writes()
+        got = dict(p.split("=") for p in _drive_post({"page": PAGE})[1]["x-mux-phases"].split(";"))
+        self.assertEqual([got[k] for k in ("busy", "iowait", "steal", "throttled")], ["6900", "120", "30", "1200"])
+
+    def test_the_disk_read_stops_when_the_disk_is_slow(self):
+        reads, me, pread = [], threading.get_ident(), srv.os.pread
+        def slow(fd, n, at):
+            # THIS TEST'S READS ONLY. A test that posts a mux leaves its disk read going in a thread of its own.
+            if threading.get_ident() != me:
+                return pread(fd, n, at)
+            reads.append(at)
+            time.sleep(0.012)
+            return b"x" * n
+        srv.os.pread = slow
+        real, srv.shutil.which = srv.shutil.which, lambda name: sys.executable
+        try:
+            per_mb = srv._probe_disk_us()
+        finally:
+            srv.shutil.which = real
+        self.assertLessEqual(len(reads), 3)
+        self.assertGreater(per_mb, 150_000, "and says so per MB, not for what it got through")
+
+    def test_the_disk_read_is_of_the_images_own_file(self):
+        """`deno` on the PATH is a script of a few lines, and the program it makes was written here and is still in memory."""
+        with tempfile.NamedTemporaryFile() as part:
+            part.write(bytes(3 << 20))
+            part.flush()
+            opened, real, found = [], srv.os.open, srv.glob.glob
+            srv.os.open = lambda path, *a, **kw: opened.append(path) or real(path, *a, **kw)
+            srv.glob.glob = lambda pattern: [part.name] if pattern == "/opt/deno/part.*" else []
+            try:
+                self.assertGreater(srv._probe_disk_us(), 0)
+            finally:
+                srv.os.open, srv.glob.glob = real, found
+        self.assertEqual(opened, [part.name])
+
+    def test_a_disk_that_does_not_answer_holds_nobody_up(self):
+        """Seen on Cloudflare: 0.6 s for one 64 KB read. The mux starts and answers without it."""
+        let_go = threading.Event()
+        srv._probe_disk_us = lambda: let_go.wait(20) and 1
+        self._writes()
+        started = time.perf_counter()
+        status, headers, body = _drive_post({"page": PAGE})
+        took = time.perf_counter() - started
+        let_go.set()
+        self.assertEqual((status, body), (200, WHOLE))
+        self.assertLess(took, 5)
+        self.assertNotIn("disk=", headers["x-mux-phases"])
+        self.assertIn(";cpu=", headers["x-mux-phases"])
+
+    def test_muxes_that_overlap_count_each_other_and_leave_as_themselves(self):
+        a, b = srv._enter_peer(), srv._enter_peer()
+        srv._leave_peer(b)
+        c = srv._enter_peer()
+        srv._leave_peer(a)
+        d = srv._enter_peer()
+        self.assertEqual([p.most for p in (a, b, c, d)], [2, 2, 2, 2])
+        srv._leave_peer(c)
+        srv._leave_peer(d)
+        self.assertEqual(srv._peers, [])
+        # A metadata call and the client probe are a yt-dlp on the same CPU, so they are seen, and are gone after.
+        real, seen = (srv._meta_page, srv._probe_clients), []
+        def works(*a):
+            seen.append(srv._enter_peer().most)
+            srv._leave_peer(srv._peers[-1])
+            return {}
+        def fails(*a):
+            works()
+            raise srv.subprocess.CalledProcessError(1, "yt-dlp")
+        srv._meta_page = srv._probe_clients = works
+        try:
+            statuses = [_drive_post({"page": PAGE, "meta": True})[0], _drive_post({"probe": True})[0]]
+            srv._meta_page = fails
+            statuses.append(_drive_post({"page": PAGE, "meta": True})[0])
+        finally:
+            srv._meta_page, srv._probe_clients = real
+        self.assertEqual((statuses, seen, srv._peers), ([200, 200, 502], [2, 2, 2], []))
+        # Every way out of the handler gives its place back, another platform's included.
+        for body in ({"page": PAGE}, {"video": "https://cdn.example/v.mp4"}, {"nothing": 1}):
+            self._writes(fail=b"ERROR: x")
+            _drive_post(body)
+            self.assertEqual(srv._peers, [], body)
+
+    def test_clients_carries_the_marker_that_says_this_instance_keeps_the_clock(self):
+        real = (srv._probe_one, srv._probe_tiktok, srv._hls_picky_known, srv._probe_hls)
+        srv._probe_one = lambda c: {"client": c, "gvs": "ok"}
+        srv._probe_tiktok = srv._probe_hls = lambda: {}
+        srv._hls_picky_known = True
+        srv.subprocess.run = lambda cmd, **kw: type("R", (), {"stdout": b"", "returncode": 0})()
+        try:
+            self.assertEqual(srv._probe_clients().get("muxPhases"), "x-mux-phases")
+        finally:
+            srv._probe_one, srv._probe_tiktok, srv._hls_picky_known, srv._probe_hls = real
+
+
+# The real server in a process of its own, as in the container, with nothing real behind it: names resolve to a public
+# address, and yt-dlp is a stand-in that takes `argv[2]` seconds and writes a whole file.
+SERVER_CODE = r"""
+import importlib.util, socket, sys, time
+spec = importlib.util.spec_from_file_location("srv", sys.argv[1]); srv = importlib.util.module_from_spec(spec); spec.loader.exec_module(srv)
+srv.socket.getaddrinfo = lambda host, port, **kw: [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", port))]
+def run(cmd, **kw):
+    print("working", flush=True)
+    time.sleep(float(sys.argv[2]))
+    data = bytes.fromhex(sys.argv[3])
+    open(cmd[cmd.index("-o") + 1], "wb").write(data + (8 + int(sys.argv[6])).to_bytes(4, "big") + b"free" + bytes(int(sys.argv[6])))
+    return type("R", (), {"returncode": 0, "stdout": b""})()
+srv.subprocess.run = run
+srv.DRAIN_QUIET_S, srv.IDLE_EXIT_S = float(sys.argv[4]), float(sys.argv[5])
+srv.Handler.timeout = 1
+srv._serve()
+"""
+
+
+class Stopping(unittest.TestCase):
+    """SIGTERM ENDS THE PROCESS ONCE NOTHING IS RUNNING (2026-12-26). It used to be ignored, so no container ever slept."""
+
+    def setUp(self):
+        with socket.socket() as s:
+            s.bind(("127.0.0.1", 0))
+            self.port = s.getsockname()[1]
+        self.proc = None
+
+    def tearDown(self):
+        if self.proc and self.proc.poll() is None:
+            self.proc.kill()
+        if self.proc:
+            self.proc.wait()
+            self.proc.stdout.close()
+
+    def _start(self, takes=0.0, quiet=srv.DRAIN_QUIET_S, idle=0, extra=0):
+        args = [str(takes), WHOLE.hex(), str(quiet), str(idle), str(extra)]
+        self.proc = subprocess.Popen([sys.executable, "-c", SERVER_CODE, srv.__file__, *args],
+                                     stdout=subprocess.PIPE, env={**os.environ, "PORT": str(self.port)})
+        for _ in range(100):
+            try:
+                urllib.request.urlopen(f"http://127.0.0.1:{self.port}/health", timeout=5).read()
+                return
+            except OSError:
+                time.sleep(0.05)
+        self.fail("the server did not start")
+
+    def _mux(self, got):
+        req = urllib.request.Request(f"http://127.0.0.1:{self.port}/resolve", method="POST", data=json.dumps({"page": PAGE}).encode())
+        with urllib.request.urlopen(req, timeout=20) as r:
+            got.append((r.status, r.read()))
+
+    def test_an_idle_server_leaves_with_a_clean_exit(self):
+        self._start()
+        started = time.monotonic()
+        self.proc.terminate()
+        self.assertEqual(self.proc.wait(10), 0)
+        self.assertGreater(time.monotonic() - started, 1.5, "and not before its last bytes could be sent")
+
+    def test_a_mux_that_is_running_is_finished_and_so_is_one_that_comes_meanwhile(self):
+        self._start(takes=1.5, quiet=0.4)   # a mux says nothing for far longer than the quiet this waits for
+        got, late = [], []
+        first = threading.Thread(target=self._mux, args=(got,))
+        first.start()
+        self.assertEqual(self.proc.stdout.readline(), b"working\n")
+        self.proc.terminate()
+        self.proc.terminate()   # sleepAfter sends it again every five minutes
+        time.sleep(0.5)
+        self.assertIsNone(self.proc.poll())
+        self._mux(late)
+        first.join()
+        whole = WHOLE + b"\0\0\0\x08free"
+        self.assertEqual((got, late), ([(200, whole)], [(200, whole)]))
+        self.assertEqual(self.proc.wait(10), 0, "and then it goes")
+
+    def test_with_nothing_to_do_it_leaves_by_itself_and_not_while_it_works(self):
+        """What makes a container sleep. The library's own timer cannot be relied on for it (see LEAVING in server.py)."""
+        self._start(takes=1.6, idle=1)
+        got = []
+        self._mux(got)
+        self.assertEqual(got[0][0], 200, "longer than the idle time, and finished")
+        started = time.monotonic()
+        self.assertEqual(self.proc.wait(10), 0)
+        self.assertGreater(time.monotonic() - started, 0.7)
+
+    def test_it_stays_up_when_nobody_set_a_time(self):
+        self.assertEqual(srv.IDLE_EXIT_S, 0.0)
+        self._start()
+        time.sleep(1.5)
+        self.assertIsNone(self.proc.poll())
+
+    def test_a_reader_that_stops_reading_does_not_keep_it_up(self):
+        self.assertEqual(srv.Handler.timeout, 120)   # the stand-in's is 1, to be done with this sooner
+        self._start(quiet=0.2, extra=30_000_000)
+        with socket.create_connection(("127.0.0.1", self.port)) as s:
+            body = json.dumps({"page": PAGE}).encode()
+            s.sendall(b"POST /resolve HTTP/1.1\r\nhost: x\r\ncontent-length: %d\r\n\r\n" % len(body) + body)
+            self.assertIn(b"200", s.recv(64))
+            self.proc.terminate()
+            self.assertEqual(self.proc.wait(15), 0)
+
+    def test_a_reader_that_reads_on_too_late_gets_no_error_in_the_middle_of_the_video(self):
+        self._start(extra=30_000_000)
+        with socket.create_connection(("127.0.0.1", self.port), timeout=10) as s:
+            body = json.dumps({"page": PAGE}).encode()
+            s.sendall(b"POST /resolve HTTP/1.1\r\nhost: x\r\ncontent-length: %d\r\n\r\n" % len(body) + body)
+            got = s.recv(64)
+            time.sleep(1.5)   # the write gives up after 1
+            while True:
+                try:
+                    chunk = s.recv(1 << 20)
+                except ConnectionResetError:
+                    break
+                if not chunk:
+                    break
+                got += chunk
+        self.assertIn(b" 200 ", got)
+        self.assertLess(len(got), 30_000_000, "it was cut")
+        self.assertNotIn(b'"error"', got)
+
+    def test_a_second_request_on_the_connection_still_gets_its_error(self):
+        self._start()
+        c = http.client.HTTPConnection("127.0.0.1", self.port, timeout=10)
+        self.addCleanup(c.close)
+        c.connect()
+        sock = c.sock
+        for path, status in (("/health", 200), ("/nope", 404)):
+            c.request("GET", path)
+            with c.getresponse() as answer:
+                # To its end: the body can come after the headers, and a late one would be read as the next answer.
+                answer.read()
+            self.assertEqual(answer.status, status)
+            self.assertIs(c.sock, sock, "the same connection")
+
+    def test_quiet_is_counted_from_the_last_work_and_not_from_the_signal(self):
+        work, done = srv._Work(), []
+        def one(after, takes):
+            time.sleep(after)
+            with work:
+                time.sleep(takes)
+        started = time.monotonic()
+        threads = [threading.Thread(target=one, args=a) for a in ((0, 0.3), (0.5, 0.2))]
+        waiting = threading.Thread(target=lambda: (work.wait_quiet(0.4), done.append(time.monotonic() - started)))
+        for t in (*threads, waiting):
+            t.start()
+        for t in (*threads, waiting):
+            t.join(10)
+        self.assertGreater(done[0], 1.0)
+        self.assertLess(done[0], 3.0)
 
 
 if __name__ == "__main__":

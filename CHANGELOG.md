@@ -151,6 +151,12 @@ Nobody else has anything to do.
   Reddit galleries of five, six, seven and eight pictures followed, and Discord laid out each one the
   way the converter's preview does: three to a row, with any extra pictures in a shorter top row.
 
+- **YouTube downloads are timed by phase.** A new `phase_times` counter row says how much of a download went
+  to starting yt-dlp, YouTube's player requests, its JS challenge, the wait YouTube asks for before some videos,
+  the download itself and ffmpeg. It also records the container's age, location and load. On 2026-12-25 new
+  containers took 10 to 15 seconds longer than old ones, and nothing recorded on what. The rows need the new
+  container image; an old one works as before without them. `docs/METRICS.md` has the columns and a query.
+
 ### Changed
 
 - **Posts rated 18+ lose the `[sensitive]` label.** Since the owner's call on 2026-11-29, an
@@ -228,6 +234,31 @@ Nobody else has anything to do.
 
 ### Fixed
 
+- **An idle container goes to sleep.** The containers that download and join videos were meant to stop
+  after 5 minutes with nothing to do. None ever did, because they ignored the signal that asks them to.
+  mbedfx.app's four ran 94 container-hours a day for about five minutes of CPU. They now stop by
+  themselves. Over the requests of 2026-11-26 to 12-22 that would have been 17 hours a day, and about $30
+  a month where it was $163. The first video after a quiet spell is ready about 1.5 seconds later, because
+  a container has to start first. Some starts are slower: of 50 on the test day, one took 6.5 seconds and
+  one more than 12. To keep containers awake, raise `IDLE_S` in `src/container.ts`.
+- **A deploy lets running downloads finish.** A container that is being replaced now finishes its
+  downloads first. A test deploy replaced all four during 119 downloads and cut none. A download still
+  running 5 minutes after a deploy can be cut, because Cloudflare then resets the Durable Object it
+  goes through.
+- **The container image uploads in smaller pieces.** On 2026-12-26, 12 of 14 builds failed with
+  `net/http: timeout awaiting response headers`. Cloudflare's registry was slow to accept the image's
+  largest layers, 172 MB of ffmpeg and 44 MB of Deno, and Docker stops waiting after 30 seconds. The
+  image now has twelve layers of about 15 MB. It is also 67 MB smaller, without a graphics driver that
+  Debian installs with ffmpeg and nothing here uses. The versions of ffmpeg, Deno and yt-dlp are the
+  same as before. If you run the image with a read-only root filesystem, make `/opt/deno` writable:
+  Deno is put together there on the first YouTube video.
+- **mbedfx.app's containers stay in North America.** TikTok gives a container in Europe no video
+  address, and Discord then draws the plainer card. A container that wakes up can land anywhere, so
+  `wrangler.production.jsonc` now limits the regions. `wrangler.jsonc` doesn't; `docs/SELF-HOSTING.md`
+  has the line to add.
+- **A TikTok card can't be held up by a container that won't start.** It waits 3 seconds for the
+  container's answer, then uses an address that takes Discord two redirects to follow. Until now nothing
+  limited the wait.
 - **YouTube videos pasted once are ready sooner after a refusal.** YouTube refuses mbedfx.app's
   downloads on and off with "Sign in to confirm you're not a bot", even with a working account: 13 of
   23 in one 15-minute stretch on 2026-12-24. The refusal takes about 2 seconds and asking again often

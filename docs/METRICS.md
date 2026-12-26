@@ -106,7 +106,7 @@ env.AE?.writeDataPoint({ blobs: mark ? [platform, outcome, client, mark] : [plat
 | `blob1` | platform | `x` `tt` `ig` `th` `rd` `bs` `yt` `fb` `dm` `st` `im` `tw` `lm` `pn` `ms` `mk` `pt`, or `none` |
 | `blob2` | outcome | one of the values in the `Outcome2` union (`src/analytics.ts`) |
 | `blob3` | client class | `discord` `telegram` `other-bot` `human`, or `none` on a `mux_*` row (`card_degraded` carries a real one; see below) |
-| `blob4` | the account-pool probe's mark | `pool_probe` on a `login_*` row the probe made (since 2026-12-05, `src/poolprobe.ts`); empty on a reader's. A `translate*` row puts the render that asked there since 2026-12-23: `head`, `activity` or `card` ([below](#reading-translate_pending)). The `stage_times` row uses it for its route ([below](#stage_times)) |
+| `blob4` | the account-pool probe's mark | `pool_probe` on a `login_*` row the probe made (since 2026-12-05, `src/poolprobe.ts`); empty on a reader's. A `translate*` row puts the render that asked there since 2026-12-23: `head`, `activity` or `card` ([below](#reading-translate_pending)). Since 2026-12-26 a `tt_onehop` or `tt_twohop` row says how the container answered for the video's address: `found`, `refused` (TikTok gave no address we use, which depends on where the container runs: on 2026-12-26 all nine from Frankfurt and London, none of three from Singapore), `neterr` (the container couldn't reach TikTok), `late` (nothing within 3 s, which a slow wake can cause) or `down` (the container call failed). The `stage_times` row uses it for its route ([below](#stage_times)), and `phase_times` for the container slot ([below](#phase_times)) |
 | `double1` | the literal `1` | always |
 | `double2` | elapsed milliseconds, a code, or a duration | `mux_*` rows carry milliseconds; `wait_users`/`wait_api` rows carry the digits between the wait id's `9` and the real id (`105` = a/5, `50406` = p/4/6; `600`/`601` were d's control and variant, used once on 2026-11-25 for issue #49 and retired that day; `700`/`701` were e's control and component-embed variant, used once on 2026-11-26 and retired that day, [below](#the-component-embed-paste-_waite-2026-11-26)); `wait_media` rows carry the slot digit × 100 + n (`206` = media/6, `506` = mediap/6); since 1.15.0 `card_promised` carries the video's duration in seconds, `video_wait` a join code (3 warm, 0 held here, 1 neither; a YouTube video is never 0 since 2026-12-25), `video_ok`/`video_fail` the milliseconds the client waited; `0` on every other row |
 | `timestamp` | set by the runtime | `DateTime`, always UTC |
@@ -114,7 +114,7 @@ env.AE?.writeDataPoint({ blobs: mark ? [platform, outcome, client, mark] : [plat
 Columns are 1-based: the first `blobs` element is `blob1`, and there is no `blob0`. `writeDataPoint`
 passes no `indexes` array, so there is no `index1` to filter or group on, and `blob1`/`blob2`/`blob3`
 are the only dimensions on almost every row. `stage_times` adds three more (five on a YouTube page mux),
-and a pool probe's read adds `blob4`. The dataset holds no urls, post ids, IPs or verbatim user agents
+`phase_times` five, and a pool probe's read adds `blob4`. The dataset holds no urls, post ids, IPs or verbatim user agents
 (`count()`, `src/analytics.ts`), and adding a url column would undo what that rule protects.
 
 `double1` is always 1. `double2` is the one exception to "there are no durations here". It was added
@@ -201,7 +201,7 @@ that measures player clients from the container's own egress: every earlier argu
 about `player_client` was settled on a laptop, and a laptop has a residential IP.
 
 ```sh
-curl -s 'https://mbedfx.app/_clients' | jq '{ok, ms, ytdlp, ffmpeg, hlsExtensionPicky, muxCheck, metaGate, serving, clients}'
+curl -s 'https://mbedfx.app/_clients' | jq '{ok, ms, ytdlp, ffmpeg, hlsExtensionPicky, muxCheck, metaGate, muxPhases, serving, clients}'
 ```
 
 `ffmpeg` and `hlsExtensionPicky` (since 2026-10-04) say which image the probed instance is running:
@@ -212,6 +212,8 @@ walks every mux result's boxes and refuses a short file instead of handing it to
 missing, the image would still store one. `metaGate: "format_selected"` (since 2026-11-29) says the
 instance's meta call reports whether its format selection picked anything, which the YouTube age gate
 waits for. Without it, an old image and a jar that can't play look the same: both keep the 🔞 note.
+`muxPhases: "x-mux-phases"` (since 2026-12-26) says the instance times its YouTube muxes by phase, which
+is where the [`phase_times`](#phase_times) rows come from.
 
 It takes no input. The video id and the client list are constants in `container/server.py`, which is
 also what makes `/_smoke` comparable from run to run. It rides the existing authenticated `/resolve`,
@@ -359,6 +361,102 @@ FROM mbedfx_counters
 WHERE timestamp > NOW() - INTERVAL '7' DAY
   AND blob1 = 'yt' AND blob2 = 'stage_times' AND blob7 IN ('first', 'retry')
 GROUP BY turn
+```
+
+### `phase_times`
+
+Since 2026-12-26 a YouTube mux writes one of these beside each `stage_times` row, a refused try included. It
+splits the container's run time by what yt-dlp was doing. On 2026-12-25 containers less than two minutes old
+took 22 to 31 s a mux where older ones took 8 to 16 s, and `stage_times` couldn't say on what. A mux whose
+container never answered, timed out or gave back a broken file writes only the `stage_times` row. So does one
+from an image that doesn't send the `x-mux-phases` header yet.
+
+| Column | Holds |
+|---|---|
+| `blob4` | the container slot, `s0` to `s3` |
+| `blob5` | `ok`, or `fail` when yt-dlp gave up |
+| `blob6` | the Cloudflare location the container runs in, such as `ewr14`, or `none` |
+| `blob7`, `blob8` | the turn and the reason, as in `stage_times` |
+| `double2` | the whole run in ms. `double4` to `double9` add up to it |
+| `double3` | seconds the container process had been up when the run ended |
+| `double4` | starting yt-dlp, up to its first line |
+| `double5` | YouTube's page and player requests |
+| `double6` | solving the JS challenge |
+| `double7` | waiting for the ad in front of the video: what is left of it when the download is ready to start, not its length (see below) |
+| `double8` | connecting to the video servers and downloading |
+| `double9` | ffmpeg putting the file together |
+| `double10` | bytes in the finished file, `0` on a `fail` |
+| `double11` | a fixed CPU loop just before the run, in microseconds. Higher is a slower CPU |
+| `double12` | microseconds to read 1 MB of the image from disk, as the run starts. A read that stalls gives a very high one, and `-1` means it wasn't back by the end |
+| `double13`, `double14`, `double15` | ms of CPU time spent working, waiting for the disk, and taken by the host for others, over the run and the whole container |
+| `double16` | ms the container was held back by its CPU limit during the run |
+| `double17` | that limit, in percent of one CPU |
+| `double18` | the most jobs that ran in the container at once during this one, itself included: muxes of any platform, metadata calls and `/_clients` |
+
+yt-dlp fixes the moment a download may start when YouTube's player answers: after the ad, or once it can be
+skipped. It then solves the JS challenge and sleeps through what is left, so a slower challenge shortens
+`double7` without making the run any faster. With the challenge slowed by 6 s in a test, the wait went from 3 s to 0
+and the run from 9.4 to 13 s. Read `double7` next to `double6`. A `0` can mean no ad, or one that was already over.
+
+A number the container couldn't read is `-1`, and `double18` above `1` means the mux shared its CPU.
+
+Two queries show whether slow runs are ads. The first lists every run over 20 seconds and how much of it was the
+wait. The second puts them beside all the others:
+
+```sql
+SELECT timestamp, blob4 AS slot, blob6 AS location, double2 AS run, double7 AS wait,
+  round(100 * double7 / double2) AS wait_percent, double6 AS js, double8 AS dl,
+  double10 / 1000000 AS mb, double18 AS jobs
+FROM mbedfx_counters
+WHERE timestamp > NOW() - INTERVAL '7' DAY
+  AND blob1 = 'yt' AND blob2 = 'phase_times' AND blob5 = 'ok' AND double2 > 20000
+ORDER BY timestamp
+```
+
+```sql
+SELECT if(double2 > 20000, '4: over 20 s', if(double2 > 15000, '3: 15-20 s',
+    if(double2 > 10000, '2: 10-15 s', '1: under 10 s'))) AS runs,
+  SUM(_sample_interval) AS n,
+  sumIf(_sample_interval, double7 >= 7000) AS long_waits,
+  sumIf(_sample_interval, double18 > 1) AS shared_cpu,
+  quantileExactWeighted(0.5)(double7, _sample_interval) AS wait,
+  quantileExactWeighted(0.5)(double6, _sample_interval) AS js,
+  quantileExactWeighted(0.5)(double8, _sample_interval) AS dl,
+  quantileExactWeighted(0.5)(double2 - double7, _sample_interval) AS run_without_wait
+FROM mbedfx_counters
+WHERE timestamp > NOW() - INTERVAL '7' DAY
+  AND blob1 = 'yt' AND blob2 = 'phase_times' AND blob5 = 'ok'
+GROUP BY runs ORDER BY runs
+```
+
+In a Preview without an account on 2026-12-26, six of 54 runs took over 20 seconds. Four of them had waited 12 to
+14 s, and the other two were slow downloads. In North America 37 of 42 muxes waited 2 to 5 s and five waited 12 to
+14. In Taipei all 12 waited `0`, and their downloads were slower. 7 seconds sits in that gap, low enough that a
+long ad still counts after a slow JS challenge.
+
+The third query compares new containers with old ones. The container's age when the run began is
+`double3 - double2 / 1000`. Expect `old` to be nearly empty: containers stop after five idle minutes since
+2026-12-26, so one only gets past ten if requests keep coming.
+
+```sql
+-- Containers under two minutes old and over ten. Long waits are counted, because a median would hide them, and
+-- per location, because some get no ads.
+SELECT if(double3 - double2 / 1000 < 120, 'young', 'old') AS age, blob6 AS location,
+  SUM(_sample_interval) AS n,
+  sumIf(_sample_interval, double7 >= 7000) AS long_waits,
+  quantileExactWeighted(0.5)(double2, _sample_interval) AS run,
+  quantileExactWeighted(0.5)(double2 - double7, _sample_interval) AS run_without_wait,
+  quantileExactWeighted(0.5)(double4, _sample_interval) AS start,
+  quantileExactWeighted(0.5)(double5, _sample_interval) AS api,
+  quantileExactWeighted(0.5)(double6, _sample_interval) AS js,
+  quantileExactWeighted(0.5)(double8, _sample_interval) AS dl,
+  quantileExactWeighted(0.5)(double9, _sample_interval) AS ffmpeg,
+  quantileExactWeighted(0.5)(double10, _sample_interval) / 1000000 AS mb
+FROM mbedfx_counters
+WHERE timestamp > NOW() - INTERVAL '7' DAY
+  AND blob1 = 'yt' AND blob2 = 'phase_times' AND blob5 = 'ok' AND double18 = 1
+  AND (double3 - double2 / 1000 < 120 OR double3 - double2 / 1000 > 600)
+GROUP BY age, location ORDER BY age, location
 ```
 
 ### `card_gave_up`
@@ -606,6 +704,7 @@ Most of these mean nothing as absolute numbers, and several mislead when read al
 | `plugin_recovered` / `caption_recovered` | The second and third Facebook post surfaces. `plugin_recovered` is Meta's embed fragment, which measured 33 of 35 sampled post urls on 2026-08-12 and carries every `/photo/?fbid=` url the page surface answers with a login wall. `caption_recovered` is the narrow last resort (a page with a byline and a caption and no `og:image`), answers 2 of those 35 and fires on 1 of them, because the plugin reaches the other first and returns before this read runs. Expect it to stay small. | each other, and `fb`/`ok` |
 | `body_feed` / `body_crawler` / `body_archive` / `body_cut` / `body_none` / `body_unknown` | Where a Reddit post's body came from when its embed page carried none (picture, gallery, video, link and crosspost posts; `src/platforms/reddit/caption.ts`), once per post-cache miss on `rd`. `feed` and `crawler` are Reddit's whole text, `archive` the Arctic Shift archive completing a body Reddit cut (on the embed path, the one outcome that sent a post id to a third party; on the archive path every card already has, see `embed_refused`), `cut` Reddit's text ending in `…`, `none` a post with no body. Counted on the archive path too, for every card whose body is not `[spoiler]`. `body_unknown` rising means Reddit stopped answering Worker egress on its crawler page, and every such card has quietly lost its caption, and every crosspost of a Reddit video its video (the poster is that page's og:image). | each other; `body_archive` against `body_feed` (the feed's one-request-per-minute ration being spent by other tenants) |
 | `embed_refused` | embed.reddit.com refused the request (its block page, or a 403, 429 or 5xx with no post in it) rather than answering about the post, once per post-cache miss on `rd`, so the card went to the archive path: the Arctic Shift archive's record, rendered only when Reddit's live crawler page shows the same title (`src/platforms/reddit/normalize.ts`, "Archive path"). Every such miss sends the post id to that third party. Added 2026-10-25; the block began on 2026-10-22 and only the scheduled check noticed. Falling to zero means Reddit lifted the block and the full embed render is back by itself. | `assert_fail` on `rd` beside it: a refusal the archive could not carry either (no record yet, the archive or the crawler page down, or a title Reddit no longer shows) |
+| `container_again` | A container stopped in the middle of a request, or just before it, and the second try worked (`src/container.ts`). Platform and client are `none`. Added 2026-12-26. A failed second try writes no row of its own. | the rollouts list: a few around a deploy are normal, a steady trickle means containers are crashing |
 | `relay_ok` / `relay_fallback` | A Reddit request through the owner's relay on Google Cloud Run (`src/platforms/reddit/relay.ts`, `relay/server.mjs`), one per request, on `rd` with client `none`: the embed page, the archive and the feed go through it once `REDDIT_RELAY_URL` and `REDDIT_RELAY_KEY` are set. `relay_ok` is an answer the relay marked as the upstream's; `relay_fallback` one it could not give (a wrong key, the relay down or slower than 2.5 s, Cloud Run's own error page), after which the request went direct. Added 2026-10-26. A failing relay falls back silently by design, so `relay_fallback` rising is the only sign of it: those cards are back on the rate-limited archive path. | each other; `embed_refused` falling once the relay carries the embed page, if Reddit serves that address |
 | `link_ok` / `link_fail` / `link_pending` | A Reddit link post's linked post, per render (`linkedFor`, `src/worker.ts`): its media went on the card, it came back empty, or it missed the render's budget. Either of the last two leaves the card uncached unless the linked post is behind a private or age wall, so the next render asks again. A composed card's `card_degraded` is counted under `rd`, beside its `ok`; its `card_promised` under the video's platform, beside `video_ok`. | each other; `link_pending` against `link_ok` is the share of first pastes that lose the video to the extra fetch |
 | `translated` / `translate_fallback` | Which engine served a translation, Google or Workers AI as the fallback. One row per engine answer, so one paste can write two. Since 2026-12-23 `blob4` says which render asked. | each other |
