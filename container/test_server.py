@@ -1813,6 +1813,32 @@ class Stopping(unittest.TestCase):
             self.proc.terminate()
             self.assertEqual(self.proc.wait(15), 0)
 
+    def test_a_reader_that_reads_on_too_late_gets_no_error_in_the_middle_of_the_video(self):
+        self._start(extra=30_000_000)
+        with socket.create_connection(("127.0.0.1", self.port), timeout=10) as s:
+            body = json.dumps({"page": PAGE}).encode()
+            s.sendall(b"POST /resolve HTTP/1.1\r\nhost: x\r\ncontent-length: %d\r\n\r\n" % len(body) + body)
+            got = s.recv(64)
+            time.sleep(1.5)   # the write gives up after 1
+            while True:
+                try:
+                    chunk = s.recv(1 << 20)
+                except ConnectionResetError:
+                    break
+                if not chunk:
+                    break
+                got += chunk
+        self.assertIn(b" 200 ", got)
+        self.assertLess(len(got), 30_000_000, "it was cut")
+        self.assertNotIn(b'"error"', got)
+
+    def test_a_second_request_on_the_connection_still_gets_its_error(self):
+        self._start()
+        with socket.create_connection(("127.0.0.1", self.port), timeout=10) as s:
+            for path, status in ((b"/health", b"200"), (b"/nope", b"404")):
+                s.sendall(b"GET %s HTTP/1.1\r\nhost: x\r\n\r\n" % path)
+                self.assertIn(b" " + status + b" ", s.recv(4096))
+
     def test_quiet_is_counted_from_the_last_work_and_not_from_the_signal(self):
         work, done = srv._Work(), []
         def one(after, takes):

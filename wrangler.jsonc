@@ -72,7 +72,7 @@
     // included, and one sleeps after 5 minutes with nothing to do (IDLE_S in src/container.ts). Four slots
     // awake around the clock is modelled at about $166/month on standard-2 and $29 on basic, on top of
     // Workers Paid. The public instance's traffic comes to about $30 on standard-2, and most of that is the
-    // half-hourly check, which wakes two containers each time.
+    // half-hourly check, which usually wakes three containers.
     //
     // max_instances is a ceiling, not a bill. src/worker.ts spreads every container call over
     // RESOLVER_SLOTS (4) names per RESOLVER_GENERATION, so steady state is 4, and after a deploy the

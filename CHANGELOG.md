@@ -241,8 +241,10 @@ Nobody else has anything to do.
   a month where it was $163. The first video after a quiet spell is ready about 1.5 seconds later, because
   a container has to start first. Some starts are slower: of 50 on the test day, one took 6.5 seconds and
   one more than 12. To keep containers awake, raise `IDLE_S` in `src/container.ts`.
-- **A deploy no longer cuts a download that is running.** A container that is being replaced now finishes
-  its downloads first. A test deploy replaced all four during 119 downloads and cut none.
+- **A deploy lets running downloads finish.** A container that is being replaced now finishes its
+  downloads first. A test deploy replaced all four during 119 downloads and cut none. A download still
+  running 5 minutes after a deploy can be cut, because Cloudflare then resets the Durable Object it
+  goes through.
 - **mbedfx.app's containers stay in North America.** TikTok gives a container in Europe no video
   address, and Discord then draws the plainer card. A container that wakes up can land anywhere, so
   `wrangler.production.jsonc` now limits the regions. `wrangler.jsonc` doesn't; `docs/SELF-HOSTING.md`

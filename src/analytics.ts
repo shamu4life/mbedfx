@@ -136,6 +136,9 @@ export type Outcome2 =
   // no card ever says which url it names. `tt_twohop` climbing while `tt_onehop` sits at zero is the
   // one signal that would have said so on day one.
   | 'tt_onehop' | 'tt_twohop'
+  // A request whose container went away under it and that worked when it was asked again (src/container.ts). Platform
+  // and client are `none`: the container's object knows neither.
+  | 'container_again'
   // WHICH PATH DISCORD FETCHES A STATUS FROM, counted from the /_wait experiment documents only
   // (platform `none`). The activity link advertises `/users/{handle}/statuses/{id}`; this codebase
   // has asserted since Phase 1 that Discord ignores it and calls `/api/v1/statuses/{id}`, and
@@ -833,6 +836,11 @@ export type MuxOutcome = Extract<Outcome2, `mux_${string}`>
  */
 export function countRelay(env: Env, outcome: 'relay_ok' | 'relay_fallback'): void {
   env.AE?.writeDataPoint({ blobs: ['rd', outcome, 'none'], doubles: [1] })
+}
+
+/** A second try after a lost container that worked. See `container_again` above. */
+export function countContainerAgain(env: Env): void {
+  env.AE?.writeDataPoint({ blobs: ['none', 'container_again', 'none'], doubles: [1] })
 }
 
 export function countMux(env: Env, platform: Platform | 'none', outcome: MuxOutcome, ms: number): void {
