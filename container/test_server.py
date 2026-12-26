@@ -1721,9 +1721,12 @@ srv.socket.getaddrinfo = lambda host, port, **kw: [(socket.AF_INET, socket.SOCK_
 def run(cmd, **kw):
     print("working", flush=True)
     time.sleep(float(sys.argv[2]))
-    open(cmd[cmd.index("-o") + 1], "wb").write(bytes.fromhex(sys.argv[3]))
+    data = bytes.fromhex(sys.argv[3])
+    open(cmd[cmd.index("-o") + 1], "wb").write(data + (8 + int(sys.argv[6])).to_bytes(4, "big") + b"free" + bytes(int(sys.argv[6])))
     return type("R", (), {"returncode": 0, "stdout": b""})()
 srv.subprocess.run = run
+srv.DRAIN_QUIET_S, srv.IDLE_EXIT_S = float(sys.argv[4]), float(sys.argv[5])
+srv.Handler.timeout = 1
 srv._serve()
 """
 
@@ -1744,8 +1747,9 @@ class Stopping(unittest.TestCase):
             self.proc.wait()
             self.proc.stdout.close()
 
-    def _start(self, takes=0.0):
-        self.proc = subprocess.Popen([sys.executable, "-c", SERVER_CODE, srv.__file__, str(takes), WHOLE.hex()],
+    def _start(self, takes=0.0, quiet=srv.DRAIN_QUIET_S, idle=0, extra=0):
+        args = [str(takes), WHOLE.hex(), str(quiet), str(idle), str(extra)]
+        self.proc = subprocess.Popen([sys.executable, "-c", SERVER_CODE, srv.__file__, *args],
                                      stdout=subprocess.PIPE, env={**os.environ, "PORT": str(self.port)})
         for _ in range(100):
             try:
@@ -1765,10 +1769,10 @@ class Stopping(unittest.TestCase):
         started = time.monotonic()
         self.proc.terminate()
         self.assertEqual(self.proc.wait(10), 0)
-        self.assertGreater(time.monotonic() - started, srv.DRAIN_QUIET_S - 0.2, "and not before its last bytes could be sent")
+        self.assertGreater(time.monotonic() - started, 1.5, "and not before its last bytes could be sent")
 
     def test_a_mux_that_is_running_is_finished_and_so_is_one_that_comes_meanwhile(self):
-        self._start(takes=1.5)
+        self._start(takes=1.5, quiet=0.4)   # a mux says nothing for far longer than the quiet this waits for
         got, late = [], []
         first = threading.Thread(target=self._mux, args=(got,))
         first.start()
@@ -1779,8 +1783,35 @@ class Stopping(unittest.TestCase):
         self.assertIsNone(self.proc.poll())
         self._mux(late)
         first.join()
-        self.assertEqual((got, late), ([(200, WHOLE)], [(200, WHOLE)]))
+        whole = WHOLE + b"\0\0\0\x08free"
+        self.assertEqual((got, late), ([(200, whole)], [(200, whole)]))
         self.assertEqual(self.proc.wait(10), 0, "and then it goes")
+
+    def test_with_nothing_to_do_it_leaves_by_itself_and_not_while_it_works(self):
+        """What makes a container sleep. The library's own timer cannot be relied on for it (see LEAVING in server.py)."""
+        self._start(takes=1.6, idle=1)
+        got = []
+        self._mux(got)
+        self.assertEqual(got[0][0], 200, "longer than the idle time, and finished")
+        started = time.monotonic()
+        self.assertEqual(self.proc.wait(10), 0)
+        self.assertGreater(time.monotonic() - started, 0.7)
+
+    def test_it_stays_up_when_nobody_set_a_time(self):
+        self.assertEqual(srv.IDLE_EXIT_S, 0.0)
+        self._start()
+        time.sleep(1.5)
+        self.assertIsNone(self.proc.poll())
+
+    def test_a_reader_that_stops_reading_does_not_keep_it_up(self):
+        self.assertEqual(srv.Handler.timeout, 120)   # the stand-in's is 1, to be done with this sooner
+        self._start(quiet=0.2, extra=30_000_000)
+        with socket.create_connection(("127.0.0.1", self.port)) as s:
+            body = json.dumps({"page": PAGE}).encode()
+            s.sendall(b"POST /resolve HTTP/1.1\r\nhost: x\r\ncontent-length: %d\r\n\r\n" % len(body) + body)
+            self.assertIn(b"200", s.recv(64))
+            self.proc.terminate()
+            self.assertEqual(self.proc.wait(15), 0)
 
     def test_quiet_is_counted_from_the_last_work_and_not_from_the_signal(self):
         work, done = srv._Work(), []

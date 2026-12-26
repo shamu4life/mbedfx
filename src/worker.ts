@@ -2478,7 +2478,7 @@ const RESOLVER_SLOTS = 4
 // failing. Six minutes of deliberate quiet did not clear it; `/_media/` still answered 503 and the
 // probe still answered 501, on an image that had been correct for ten minutes.
 // CORRECTED 2026-12-26: it was not the traffic. No amount of quiet could have cleared it, because `sleepAfter` only
-// sends SIGTERM and server.py, as process 1, never received one (container/server.py, STOPPING WHEN ASKED).
+// sends SIGTERM and server.py, as process 1, never received one (container/server.py, LEAVING).
 //
 // THE COST IS PAID TO END AN OUTAGE RATHER THAN TO AVOID A WRONG RECORD, which is a use this constant
 // has not been put to before and is worth naming so the next reader does not think the records were
@@ -2657,11 +2657,16 @@ export const META_GENERATION = 'g13'
  * attacker-influenced, the container is a separate program that can change independently, and the
  * value goes on to become og:video — so the rule that produced today's url is applied to tomorrow's
  * too, in the file that ships it.
+ *
+ * BOUNDED SINCE 2026-12-26, when containers began to sleep. The head waits for this, a container that has to be woken
+ * first takes about two seconds, and one that will not start holds the library for half a minute. Past the bound the
+ * card keeps the two-hop url, and the container is awake for the next one.
  */
+const AWEME_VIA_CONTAINER_MS = 3000
 function awemeViaContainer(env: Env, ref: PostRef): AwemeResolver | undefined {
   const resolver = env.MEDIA_RESOLVER
   if (!resolver) return undefined
-  return async (url: string) => {
+  const ask = async (url: string): Promise<string | null> => {
     try {
       const headers: Record<string, string> = { 'content-type': 'application/json' }
       if (env.RESOLVER_SECRET) headers['x-resolver-secret'] = env.RESOLVER_SECRET
@@ -2684,6 +2689,7 @@ function awemeViaContainer(env: Env, ref: PostRef): AwemeResolver | undefined {
       return null
     }
   }
+  return url => deadline(ask(url), AWEME_VIA_CONTAINER_MS)
 }
 
 /**

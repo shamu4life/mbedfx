@@ -1,5 +1,6 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
+import { readFileSync } from 'node:fs'
 import { registerHooks } from 'node:module'
 
 /**
@@ -15,6 +16,14 @@ registerHooks({
     : next(spec, ctx)),
 })
 const { MediaResolver } = await import('../src/container.ts')
+
+test('THE CONTAINER IS TOLD HOW LONG TO STAY, by the one number that also sets the library\'s timer', () => {
+  const object = new MediaResolver({}, {})
+  assert.equal(object.sleepAfter, 300)
+  assert.deepEqual(object.envVars, { IDLE_EXIT_S: '300' })
+  const py = readFileSync(new URL('../container/server.py', import.meta.url), 'utf8')
+  assert.match(py, /os\.environ\.get\("IDLE_EXIT_S", "0"\)/, 'under the name server.py reads')
+})
 
 const gone = () => new Response('Container suddenly disconnected, try again', { status: 500 })
 const video = () => new Response('MP4', { headers: { 'content-type': 'video/mp4' } })

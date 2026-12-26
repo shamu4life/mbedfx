@@ -107,7 +107,7 @@ PROC_TIMEOUT = int(os.environ.get("PROC_TIMEOUT", "120"))     # per-subprocess w
 #   - the caller is the MuxRunner alarm handler, which Cloudflare gives 15 minutes.
 #   - Cloudflare's limits page says "There is no set time limit on individual subrequests"
 #     (quoted in src/smoke.ts, read 2026-08-12).
-#   - `sleepAfter` is an IDLE timer; an instance serving a request is not idle (_serve and STOPPING WHEN ASKED below).
+#   - `sleepAfter` is an IDLE timer; an instance serving a request is not idle (see LEAVING below).
 #   - UNTESTED: no request through this binding has actually run past 180s in production. If some
 #     ceiling does sit between the Worker and the container below 360s, the effective wall is that
 #     one — the change is still a strict improvement over 180, but the arithmetic above would want a
@@ -1549,20 +1549,25 @@ def _ffmpeg_version():
         return "unknown"
 
 
-# STOPPING WHEN ASKED (2026-12-26). This process is process 1 of its container, and the kernel does not deliver a signal
-# to process 1 that it has no handler for. Python installs none for SIGTERM, so every SIGTERM was dropped, and SIGTERM
-# is all that src/container.ts's `sleepAfter` sends (@cloudflare/containers 0.3.7, Container.stop) and the first thing
-# a rollout sends. So no container ever slept, whatever sleepAfter said: one ran from 12-17 to 12-23 through hours with
-# nothing to do. And a deploy cut whatever its old containers were downloading.
+# LEAVING: WHEN IDLE, AND WHEN ASKED (2026-12-26). Until that day no container ever slept, whatever `sleepAfter` in
+# src/container.ts said. One ran from 12-17 to 12-23 through hours with nothing to do. There were two reasons:
 #
-# NOTHING IS REFUSED ON THE WAY OUT. A Durable Object has one container, so work turned away here would have nowhere
-# else to go until this process is gone. It is served, and the process leaves at the first moment that nothing has run
-# for DRAIN_QUIET_S. A rollout allows 15 minutes for that (developers.cloudflare.com/containers/configuration/rollouts),
-# and one page mux takes MUX_PAGE_TIMEOUT at most. For `sleepAfter` that moment is now: the library sends the signal
-# only when no request is running, a long mux included, because it counts one as running until its last byte is out.
+#   - `sleepAfter` only sends SIGTERM (@cloudflare/containers 0.3.7, Container.stop), and this process is process 1 of
+#     its container. The kernel gives process 1 no signal it has no handler for, and Python installs none for SIGTERM.
+#   - the library sends it only when it counts no request as running, and a request that is cut stays counted: the code
+#     that would count it out is cut with it. Seen in a Preview with the first reason fixed: three of the four objects
+#     slept, and the one that had had a request cancelled stayed up. A mux still running 30 s after its card is cut.
 #
-# NOT AT ONCE, for the last bytes: write() returns when the kernel has them, and the machine they are in goes with this
-# process.
+# SO THIS PROCESS KEEPS THE TIME ITSELF. It is the one place that knows whether anything is running. IDLE_EXIT_S after
+# the last work ended it leaves, and SIGTERM, which is also how a rollout begins, only shortens that to DRAIN_QUIET_S.
+#
+# NEVER WITH WORK RUNNING, a six-minute mux included, and NOTHING IS REFUSED ON THE WAY OUT. A Durable Object has one
+# container, so work turned away here would have nowhere else to go until this process is gone. A rollout allows 15
+# minutes (developers.cloudflare.com/containers/configuration/rollouts) and a page mux takes MUX_PAGE_TIMEOUT at most.
+#
+# NOT THE MOMENT THE LAST WORK ENDS, because write() returns when the kernel has the bytes, and the machine they are in
+# goes with this process.
+IDLE_EXIT_S = float(os.environ.get("IDLE_EXIT_S", "0"))   # 0: never, for whoever runs this beside something else
 DRAIN_QUIET_S = 2.0
 
 
@@ -1576,7 +1581,6 @@ class _Work:
     def __enter__(self):
         with self._changed:
             self._running += 1
-            self._changed.notify_all()
 
     def __exit__(self, *exc):
         with self._changed:
@@ -1584,27 +1588,28 @@ class _Work:
             self._changed.notify_all()
 
     def wait_quiet(self, seconds: float) -> None:
-        """Returns once nothing has run for `seconds` on end."""
+        """Returns once nothing has run, and nothing has ended, for `seconds`."""
         with self._changed:
-            while True:
-                self._changed.wait_for(lambda: self._running == 0)
-                if not self._changed.wait(seconds) and self._running == 0:
-                    return
+            while self._changed.wait(seconds) or self._running:
+                pass
 
 
 _work = _Work()
 
 
-def _leave_when_quiet(*_signal) -> None:
-    """The SIGTERM handler. In a thread, because a handler runs in the main one, which is the one accepting requests."""
+def _leave_after(seconds: float) -> None:
+    """Ends the process once nothing has run for `seconds`. In a thread: this one accepts requests, and runs handlers."""
     def leave():
-        _work.wait_quiet(DRAIN_QUIET_S)
+        _work.wait_quiet(seconds)
         os._exit(0)
     threading.Thread(target=leave, daemon=True).start()
 
 
 class Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
+    # For one read or write on the socket, not for a request: a reader that stops reading without hanging up would
+    # otherwise hold its thread, and this process, for ever.
+    timeout = 120
 
     def log_message(self, format, *args):  # no request logging (privacy: no urls in logs)
         pass
@@ -1833,7 +1838,9 @@ class Handler(BaseHTTPRequestHandler):
 
 
 def _serve() -> None:
-    signal.signal(signal.SIGTERM, _leave_when_quiet)
+    signal.signal(signal.SIGTERM, lambda *_: _leave_after(DRAIN_QUIET_S))
+    if IDLE_EXIT_S > 0:
+        _leave_after(IDLE_EXIT_S)
     port = int(os.environ.get("PORT", "8080"))
     ThreadingHTTPServer(("0.0.0.0", port), Handler).serve_forever()
 
