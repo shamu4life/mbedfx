@@ -382,7 +382,7 @@ from an image that doesn't send the `x-mux-phases` header yet.
 | `double4` | starting yt-dlp, up to its first line |
 | `double5` | YouTube's page and player requests |
 | `double6` | solving the JS challenge |
-| `double7` | waiting because YouTube said to: yt-dlp sleeps for as long as the ad in front of the video |
+| `double7` | waiting for the ad in front of the video: what is left of it when the download is ready to start, not its length (see below) |
 | `double8` | connecting to the video servers and downloading |
 | `double9` | ffmpeg putting the file together |
 | `double10` | bytes in the finished file, `0` on a `fail` |
@@ -391,20 +391,58 @@ from an image that doesn't send the `x-mux-phases` header yet.
 | `double13`, `double14`, `double15` | ms of CPU time spent working, waiting for the disk, and taken by the host for others, over the run and the whole container |
 | `double16` | ms the container was held back by its CPU limit during the run |
 | `double17` | that limit, in percent of one CPU |
-| `double18` | the most muxes that ran in the container at once during this one, itself included |
+| `double18` | the most jobs that ran in the container at once during this one, itself included: muxes of any platform, metadata calls and `/_clients` |
 
-In a Preview without an account on 2026-12-26, `double7` was 2 to 5 seconds on 37 of 42 muxes in North America
-and 12 to 14 on the other five. It was `0` on all 12 in Taipei, where the download itself was slower.
+yt-dlp fixes the moment a download may start when YouTube's player answers: after the ad, or once it can be
+skipped. It then solves the JS challenge and sleeps through what is left, so a slower challenge shortens
+`double7` without making the run any faster. With the challenge slowed by 6 s in a test, the wait went from 3 s to 0
+and the run from 9.4 to 13 s. Read `double7` next to `double6`. A `0` can mean no ad, or one that was already over.
 
-A number the container couldn't read is `-1`. Two muxes in one container share a CPU, so compare rows whose
-`double18` is `1`. The container's age when the run began is `double3 - double2 / 1000`:
+A number the container couldn't read is `-1`, and `double18` above `1` means the mux shared its CPU.
+
+Two queries show whether slow runs are ads. The first lists every run over 20 seconds and how much of it was the
+wait. The second puts them beside all the others:
 
 ```sql
--- Where the time goes, in containers under two minutes old and in ones over ten. The wait is short or long
--- with little between, so it is counted and not averaged, and per location because some get no ads.
+SELECT timestamp, blob4 AS slot, blob6 AS location, double2 AS run, double7 AS wait,
+  round(100 * double7 / double2) AS wait_percent, double6 AS js, double8 AS dl,
+  double10 / 1000000 AS mb, double18 AS jobs
+FROM mbedfx_counters
+WHERE timestamp > NOW() - INTERVAL '7' DAY
+  AND blob1 = 'yt' AND blob2 = 'phase_times' AND blob5 = 'ok' AND double2 > 20000
+ORDER BY timestamp
+```
+
+```sql
+SELECT if(double2 > 20000, '4: over 20 s', if(double2 > 15000, '3: 15-20 s',
+    if(double2 > 10000, '2: 10-15 s', '1: under 10 s'))) AS runs,
+  SUM(_sample_interval) AS n,
+  sumIf(_sample_interval, double7 >= 7000) AS long_waits,
+  sumIf(_sample_interval, double18 > 1) AS shared_cpu,
+  quantileExactWeighted(0.5)(double7, _sample_interval) AS wait,
+  quantileExactWeighted(0.5)(double6, _sample_interval) AS js,
+  quantileExactWeighted(0.5)(double8, _sample_interval) AS dl,
+  quantileExactWeighted(0.5)(double2 - double7, _sample_interval) AS run_without_wait
+FROM mbedfx_counters
+WHERE timestamp > NOW() - INTERVAL '7' DAY
+  AND blob1 = 'yt' AND blob2 = 'phase_times' AND blob5 = 'ok'
+GROUP BY runs ORDER BY runs
+```
+
+In a Preview without an account on 2026-12-26, six of 54 runs took over 20 seconds. Four of them had waited 12 to
+14 s, and the other two were slow downloads. In North America 37 of 42 muxes waited 2 to 5 s and five waited 12 to
+14. In Taipei all 12 waited `0`, and their downloads were slower. 7 seconds sits in that gap, low enough that a
+long ad still counts after a slow JS challenge.
+
+The third query compares new containers with old ones. The container's age when the run began is
+`double3 - double2 / 1000`:
+
+```sql
+-- Containers under two minutes old and over ten. Long waits are counted, because a median would hide them, and
+-- per location, because some get no ads.
 SELECT if(double3 - double2 / 1000 < 120, 'young', 'old') AS age, blob6 AS location,
   SUM(_sample_interval) AS n,
-  sumIf(_sample_interval, double7 >= 10000) AS long_waits,
+  sumIf(_sample_interval, double7 >= 7000) AS long_waits,
   quantileExactWeighted(0.5)(double2, _sample_interval) AS run,
   quantileExactWeighted(0.5)(double2 - double7, _sample_interval) AS run_without_wait,
   quantileExactWeighted(0.5)(double4, _sample_interval) AS start,

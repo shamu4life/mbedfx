@@ -1636,8 +1636,11 @@ class PhaseClock(unittest.TestCase):
         self.assertEqual([got[k] for k in ("busy", "iowait", "steal", "throttled")], ["6900", "120", "30", "1200"])
 
     def test_the_disk_read_stops_when_the_disk_is_slow(self):
-        reads = []
+        reads, me, pread = [], threading.get_ident(), srv.os.pread
         def slow(fd, n, at):
+            # THIS TEST'S READS ONLY. A test that posts a mux leaves its disk read going in a thread of its own.
+            if threading.get_ident() != me:
+                return pread(fd, n, at)
             reads.append(at)
             time.sleep(0.012)
             return b"x" * n
@@ -1674,6 +1677,23 @@ class PhaseClock(unittest.TestCase):
         srv._leave_peer(c)
         srv._leave_peer(d)
         self.assertEqual(srv._peers, [])
+        # A metadata call and the client probe are a yt-dlp on the same CPU, so they are seen, and are gone after.
+        real, seen = (srv._meta_page, srv._probe_clients), []
+        def works(*a):
+            seen.append(srv._enter_peer().most)
+            srv._leave_peer(srv._peers[-1])
+            return {}
+        def fails(*a):
+            works()
+            raise srv.subprocess.CalledProcessError(1, "yt-dlp")
+        srv._meta_page = srv._probe_clients = works
+        try:
+            statuses = [_drive_post({"page": PAGE, "meta": True})[0], _drive_post({"probe": True})[0]]
+            srv._meta_page = fails
+            statuses.append(_drive_post({"page": PAGE, "meta": True})[0])
+        finally:
+            srv._meta_page, srv._probe_clients = real
+        self.assertEqual((statuses, seen, srv._peers), ([200, 200, 502], [2, 2, 2], []))
         # Every way out of the handler gives its place back, another platform's included.
         for body in ({"page": PAGE}, {"video": "https://cdn.example/v.mp4"}, {"nothing": 1}):
             self._writes(fail=b"ERROR: x")

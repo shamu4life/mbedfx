@@ -32,7 +32,7 @@ and off Cloudflare over the compose network. It is never a public route.
   pass through unjudged.
 - 4xx/5xx `application/json` `{"error"}` means the Worker falls back to the cover still.
 - A YouTube `{page}` mux also answers with an `x-mux-phases` header, whether it worked or yt-dlp failed. It
-  says how long each part of the run took, how fast the machine was, and how many muxes shared it, as
+  says how long each part of the run took, how fast the machine was, and how many jobs shared it, as
   `name=number` pairs. The Worker turns it into a `phase_times` row (`docs/METRICS.md`). The timing comes
   from the lines yt-dlp prints, so those muxes run with `--no-progress` where the others have `--quiet`.
 - `GET /health` answers `200 ok`.
