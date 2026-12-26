@@ -767,6 +767,13 @@ export interface Env {
 export type TranslateSeam = 'head' | 'activity' | 'card'
 
 /**
+ * HOW THE CONTAINER ANSWERED FOR A TIKTOK'S ADDRESS, beside `tt_onehop` and `tt_twohop`. `late` is the one to watch now
+ * that containers sleep: no answer in AWEME_VIA_CONTAINER_MS. `refused`: TikTok answered without an address we use.
+ * `neterr`: the container could not reach TikTok. `down`: the container call failed. Empty when it wasn't asked.
+ */
+export type HopNote = 'found' | 'refused' | 'neterr' | 'late' | 'down'
+
+/**
  * Counters only. No URLs, no post IDs, no IPs, no verbatim user agents.
  *
  * The historically demonstrated way a fixer dies is not lawyers — it is logging.
@@ -786,12 +793,12 @@ export type TranslateSeam = 'head' | 'activity' | 'card'
  */
 export function count(
   env: Env, platform: Platform | 'none', outcome: Outcome2, client: ClientClass, double2?: number,
-  mark?: ProbeMark | TranslateSeam,
+  mark?: ProbeMark | TranslateSeam | HopNote,
 ): void {
   // double2 is optional and documented per outcome (docs/METRICS.md): a duration on card_promised,
   // a join code or a wait on the video_* rows. Every other caller leaves it unset.
   // `mark` is blob4: the account-pool probe's own reads (POOL_PROBE_MARK, src/poolprobe.ts) and the
-  // translate rows (TranslateSeam). No outcome is written with both.
+  // translate rows (TranslateSeam), and a TikTok's hop count (HopNote). No outcome is written with two.
   env.AE?.writeDataPoint({
     blobs: mark ? [platform, outcome, client, mark] : [platform, outcome, client],
     doubles: double2 === undefined ? [1] : [1, double2],

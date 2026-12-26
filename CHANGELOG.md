@@ -234,6 +234,18 @@ Nobody else has anything to do.
 
 ### Fixed
 
+- **An idle container goes to sleep.** The containers that download and join videos were meant to stop
+  after 5 minutes with nothing to do. None ever did, because they ignored the signal that asks them to.
+  mbedfx.app's four ran 94 container-hours a day for about five minutes of CPU. They now stop by
+  themselves. Over the requests of 2026-11-26 to 12-22 that would have been 17 hours a day, and about $30
+  a month where it was $163. The first video after a quiet spell is ready about 1.5 seconds later, because
+  a container has to start first. The slowest of 14 starts measured took 6.5 seconds. To keep containers
+  awake, raise `IDLE_S` in `src/container.ts`.
+- **A deploy no longer cuts a download that is running.** A container that is being replaced now finishes
+  its downloads first. A test deploy replaced all four during 119 downloads and cut none.
+- **A TikTok card can't be held up by a container that won't start.** It waits 3 seconds for the
+  container's answer, then uses an address that takes Discord two redirects to follow. Until now nothing
+  limited the wait.
 - **YouTube videos pasted once are ready sooner after a refusal.** YouTube refuses mbedfx.app's
   downloads on and off with "Sign in to confirm you're not a bot", even with a working account: 13 of
   23 in one 15-minute stretch on 2026-12-24. The refusal takes about 2 seconds and asking again often

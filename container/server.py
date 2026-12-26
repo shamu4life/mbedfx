@@ -42,6 +42,7 @@ import os
 import random
 import re
 import shutil
+import signal
 import socket
 import struct
 import subprocess
@@ -106,7 +107,7 @@ PROC_TIMEOUT = int(os.environ.get("PROC_TIMEOUT", "120"))     # per-subprocess w
 #   - the caller is the MuxRunner alarm handler, which Cloudflare gives 15 minutes.
 #   - Cloudflare's limits page says "There is no set time limit on individual subrequests"
 #     (quoted in src/smoke.ts, read 2026-08-12).
-#   - `sleepAfter` (5m) is an IDLE timer; an instance serving a request is not idle.
+#   - `sleepAfter` is an IDLE timer; an instance serving a request is not idle (see LEAVING below).
 #   - UNTESTED: no request through this binding has actually run past 180s in production. If some
 #     ceiling does sit between the Worker and the container below 360s, the effective wall is that
 #     one — the change is still a strict improvement over 180, but the arithmetic above would want a
@@ -1139,7 +1140,7 @@ def _meta_page(page: str, jar=None) -> dict:
     # and caption available (measured 2026-07-25: uploader 'PhillyBanana ', description 'Are you
     # "Disturbed"', against a title of '3.9K reactions · 292 shares | Are you "Disturbed" | PhillyBanana').
     # CHANGING THIS DICT REQUIRES BUMPING BOTH GENERATIONS in src/worker.ts. RESOLVER_GENERATION,
-    # because pooled instances keep running the image they booted with until sleepAfter, so otherwise
+    # because a pooled instance keeps running the image it booted with until it sleeps or is replaced, so otherwise
     # the new fields just stay undefined. And META_GENERATION, because records already persisted in the
     # OLD shape are read back for up to 30 days. They were one string until 2026-08-29 and the reason
     # given here only ever covered the first of the two.
@@ -1548,8 +1549,67 @@ def _ffmpeg_version():
         return "unknown"
 
 
+# LEAVING: WHEN IDLE, AND WHEN ASKED (2026-12-26). Until that day no container ever slept, whatever `sleepAfter` in
+# src/container.ts said. One ran from 12-17 to 12-23 through hours with nothing to do. There were two reasons:
+#
+#   - `sleepAfter` only sends SIGTERM (@cloudflare/containers 0.3.7, Container.stop), and this process is process 1 of
+#     its container. The kernel gives process 1 no signal it has no handler for, and Python installs none for SIGTERM.
+#   - the library sends it only when it counts no request as running, and a request that is cut stays counted: the code
+#     that would count it out is cut with it. Seen in a Preview with the first reason fixed: three of the four objects
+#     slept, and the one that had had a request cancelled stayed up. A mux still running 30 s after its card is cut.
+#
+# SO THIS PROCESS KEEPS THE TIME ITSELF. It is the one place that knows whether anything is running. IDLE_EXIT_S after
+# the last work ended it leaves, and SIGTERM, which is also how a rollout begins, only shortens that to DRAIN_QUIET_S.
+#
+# NEVER WITH WORK RUNNING, a six-minute mux included, and NOTHING IS REFUSED ON THE WAY OUT. A Durable Object has one
+# container, so work turned away here would have nowhere else to go until this process is gone. A rollout allows 15
+# minutes (developers.cloudflare.com/containers/configuration/rollouts) and a page mux takes MUX_PAGE_TIMEOUT at most.
+#
+# NOT THE MOMENT THE LAST WORK ENDS, because write() returns when the kernel has the bytes, and the machine they are in
+# goes with this process.
+IDLE_EXIT_S = float(os.environ.get("IDLE_EXIT_S", "0"))   # 0: never, for whoever runs this beside something else
+DRAIN_QUIET_S = 2.0
+
+
+class _Work:
+    """How many requests are being answered, and a way to wait for none."""
+
+    def __init__(self):
+        self._changed = threading.Condition()
+        self._running = 0
+
+    def __enter__(self):
+        with self._changed:
+            self._running += 1
+
+    def __exit__(self, *exc):
+        with self._changed:
+            self._running -= 1
+            self._changed.notify_all()
+
+    def wait_quiet(self, seconds: float) -> None:
+        """Returns once nothing has run, and nothing has ended, for `seconds`."""
+        with self._changed:
+            while self._changed.wait(seconds) or self._running:
+                pass
+
+
+_work = _Work()
+
+
+def _leave_after(seconds: float) -> None:
+    """Ends the process once nothing has run for `seconds`. In a thread: this one accepts requests, and runs handlers."""
+    def leave():
+        _work.wait_quiet(seconds)
+        os._exit(0)
+    threading.Thread(target=leave, daemon=True).start()
+
+
 class Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
+    # For one read or write on the socket, not for a request: a reader that stops reading without hanging up would
+    # otherwise hold its thread, and this process, for ever.
+    timeout = 120
 
     def log_message(self, format, *args):  # no request logging (privacy: no urls in logs)
         pass
@@ -1581,6 +1641,10 @@ class Handler(BaseHTTPRequestHandler):
             self._json_error(404, "not found")
 
     def do_POST(self):
+        with _work:
+            self._answer()
+
+    def _answer(self):
         if self.path != "/resolve":
             return self._json_error(404, "not found")
         if RESOLVER_SECRET and self.headers.get("x-resolver-secret") != RESOLVER_SECRET:
@@ -1773,6 +1837,13 @@ class Handler(BaseHTTPRequestHandler):
                 pass
 
 
-if __name__ == "__main__":
+def _serve() -> None:
+    signal.signal(signal.SIGTERM, lambda *_: _leave_after(DRAIN_QUIET_S))
+    if IDLE_EXIT_S > 0:
+        _leave_after(IDLE_EXIT_S)
     port = int(os.environ.get("PORT", "8080"))
     ThreadingHTTPServer(("0.0.0.0", port), Handler).serve_forever()
+
+
+if __name__ == "__main__":
+    _serve()

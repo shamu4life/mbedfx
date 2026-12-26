@@ -56,7 +56,7 @@
     { "binding": "MEDIA_CACHE", "bucket_name": "mbedfx-selfhost-media" }
   ],
   "containers": [
-    // NO ENVIRONMENT FROM THE WORKER. src/container.ts sets no envVars, so a RESOLVER_SECRET Worker
+    // NO SECRET FROM THE WORKER. src/container.ts passes only IDLE_EXIT_S, so a RESOLVER_SECRET Worker
     // secret is sent as a header the container ignores. Only the binding reaches the container. See
     // container/README.md, "Deploying it".
     //
@@ -69,9 +69,10 @@
     // and show the cover still.
     //
     // COST. Instances bill memory and disk on provisioned size for as long as they are awake, idle
-    // included; src/container.ts sleeps one after 5 minutes without a request. Four slots awake around
-    // the clock is modelled at about $166/month on standard-2 and $29 on basic, on top of Workers Paid.
-    // A quiet instance costs a fraction of that, but the half-hourly check can wake a container too.
+    // included, and one sleeps after 5 minutes with nothing to do (IDLE_S in src/container.ts). Four slots
+    // awake around the clock is modelled at about $166/month on standard-2 and $29 on basic, on top of
+    // Workers Paid. The public instance's traffic comes to about $30 on standard-2, and most of that is the
+    // half-hourly check, which wakes two containers each time.
     //
     // max_instances is a ceiling, not a bill. src/worker.ts spreads every container call over
     // RESOLVER_SLOTS (4) names per RESOLVER_GENERATION, so steady state is 4, and after a deploy the

@@ -132,7 +132,7 @@
   // PHASE-2 VIDEO PLAYBACK. The media-resolver container (ffmpeg + yt-dlp) and its R2 mux cache. A
   // `wrangler deploy` from here on builds the container image, so a Docker-compatible CLI (Docker
   // Desktop or Colima) must be running — see container/README.md. RESOLVER_SECRET DOES NOT REACH
-  // THIS CONTAINER: MediaResolver (src/container.ts) passes no envVars, so server.py runs with no
+  // THIS CONTAINER: MediaResolver (src/container.ts) passes only IDLE_EXIT_S, so server.py runs with no
   // secret and accepts every call that reaches it through the binding. The Worker secret only adds a
   // header the container ignores. Forwarding it would be a change to src/container.ts, and nobody has
   // tested one. A Worker secret set from a checkout still needs -c wrangler.production.jsonc: without
@@ -167,7 +167,7 @@
     // max_instances is HEADROOM, not the concurrency plan: worker.ts pools every mux/meta call onto
     // RESOLVER_SLOTS (4) stable instance names, so steady state needs 4. The extra room covers the
     // overlap when a deploy resets instances ("Durable Object reset because its code was updated") or a
-    // previous generation is still sleeping out its `sleepAfter` — without it, those stragglers hold the
+    // previous generation is still awake (5 minutes past its last request) — without it, those stragglers hold the
     // whole cap and EVERY mux fails with "Maximum number of running container instances exceeded", which
     // the media route can only degrade into a video-less card.
     // INSTANCE TYPE: standard-2 (1 vCPU, 6 GiB, 12 GB), moved up from `basic` (1/4 vCPU, 1 GiB) on
@@ -189,10 +189,10 @@
     // 1.67s). standard-3/4 is provisioned memory billed for nothing.
     //
     // WHAT IT COSTS, so the bill is not a surprise: memory and disk bill on PROVISIONED size for the
-    // whole time an instance is alive, INCLUDING the sleepAfter idle window — only CPU bills on use.
-    // Modelled at 4 slots alive continuously: basic ~$29/mo, standard-2 ~$166/mo. `sleepAfter`
-    // (src/container.ts, 5m) is therefore the cost dial, and shortening it is the first lever to pull
-    // if this reads high.
+    // whole time an instance is alive, INCLUDING the idle minutes before it sleeps — only CPU bills on use.
+    // Modelled at 4 slots alive continuously: basic ~$29/mo, standard-2 ~$166/mo. Until 2026-12-26 that
+    // was the bill, because no container could sleep. Now IDLE_S (src/container.ts, 300 s) is the cost
+    // dial; the table on it has what other values cost.
     //
     // WHAT IT DOES NOT FIX: the egress. ~40-50% of Cloudflare-egress YouTube requests are refused
     // where residential succeeds every time. This buys back seconds, not access.
