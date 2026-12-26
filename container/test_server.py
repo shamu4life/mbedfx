@@ -1650,6 +1650,20 @@ class PhaseClock(unittest.TestCase):
         self.assertLessEqual(len(reads), 3)
         self.assertGreater(per_mb, 150_000, "and says so per MB, not for what it got through")
 
+    def test_a_disk_that_does_not_answer_holds_nobody_up(self):
+        """Seen on Cloudflare: 0.6 s for one 64 KB read. The mux starts and answers without it."""
+        let_go = threading.Event()
+        srv._probe_disk_us = lambda: let_go.wait(20) and 1
+        self._writes()
+        started = time.perf_counter()
+        status, headers, body = _drive_post({"page": PAGE})
+        took = time.perf_counter() - started
+        let_go.set()
+        self.assertEqual((status, body), (200, WHOLE))
+        self.assertLess(took, 5)
+        self.assertNotIn("disk=", headers["x-mux-phases"])
+        self.assertIn(";cpu=", headers["x-mux-phases"])
+
     def test_muxes_that_overlap_count_each_other_and_leave_as_themselves(self):
         a, b = srv._enter_peer(), srv._enter_peer()
         srv._leave_peer(b)
