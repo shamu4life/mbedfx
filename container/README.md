@@ -313,9 +313,10 @@ what it is running and whatever arrives meanwhile, and exits once nothing has ru
 Cloudflare allows [15 minutes](https://developers.cloudflare.com/containers/configuration/rollouts/),
 and the longest mux takes 6. The Durable Object in front of it gets only
 [5](https://developers.cloudflare.com/durable-objects/deployments/durable-objects-code-updates/): one
-still busy then is reset, and its mux is lost. An instance the rollout hasn't reached keeps the image it booted with for
-as long as requests keep it awake. A fresh post can land on one, so pasting one is an unreliable way to
-reach a new image. The `RESOLVER_GENERATION` block in `src/worker.ts` has the note on the rollout.
+still busy then is reset, and its mux is lost. An instance the rollout hasn't reached keeps the image
+it booted with for as long as requests keep it awake. A fresh post can land on one, so pasting one is
+an unreliable way to reach a new image. The `RESOLVER_GENERATION` block in `src/worker.ts` has the note
+on the rollout.
 
 To get rid of a broken image under live traffic, bump `RESOLVER_GENERATION`. In the outage of
 2026-08-28 a correct, deployed image sat behind seven broken instances for ten minutes. The constant
