@@ -36,6 +36,7 @@ but this defends in depth anyway:
     (never a shell), and yt-dlp gets a `--` end-of-options guard so a url is never parsed as a flag.
 """
 import contextlib
+import glob
 import ipaddress
 import json
 import os
@@ -656,7 +657,8 @@ def _probe_disk_us() -> int:
     ONE READ CAN TAKE FAR LONGER, so this never runs in a mux's way (_MuxReport). In a Preview on 2026-12-26 two first
     reads in 44 took 0.2 and 0.6 s for 64 KB, where the others were done in a few ms.
     """
-    fd = os.open(shutil.which("deno") or shutil.which("ffmpeg") or "", os.O_RDONLY)
+    # A file of the image's own. `deno` on the PATH is a script here, and what it runs was written after the start (deno.sh).
+    fd = os.open(next(iter(glob.glob("/opt/deno/part.*")), None) or shutil.which("ffmpeg") or "", os.O_RDONLY)
     try:
         want = 1 << 20
         at = random.randrange(0, max(1, os.fstat(fd).st_size - want)) & ~(CHUNK - 1)
@@ -1576,7 +1578,7 @@ class _Work:
 
     def __init__(self):
         self._changed = threading.Condition()
-        self._running = 0
+        self._running = self._ended = 0
 
     def __enter__(self):
         with self._changed:
@@ -1585,13 +1587,18 @@ class _Work:
     def __exit__(self, *exc):
         with self._changed:
             self._running -= 1
+            self._ended += 1
             self._changed.notify_all()
 
     def wait_quiet(self, seconds: float) -> None:
         """Returns once nothing has run, and nothing has ended, for `seconds`."""
         with self._changed:
-            while self._changed.wait(seconds) or self._running:
-                pass
+            while True:
+                ended = self._ended
+                self._changed.wait(seconds)
+                # Not by what wait() returns: that is a timeout too when a request ends in the moment it runs out.
+                if not self._running and self._ended == ended:
+                    return
 
 
 _work = _Work()

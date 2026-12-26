@@ -24,6 +24,7 @@ catch a bug. GitHub Actions runs it on ubuntu-latest, where python3 always exist
 NO NETWORK. Every test either avoids _safe_url's DNS lookup or stubs the resolver, matching the Node
 suite's rule. subprocess.run is stubbed everywhere so no yt-dlp or ffmpeg ever runs.
 """
+import http.client
 import importlib.util
 import io
 import json
@@ -1653,6 +1654,20 @@ class PhaseClock(unittest.TestCase):
         self.assertLessEqual(len(reads), 3)
         self.assertGreater(per_mb, 150_000, "and says so per MB, not for what it got through")
 
+    def test_the_disk_read_is_of_the_images_own_file(self):
+        """`deno` on the PATH is a script of a few lines, and the program it makes was written here and is still in memory."""
+        with tempfile.NamedTemporaryFile() as part:
+            part.write(bytes(3 << 20))
+            part.flush()
+            opened, real, found = [], srv.os.open, srv.glob.glob
+            srv.os.open = lambda path, *a, **kw: opened.append(path) or real(path, *a, **kw)
+            srv.glob.glob = lambda pattern: [part.name] if pattern == "/opt/deno/part.*" else []
+            try:
+                self.assertGreater(srv._probe_disk_us(), 0)
+            finally:
+                srv.os.open, srv.glob.glob = real, found
+        self.assertEqual(opened, [part.name])
+
     def test_a_disk_that_does_not_answer_holds_nobody_up(self):
         """Seen on Cloudflare: 0.6 s for one 64 KB read. The mux starts and answers without it."""
         let_go = threading.Event()
@@ -1834,10 +1849,17 @@ class Stopping(unittest.TestCase):
 
     def test_a_second_request_on_the_connection_still_gets_its_error(self):
         self._start()
-        with socket.create_connection(("127.0.0.1", self.port), timeout=10) as s:
-            for path, status in ((b"/health", b"200"), (b"/nope", b"404")):
-                s.sendall(b"GET %s HTTP/1.1\r\nhost: x\r\n\r\n" % path)
-                self.assertIn(b" " + status + b" ", s.recv(4096))
+        c = http.client.HTTPConnection("127.0.0.1", self.port, timeout=10)
+        self.addCleanup(c.close)
+        c.connect()
+        sock = c.sock
+        for path, status in (("/health", 200), ("/nope", 404)):
+            c.request("GET", path)
+            with c.getresponse() as answer:
+                # To its end: the body can come after the headers, and a late one would be read as the next answer.
+                answer.read()
+            self.assertEqual(answer.status, status)
+            self.assertIs(c.sock, sock, "the same connection")
 
     def test_quiet_is_counted_from_the_last_work_and_not_from_the_signal(self):
         work, done = srv._Work(), []

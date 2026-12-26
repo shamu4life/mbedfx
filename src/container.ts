@@ -68,7 +68,8 @@ export class MediaResolver extends Container<Env> {
    * metadata call and another platform's mux get it too.
    *
    * ONLY FOR THE LIBRARY'S OWN 500, which is plain text. server.py's errors are JSON, and one of those is an answer.
-   * And not for `Failed to start container`: the library has tried for up to 20 s, and the runner's schedule asks again.
+   * And not for `Failed to start container`: the library has made its own tries (for up to 20 s when the port never opens),
+   * and the runner's schedule asks again.
    *
    * WHAT IT CAN COST: a mux that was cut is a second download, and on YouTube a second use of the account. Without it
    * the runner's schedule makes the same second download 35 s later. One that works is a `container_again` row.
