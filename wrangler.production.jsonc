@@ -200,9 +200,9 @@
     // NORTH AMERICA ONLY, since 2026-12-26 (`constraints`). Containers sleep since that day, and each start may land in
     // another part of the world. TikTok gives no video address to a container in Europe: 9 of 9 calls from Frankfurt and
     // London were refused in a Preview, and Discord then draws the plainer card. With this line, 14 of 14 starts there
-    // were in North America and all 16 calls got an address. In production no TikTok was refused from 12-09 to 12-22, with
-    // all four here. On most days with one in Milan or Hong Kong a third to a half were. Under `previews`, below, the same
-    // line stands again: a Preview reads that block and not this one.
+    // were in North America and all 8 TikToks tried got an address. In production no TikTok was refused from 12-09 to
+    // 12-22, with all four here. On most days with one in Milan or Hong Kong a third to a half were. Under `previews`,
+    // below, the same line stands again: a Preview reads that block and not this one.
     //
     // `name` IS PINNED TO THE OLD BRAND ON PURPOSE, and removing it breaks every deploy.
     //
