@@ -1610,6 +1610,16 @@ class Handler(BaseHTTPRequestHandler):
     # For one read or write on the socket, not for a request: a reader that stops reading without hanging up would
     # otherwise hold its thread, and this process, for ever.
     timeout = 120
+    _begun = False   # whether this request's answer has begun
+
+    def parse_request(self):
+        ok = super().parse_request()
+        self._begun = False   # one connection carries several, and a "100 Continue" is no answer
+        return ok
+
+    def end_headers(self):
+        self._begun = True
+        super().end_headers()
 
     def log_message(self, format, *args):  # no request logging (privacy: no urls in logs)
         pass
@@ -1619,6 +1629,11 @@ class Handler(BaseHTTPRequestHandler):
         # `error` stays FIRST and unchanged: the Worker classifies on it (muxOutcomeOf). `detail` is
         # only ever _error_detail's url-free line, and is left out when there is none. `stage` is the
         # mux path's timing (run_ms, uptime_s, variant): numbers and a fixed word, never a url.
+        if self._begun:
+            # The reader stopped reading, or hung up, in the middle of the video. An error sent now would block for
+            # another `timeout`, and a reader that goes on would take it for the rest of the bytes.
+            self.close_connection = True
+            return
         body = json.dumps({"error": msg, **({"detail": detail} if detail else {}), **(stage or {})}).encode()
         self.send_response(code)
         self.send_header("content-type", "application/json")

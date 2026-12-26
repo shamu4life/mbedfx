@@ -1,5 +1,5 @@
 import { Container } from '@cloudflare/containers'
-import type { Env } from './analytics.ts'
+import { countContainerAgain, type Env } from './analytics.ts'
 
 /** Seconds a container stays awake with nothing to do. See MediaResolver.sleepAfter for the number. */
 const IDLE_S = 300
@@ -27,7 +27,7 @@ export class MediaResolver extends Container<Env> {
    * nobody listened to.
    *
    * WHY 300 SECONDS. Production's own requests of 2026-11-26 to 12-22 replayed against other values, with the half-hourly
-   * check among them, which wakes two containers by itself:
+   * check among them, which wakes three containers most times:
    *
    *   seconds   awake, hours a day   dollars a month   reader requests a day that wake one, of 59
    *     120             9                  16                     44
@@ -57,6 +57,10 @@ export class MediaResolver extends Container<Env> {
   sleepAfter = IDLE_S
   envVars = { IDLE_EXIT_S: String(IDLE_S) }
 
+  /** How often a container was started, so that fetch() can tell a new one from the one it lost. */
+  private starts = 0
+  override onStart(): void { this.starts++ }
+
   /**
    * ONE MORE TRY WHEN THE CONTAINER WENT AWAY UNDER A REQUEST. One can arrive in the moment between the SIGTERM and the
    * container being gone, or be running in a container that a rollout or a crash takes, and the library answers both
@@ -64,16 +68,23 @@ export class MediaResolver extends Container<Env> {
    * metadata call and another platform's mux get it too.
    *
    * ONLY FOR THE LIBRARY'S OWN 500, which is plain text. server.py's errors are JSON, and one of those is an answer.
+   * And not for `Failed to start container`: the library has tried for up to 20 s, and the runner's schedule asks again.
    *
    * WHAT IT CAN COST: a mux that was cut is a second download, and on YouTube a second use of the account. Without it
-   * the runner's schedule makes the same second download 35 s later.
+   * the runner's schedule makes the same second download 35 s later. One that works is a `container_again` row.
    */
   override async fetch(request: Request): Promise<Response> {
     const again = request.clone()
     const res = await super.fetch(request)
     if (res.status !== 500 || res.headers.get('content-type')?.startsWith('application/json')) return res
-    // Until it is really gone: before that, the same dying container would be asked.
-    for (let i = 0; i < 10 && this.ctx.container?.running; i++) await scheduler.wait(300)
-    return super.fetch(again)
+    const why = await res.text()
+    if (why.startsWith('Failed to start container')) return new Response(why, res)
+    // Until it is really gone: before that, the same dying container would be asked. Or until another request that lost
+    // it has started the next one, which looks just as `running`.
+    const lost = this.starts
+    for (let i = 0; i < 10 && this.ctx.container?.running && this.starts === lost; i++) await scheduler.wait(300)
+    const second = await super.fetch(again)
+    if (second.ok) countContainerAgain(this.env)
+    return second
   }
 }
