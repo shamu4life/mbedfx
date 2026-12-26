@@ -220,8 +220,8 @@ models that at about $166 a month on `standard-2` and $29 on `basic`, on top of 
 mbedfx.app paid close to that ceiling until 2026-12-26, because no container could sleep: 94
 container-hours a day, or about $163 a month on `standard-2`, for about five minutes of CPU a day. The
 same requests with sleeping containers come to 17 hours a day and about $30 a month. That is a replay of
-27 days of requests, not a bill. About 12 of the 17 hours are the half-hourly check, which wakes two
-containers each time, so a quiet instance pays for that too. The comment on `sleepAfter` in
+27 days of requests, not a bill. About 12 of the 17 hours are the half-hourly check, which usually wakes
+three containers, so a quiet instance pays for that too. The comment on `sleepAfter` in
 `src/container.ts` has the cost of other idle times.
 
 `basic` is cheaper and slower. The measured YouTube extract is 14.1 s on `basic`, 9.1 s on
