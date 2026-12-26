@@ -2610,12 +2610,14 @@ const RESOLVER_SLOTS = 4
  * Every record is fine. Give-up marks written under g19 are retired with it.
  *
  * g20 -> g21, prepared 2026-12-26 AS THE SECOND DEPLOY of the phase clock (container/server.py, _MuxReport), g20's
- * order: merge it only once NO CONTAINER RUNS THE OLDER IMAGE. The rollouts list saying `completed` is not enough this
- * time. The image before the first deploy ignores SIGTERM, so one of its containers can live until the SIGKILL 15
- * minutes later. Wait that long, then run `npx wrangler containers instances <id>` (`containers list` has the id):
- * every running row must have the newest VERSION. An instance on the old image sends no `x-mux-phases`, so its muxes
- * work and are timed as before and write no `phase_times` row. The marker is `muxPhases` in `/_clients`. This deploy
- * changes nothing in container/. Every record is fine. Give-up marks written under g20 are retired with it.
+ * order: merge it only once NO CONTAINER OF THE OLDER IMAGE IS LEFT. The rollouts list saying `completed` is too
+ * early. On 2026-12-23 the rollout to version 208 said so at 18:25:00, and three containers from before it ran on until
+ * 18:28 and one until 18:39, 16 minutes after the start: that image ignores SIGTERM and waits for the SIGKILL. So
+ * wait 20 minutes from the start of the first deploy's rollout, then look at the container metrics
+ * (containersMetricsAdaptiveGroups in the GraphQL API, by placementId): no placement first seen before the rollout may
+ * still report. The instances list proves nothing (g14's note). An instance on the old image sends no `x-mux-phases`,
+ * so its muxes work and are timed as before and write no `phase_times` row. The marker is `muxPhases` in `/_clients`.
+ * This deploy changes nothing in container/. Every record is fine. Give-up marks written under g20 are retired with it.
  *
  * WHAT IT ALSO DOES: every slot starts a new container on its next request, and new containers are the ones being
  * measured. The first muxes after it are the sample.
