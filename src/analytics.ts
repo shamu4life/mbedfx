@@ -453,6 +453,8 @@ export type Outcome2 =
    * published average (card_degraded's warning above). docs/METRICS.md has the column layout.
    */
   | 'stage_times'
+  /** WHERE A YOUTUBE MUX'S TIME WENT, phase by phase (2026-12-26), beside its `stage_times` row. See countPhases. */
+  | 'phase_times'
   /**
    * THE PROMISE FUNNEL (1.15.0) — the four rows that say, without a paste, whether a cold YouTube
    * paste is getting the native player. None is `mux_`-prefixed, for card_degraded's reason.
@@ -873,6 +875,41 @@ export function countStage(env: Env, platform: Platform | 'none', s: MuxStage): 
       ...(s.yt ? [s.yt.turn, s.yt.why] : []),
     ],
     doubles: [1, n(s.fetchMs), n(s.runMs), n(s.r2Ms), n(s.uptimeS), ...(s.lagMs === undefined ? [] : [n(s.lagMs)])],
+  })
+}
+
+/**
+ * THE NUMBERS IN THE CONTAINER'S `x-mux-phases` HEADER, in the order they take in the row, double2 on
+ * (container/server.py, _MuxReport.header; docs/METRICS.md says what each is). NEW ONES GO AT THE END: a column that
+ * moves changes what every stored row means. Two are left of the twenty Analytics Engine takes.
+ */
+export const PHASE_NUMBERS = [
+  'run', 'up', 'start', 'api', 'js', 'wait', 'dl', 'join', 'bytes',
+  'cpu', 'disk', 'busy', 'iowait', 'steal', 'throttled', 'limit', 'peers',
+] as const
+
+/**
+ * ONE YOUTUBE CONTAINER ATTEMPT, BY PHASE. A row of its own and not more columns on `stage_times`, whose queries and
+ * averages stay what they are. blobs: platform, 'phase_times', 'none', slot (`s0` to `s3`), result, location, turn,
+ * why. doubles: 1, then PHASE_NUMBERS, -1 for a number the container did not have.
+ *
+ * NO HEADER, OR ONE WITHOUT A RUN TIME, IS NO ROW: an older image, or one that could not keep the clock. What is
+ * taken from it is whole numbers under known names and a location that looks like one, so nothing else it might
+ * say can reach the dataset.
+ */
+export function countPhases(
+  env: Env, platform: Platform | 'none', header: string | null, slot: number, result: 'ok' | 'fail', yt: NonNullable<MuxStage['yt']>,
+): void {
+  const said = new Map((header ?? '').split(';').map((pair): [string, string] => {
+    const [name = '', value = ''] = pair.split('=', 2)
+    return [name, value]
+  }))
+  const numbers = PHASE_NUMBERS.map(name => (/^\d{1,12}$/.test(said.get(name) ?? '') ? Number(said.get(name)) : -1))
+  if (numbers[0] < 0) return
+  const loc = said.get('loc') ?? ''
+  env.AE?.writeDataPoint({
+    blobs: [platform, 'phase_times', 'none', `s${slot}`, result, /^[a-z]{3}\d{0,3}$/.test(loc) ? loc : 'none', yt.turn, yt.why],
+    doubles: [1, ...numbers],
   })
 }
 

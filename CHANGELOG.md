@@ -151,6 +151,12 @@ Nobody else has anything to do.
   Reddit galleries of five, six, seven and eight pictures followed, and Discord laid out each one the
   way the converter's preview does: three to a row, with any extra pictures in a shorter top row.
 
+- **YouTube downloads are timed by phase.** A new `phase_times` counter row says how much of a download went
+  to starting yt-dlp, YouTube's player requests, its JS challenge, the wait YouTube asks for before some videos,
+  the download itself and ffmpeg. It also records the container's age, location and load. On 2026-12-25 new
+  containers took 10 to 15 seconds longer than old ones, and nothing recorded on what. The rows need the new
+  container image; an old one works as before without them. `docs/METRICS.md` has the columns and a query.
+
 ### Changed
 
 - **Posts rated 18+ lose the `[sensitive]` label.** Since the owner's call on 2026-11-29, an

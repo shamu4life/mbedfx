@@ -106,7 +106,7 @@ env.AE?.writeDataPoint({ blobs: mark ? [platform, outcome, client, mark] : [plat
 | `blob1` | platform | `x` `tt` `ig` `th` `rd` `bs` `yt` `fb` `dm` `st` `im` `tw` `lm` `pn` `ms` `mk` `pt`, or `none` |
 | `blob2` | outcome | one of the values in the `Outcome2` union (`src/analytics.ts`) |
 | `blob3` | client class | `discord` `telegram` `other-bot` `human`, or `none` on a `mux_*` row (`card_degraded` carries a real one; see below) |
-| `blob4` | the account-pool probe's mark | `pool_probe` on a `login_*` row the probe made (since 2026-12-05, `src/poolprobe.ts`); empty on a reader's. A `translate*` row puts the render that asked there since 2026-12-23: `head`, `activity` or `card` ([below](#reading-translate_pending)). The `stage_times` row uses it for its route ([below](#stage_times)) |
+| `blob4` | the account-pool probe's mark | `pool_probe` on a `login_*` row the probe made (since 2026-12-05, `src/poolprobe.ts`); empty on a reader's. A `translate*` row puts the render that asked there since 2026-12-23: `head`, `activity` or `card` ([below](#reading-translate_pending)). The `stage_times` row uses it for its route ([below](#stage_times)), and `phase_times` for the container slot ([below](#phase_times)) |
 | `double1` | the literal `1` | always |
 | `double2` | elapsed milliseconds, a code, or a duration | `mux_*` rows carry milliseconds; `wait_users`/`wait_api` rows carry the digits between the wait id's `9` and the real id (`105` = a/5, `50406` = p/4/6; `600`/`601` were d's control and variant, used once on 2026-11-25 for issue #49 and retired that day; `700`/`701` were e's control and component-embed variant, used once on 2026-11-26 and retired that day, [below](#the-component-embed-paste-_waite-2026-11-26)); `wait_media` rows carry the slot digit × 100 + n (`206` = media/6, `506` = mediap/6); since 1.15.0 `card_promised` carries the video's duration in seconds, `video_wait` a join code (3 warm, 0 held here, 1 neither; a YouTube video is never 0 since 2026-12-25), `video_ok`/`video_fail` the milliseconds the client waited; `0` on every other row |
 | `timestamp` | set by the runtime | `DateTime`, always UTC |
@@ -114,7 +114,7 @@ env.AE?.writeDataPoint({ blobs: mark ? [platform, outcome, client, mark] : [plat
 Columns are 1-based: the first `blobs` element is `blob1`, and there is no `blob0`. `writeDataPoint`
 passes no `indexes` array, so there is no `index1` to filter or group on, and `blob1`/`blob2`/`blob3`
 are the only dimensions on almost every row. `stage_times` adds three more (five on a YouTube page mux),
-and a pool probe's read adds `blob4`. The dataset holds no urls, post ids, IPs or verbatim user agents
+`phase_times` five, and a pool probe's read adds `blob4`. The dataset holds no urls, post ids, IPs or verbatim user agents
 (`count()`, `src/analytics.ts`), and adding a url column would undo what that rule protects.
 
 `double1` is always 1. `double2` is the one exception to "there are no durations here". It was added
@@ -201,7 +201,7 @@ that measures player clients from the container's own egress: every earlier argu
 about `player_client` was settled on a laptop, and a laptop has a residential IP.
 
 ```sh
-curl -s 'https://mbedfx.app/_clients' | jq '{ok, ms, ytdlp, ffmpeg, hlsExtensionPicky, muxCheck, metaGate, serving, clients}'
+curl -s 'https://mbedfx.app/_clients' | jq '{ok, ms, ytdlp, ffmpeg, hlsExtensionPicky, muxCheck, metaGate, muxPhases, serving, clients}'
 ```
 
 `ffmpeg` and `hlsExtensionPicky` (since 2026-10-04) say which image the probed instance is running:
@@ -212,6 +212,8 @@ walks every mux result's boxes and refuses a short file instead of handing it to
 missing, the image would still store one. `metaGate: "format_selected"` (since 2026-11-29) says the
 instance's meta call reports whether its format selection picked anything, which the YouTube age gate
 waits for. Without it, an old image and a jar that can't play look the same: both keep the 🔞 note.
+`muxPhases: "x-mux-phases"` (since 2026-12-26) says the instance times its YouTube muxes by phase, which
+is where the [`phase_times`](#phase_times) rows come from.
 
 It takes no input. The video id and the client list are constants in `container/server.py`, which is
 also what makes `/_smoke` comparable from run to run. It rides the existing authenticated `/resolve`,
@@ -359,6 +361,58 @@ FROM mbedfx_counters
 WHERE timestamp > NOW() - INTERVAL '7' DAY
   AND blob1 = 'yt' AND blob2 = 'stage_times' AND blob7 IN ('first', 'retry')
 GROUP BY turn
+```
+
+### `phase_times`
+
+Since 2026-12-26 a YouTube mux writes one of these beside each `stage_times` row, a refused try included. It
+splits the container's run time by what yt-dlp was doing. On 2026-12-25 containers less than two minutes old
+took 22 to 31 s a mux where older ones took 8 to 16 s, and `stage_times` couldn't say on what. A mux whose
+container never answered, timed out or gave back a broken file writes only the `stage_times` row. So does one
+from an image that doesn't send the `x-mux-phases` header yet.
+
+| Column | Holds |
+|---|---|
+| `blob4` | the container slot, `s0` to `s3` |
+| `blob5` | `ok`, or `fail` when yt-dlp gave up |
+| `blob6` | the Cloudflare location the container runs in, such as `ewr14`, or `none` |
+| `blob7`, `blob8` | the turn and the reason, as in `stage_times` |
+| `double2` | the whole run in ms. `double4` to `double9` add up to it |
+| `double3` | seconds the container process had been up when the run ended |
+| `double4` | starting yt-dlp, up to its first line |
+| `double5` | YouTube's page and player requests |
+| `double6` | solving the JS challenge |
+| `double7` | waiting because YouTube said to: yt-dlp sleeps for as long as the ad in front of the video |
+| `double8` | connecting to the video servers and downloading |
+| `double9` | ffmpeg putting the file together |
+| `double10` | bytes in the finished file, `0` on a `fail` |
+| `double11` | a fixed CPU loop just before the run, in microseconds. Higher is a slower CPU |
+| `double12` | microseconds to read 1 MB of the image from disk, also just before |
+| `double13`, `double14`, `double15` | ms of CPU time spent working, waiting for the disk, and taken by the host for others, over the run and the whole container |
+| `double16` | ms the container was held back by its CPU limit during the run |
+| `double17` | that limit, in percent of one CPU |
+| `double18` | the most muxes that ran in the container at once during this one, itself included |
+
+A number the container couldn't read is `-1`. Two muxes in one container share a CPU, so compare rows whose
+`double18` is `1`. The container's age when the run began is `double3 - double2 / 1000`:
+
+```sql
+-- Where the time goes, in containers under two minutes old and in ones over ten.
+SELECT if(double3 - double2 / 1000 < 120, 'young', 'old') AS age,
+  SUM(_sample_interval) AS n,
+  quantileExactWeighted(0.5)(double2, _sample_interval) AS run,
+  quantileExactWeighted(0.5)(double4, _sample_interval) AS start,
+  quantileExactWeighted(0.5)(double5, _sample_interval) AS api,
+  quantileExactWeighted(0.5)(double6, _sample_interval) AS js,
+  quantileExactWeighted(0.5)(double7, _sample_interval) AS wait,
+  quantileExactWeighted(0.5)(double8, _sample_interval) AS dl,
+  quantileExactWeighted(0.5)(double9, _sample_interval) AS ffmpeg,
+  quantileExactWeighted(0.5)(double10, _sample_interval) / 1000000 AS mb
+FROM mbedfx_counters
+WHERE timestamp > NOW() - INTERVAL '7' DAY
+  AND blob1 = 'yt' AND blob2 = 'phase_times' AND blob5 = 'ok' AND double18 = 1
+  AND (double3 - double2 / 1000 < 120 OR double3 - double2 / 1000 > 600)
+GROUP BY age
 ```
 
 ### `card_gave_up`

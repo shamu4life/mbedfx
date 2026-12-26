@@ -13,7 +13,7 @@ import { clampText, statParts } from './render/text.ts'
 import { proxyableVideoUrl, serveDirectVideo } from './mediaproxy.ts'
 import { PIN_ID, parseRefKey, refKey } from './refkey.ts'
 import {
-  count, countWait, countMux, countStage, type Env, type GateReason, type MuxOutcome, type MuxStage, type Outcome2,
+  count, countWait, countMux, countPhases, countStage, type Env, type GateReason, type MuxOutcome, type MuxStage, type Outcome2,
   type TranslateSeam,
 } from './analytics.ts'
 import {
@@ -2689,12 +2689,15 @@ function awemeViaContainer(env: Env, ref: PostRef): AwemeResolver | undefined {
  * instance.
  */
 function resolverStub(resolver: NonNullable<Env['MEDIA_RESOLVER']>, slotKey: string, shift = 0) {
+  return resolver.getByName(`resolver-${RESOLVER_GENERATION}-${resolverSlot(slotKey, shift)}`)
+}
+function resolverSlot(slotKey: string, shift: number): number {
   let h = 2166136261
   for (let i = 0; i < slotKey.length; i++) {
     h ^= slotKey.charCodeAt(i)
     h = Math.imul(h, 16777619)
   }
-  return resolver.getByName(`resolver-${RESOLVER_GENERATION}-${(Math.abs(h) + shift) % RESOLVER_SLOTS}`)
+  return (Math.abs(h) + shift) % RESOLVER_SLOTS
 }
 
 /**
@@ -2900,13 +2903,14 @@ async function ensureMuxed(
   for (let i = 0; i < attempts.length; i++) {
     const { body, turn } = attempts[i]
     const route: MuxStage['route'] = typeof body.page === 'string' ? 'page' : 'tracks'
+    const shift = turn === 'retry' ? 1 : 0
     const ytOf = (why: YtMuxWhy): Pick<MuxStage, 'yt' | 'lagMs'> => (site === 'yt' && route === 'page'
       ? { yt: { turn, why }, ...(turn === 'first' ? { lagMs: report.lagMs } : {}) } : {})
     const t0 = Date.now()
     // THE SECOND TRY GOES TO THE NEXT SLOT, a different container, so one bad instance is not asked twice. The
     // refusals followed no slot, so that is not known to help, and it has a price: the next slot may be asleep,
     // and then this try waits for a cold boot that the first slot had already paid for.
-    const asked = resolverStub(resolver, slotKey, turn === 'retry' ? 1 : 0).fetch('http://media-resolver/resolve', {
+    const asked = resolverStub(resolver, slotKey, shift).fetch('http://media-resolver/resolve', {
       method: 'POST', body: JSON.stringify(body), headers,
     })
     /**
@@ -2934,7 +2938,11 @@ async function ensureMuxed(
     // THE CONTAINER ANSWERS ONLY AFTER ITS MUX FINISHED (container/server.py streams the file after the
     // run), so time-to-headers is boot + queueing + run, and run_ms inside it is the run alone.
     const fetchMs = Date.now() - t0
+    const phasesOf = (result: 'ok' | 'fail', why: YtMuxWhy): void => {
+      if (site === 'yt' && route === 'page') countPhases(env, site, attempt.headers.get('x-mux-phases'), resolverSlot(slotKey, shift), result, { turn, why })
+    }
     if (attempt.ok && attempt.body) {
+      phasesOf('ok', 'none')
       muxed = attempt
       okStage = {
         route, result: 'ok', fetchMs, r2Ms: 0,
@@ -2954,6 +2962,7 @@ async function ensureMuxed(
     const outcome = muxOutcomeOf(attempt.status, detail)
     const why = ytWhy(outcome, detail)
     countStage(env, site, { route, result: 'fail', fetchMs, r2Ms: 0, ...stageOfError(detail), ...ytOf(why) })
+    phasesOf('fail', why)
     // SET AT THE REFUSAL AND TAKEN BACK ONLY BY A SUCCESS, so it holds however the dispatch ends: refused again,
     // or a second try that failed some other way, got no answer or could not be stored. Left out, that last
     // group would cost two tries for every request where it used to be one.
