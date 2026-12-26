@@ -38,11 +38,15 @@ export class MediaResolver extends Container<Env> {
    *
    * Readers are too far apart for any short value to spare them the wake, so it is the cheap end that is worth having.
    *
-   * WHAT A WAKE COSTS THE READER WHO CAUSES IT, over 14 of them in a Preview on 2026-12-26 (Frankfurt, London, Ashburn,
-   * Singapore): 1.1 s in the median from the request to the work starting, 1.8 s at most in 13, and 6.5 s in one. yt-dlp
+   * WHAT A WAKE COSTS THE READER WHO CAUSES IT, in a Preview on 2026-12-26 (Frankfurt, London, Ashburn, Singapore). Over
+   * the 15 that a mux timed: 1.1 s in the median from the request to the work starting, 1.8 s at most in 14, and 6.5 s in
+   * one. Of all 50 wakes that day, one had not finished after 12 s, when the request that waited for it was cut. yt-dlp
    * then starts 0.4 s slower than it does in a container that has run it before. A Facebook card that runs out of time
    * falls back to the page or the embed plugin. A Dailymotion, Streamable or Imgur one has no fallback and is the failure
    * card: 1 of 12 cold Dailymotion heads, and those three get at most a few pastes a month.
+   *
+   * A WAKE CAN ALSO MOVE THE CONTAINER to another part of the world (developers.cloudflare.com/containers/concepts/
+   * placement). TikTok gives no video address to one in Europe: see `refused` in docs/METRICS.md.
    *
    * TWO TIMERS, ONE NUMBER. The library's `sleepAfter` stops counting when a request is cut, so the process keeps the
    * time itself: IDLE_EXIT_S tells it how long.

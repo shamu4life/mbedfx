@@ -297,9 +297,10 @@ that runs it beside this container.
 
 Instances are pooled onto `RESOLVER_SLOTS` keys, not minted per post. One that has had nothing to do
 for 5 minutes (`IDLE_S` in `src/container.ts`) ends its own process, and the next request boots it
-again on the current image. That makes the request about 1.5 seconds slower: over 14 wakes on
+again on the current image. That makes the request about 1.5 seconds slower: over 15 wakes on
 2026-12-26 it took a median of 1.1 s to reach the new container, and yt-dlp's first start in it takes
-0.4 s longer than later ones. The slowest wake took 6.5 s.
+0.4 s longer than later ones. The slowest of the 15 took 6.5 s, and one other wake that day, out of 50
+in all, hadn't finished after 12 s.
 
 Until 2026-12-26 no instance ever slept. `sleepAfter` only makes the library send SIGTERM, and
 `server.py` ignored it, because the kernel gives process 1 no signal it has no handler for. Fixing
