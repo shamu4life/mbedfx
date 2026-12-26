@@ -245,6 +245,13 @@ Nobody else has anything to do.
   downloads first. A test deploy replaced all four during 119 downloads and cut none. A download still
   running 5 minutes after a deploy can be cut, because Cloudflare then resets the Durable Object it
   goes through.
+- **The container image uploads in smaller pieces.** On 2026-12-26, 12 of 14 builds failed with
+  `net/http: timeout awaiting response headers`. Cloudflare's registry was slow to accept the image's
+  largest layers, 172 MB of ffmpeg and 44 MB of Deno, and Docker stops waiting after 30 seconds. The
+  image now has twelve layers of about 15 MB. It is also 67 MB smaller, without a graphics driver that
+  Debian installs with ffmpeg and nothing here uses. The versions of ffmpeg, Deno and yt-dlp are the
+  same as before. If you run the image with a read-only root filesystem, make `/opt/deno` writable:
+  Deno is put together there on the first YouTube video.
 - **mbedfx.app's containers stay in North America.** TikTok gives a container in Europe no video
   address, and Discord then draws the plainer card. A container that wakes up can land anywhere, so
   `wrangler.production.jsonc` now limits the regions. `wrangler.jsonc` doesn't; `docs/SELF-HOSTING.md`

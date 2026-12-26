@@ -250,6 +250,17 @@ needs a running Docker-compatible CLI.
 If a change here didn't take effect, check the build log for `Building image` and
 `Modified application`. If neither line is there, the image never shipped.
 
+If the build log ends in `net/http: timeout awaiting response headers`, the image was built and the
+push to Cloudflare's registry failed. Docker waits 30 seconds for the registry's answer to a layer,
+and on slow days that answer takes about 0.65 seconds per compressed MB of the layer. With ffmpeg in
+one 172 MB layer and Deno in one of 44 MB, 12 of 14 pushes failed on 2026-12-26. The Dockerfile now
+spreads what it installs over twelve layers of about 15 MB (`split_layers.py`), and the build log
+lists their sizes. If you add something large, raise the 12 and add a `COPY` line for each new layer.
+
+Deno is one file, so the image holds it in four parts, and `deno.sh` joins them on the first YouTube
+video after a container starts. That needs `/opt/deno` to be writable, which matters only if you run
+the image with a read-only root filesystem.
+
 A branch other than `main` gets a Worker Preview instead, built by
 `npx wrangler preview -c wrangler.production.jsonc` since 2026-11-25. Before then it ran
 `versions upload`, which never built the image, so a container change went untested until it

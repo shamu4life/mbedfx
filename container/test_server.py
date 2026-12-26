@@ -1654,6 +1654,20 @@ class PhaseClock(unittest.TestCase):
         self.assertLessEqual(len(reads), 3)
         self.assertGreater(per_mb, 150_000, "and says so per MB, not for what it got through")
 
+    def test_the_disk_read_is_of_the_images_own_file(self):
+        """`deno` on the PATH is a script of a few lines, and the program it makes was written here and is still in memory."""
+        with tempfile.NamedTemporaryFile() as part:
+            part.write(bytes(3 << 20))
+            part.flush()
+            opened, real, found = [], srv.os.open, srv.glob.glob
+            srv.os.open = lambda path, *a, **kw: opened.append(path) or real(path, *a, **kw)
+            srv.glob.glob = lambda pattern: [part.name] if pattern == "/opt/deno/part.*" else []
+            try:
+                self.assertGreater(srv._probe_disk_us(), 0)
+            finally:
+                srv.os.open, srv.glob.glob = real, found
+        self.assertEqual(opened, [part.name])
+
     def test_a_disk_that_does_not_answer_holds_nobody_up(self):
         """Seen on Cloudflare: 0.6 s for one 64 KB read. The mux starts and answers without it."""
         let_go = threading.Event()

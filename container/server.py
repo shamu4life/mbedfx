@@ -36,6 +36,7 @@ but this defends in depth anyway:
     (never a shell), and yt-dlp gets a `--` end-of-options guard so a url is never parsed as a flag.
 """
 import contextlib
+import glob
 import ipaddress
 import json
 import os
@@ -656,7 +657,8 @@ def _probe_disk_us() -> int:
     ONE READ CAN TAKE FAR LONGER, so this never runs in a mux's way (_MuxReport). In a Preview on 2026-12-26 two first
     reads in 44 took 0.2 and 0.6 s for 64 KB, where the others were done in a few ms.
     """
-    fd = os.open(shutil.which("deno") or shutil.which("ffmpeg") or "", os.O_RDONLY)
+    # A file of the image's own. `deno` on the PATH is a script here, and what it runs was written after the start (deno.sh).
+    fd = os.open(next(iter(glob.glob("/opt/deno/part.*")), None) or shutil.which("ffmpeg") or "", os.O_RDONLY)
     try:
         want = 1 << 20
         at = random.randrange(0, max(1, os.fstat(fd).st_size - want)) & ~(CHUNK - 1)
