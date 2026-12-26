@@ -2617,6 +2617,10 @@ const RESOLVER_SLOTS = 4
  *
  * WHAT IT ALSO DOES: every slot starts a new container on its next request, and new containers are the ones being
  * measured. The first muxes after it are the sample.
+ *
+ * ONE MORE REASON TO WAIT FOR `completed`: the same first deploy teaches an idle container to stop (container/server.py,
+ * LEAVING). A g20 one still on the older image cannot, gets no more requests after this, and bills until the rollout
+ * replaces it.
  */
 const RESOLVER_GENERATION = 'g21'
 /**
