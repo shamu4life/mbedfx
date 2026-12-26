@@ -2610,17 +2610,18 @@ const RESOLVER_SLOTS = 4
  * Every record is fine. Give-up marks written under g19 are retired with it.
  *
  * g20 -> g21, prepared 2026-12-26 AS THE SECOND DEPLOY of the phase clock (container/server.py, _MuxReport), g20's
- * order: merge it only once the rollouts list says the first deploy's version is `completed`. An instance on the old
- * image sends no `x-mux-phases`, so its muxes work and are timed as before and write no `phase_times` row. The marker
- * is `muxPhases` in `/_clients`. This deploy changes nothing in container/. Every record is fine. Give-up marks
- * written under g20 are retired with it.
+ * order: merge it only once NO CONTAINER RUNS THE OLDER IMAGE. The rollouts list saying `completed` is not enough this
+ * time. The image before the first deploy ignores SIGTERM, so one of its containers can live until the SIGKILL 15
+ * minutes later. Wait that long, then run `npx wrangler containers instances <id>` (`containers list` has the id):
+ * every running row must have the newest VERSION. An instance on the old image sends no `x-mux-phases`, so its muxes
+ * work and are timed as before and write no `phase_times` row. The marker is `muxPhases` in `/_clients`. This deploy
+ * changes nothing in container/. Every record is fine. Give-up marks written under g20 are retired with it.
  *
  * WHAT IT ALSO DOES: every slot starts a new container on its next request, and new containers are the ones being
  * measured. The first muxes after it are the sample.
  *
- * ONE MORE REASON TO WAIT FOR `completed`: the same first deploy teaches an idle container to stop (container/server.py,
- * LEAVING). A g20 one still on the older image cannot, gets no more requests after this, and bills until the rollout
- * replaces it.
+ * ONE MORE REASON TO WAIT: the same first deploy teaches an idle container to stop (container/server.py, LEAVING). A
+ * g20 one still on the older image cannot, gets no more requests after this, and bills until the rollout replaces it.
  */
 const RESOLVER_GENERATION = 'g21'
 /**
