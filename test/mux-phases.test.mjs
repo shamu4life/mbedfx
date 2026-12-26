@@ -52,7 +52,7 @@ test('THE NAMES ARE THE CONTAINER\'S OWN, or a renamed one would read as -1 for 
   const py = readFileSync(new URL('../container/server.py', import.meta.url), 'utf8')
   const sends = [
     ...py.match(/^_PHASES = \((.*)\)$/m)[1].matchAll(/"(\w+)"/g), ...py.match(/numbers = \{([\s\S]*?)\}\n/)[1].matchAll(/"(\w+)":/g),
-    ...py.match(/for name, probe in \((.*)\):$/m)[1].matchAll(/\("(\w+)"/g), ...py.match(/out = \{("busy".*)\}$/m)[1].matchAll(/"(\w+)":/g),
+    ...py.match(/for name, probe in \((.*)\):$/m)[1].matchAll(/\("(\w+)"/g), ...py.matchAll(/args=\("(\w+)", _probe/g), ...py.match(/out = \{("busy".*)\}$/m)[1].matchAll(/"(\w+)":/g),
     ...py.matchAll(/out\["(throttled)"\]/g),
   ].map(m => m[1])
   assert.deepEqual([...sends].sort(), [...PHASE_NUMBERS].sort())

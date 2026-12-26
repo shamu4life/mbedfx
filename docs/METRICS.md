@@ -387,7 +387,7 @@ from an image that doesn't send the `x-mux-phases` header yet.
 | `double9` | ffmpeg putting the file together |
 | `double10` | bytes in the finished file, `0` on a `fail` |
 | `double11` | a fixed CPU loop just before the run, in microseconds. Higher is a slower CPU |
-| `double12` | microseconds to read 1 MB of the image from disk, also just before |
+| `double12` | microseconds to read 1 MB of the image from disk, as the run starts. A read that stalls gives a very high one, and `-1` means it wasn't back by the end |
 | `double13`, `double14`, `double15` | ms of CPU time spent working, waiting for the disk, and taken by the host for others, over the run and the whole container |
 | `double16` | ms the container was held back by its CPU limit during the run |
 | `double17` | that limit, in percent of one CPU |

@@ -538,8 +538,10 @@ class _CookieJar:
 # WHAT IT IS FOR. On 2026-12-25 containers up for under two minutes took 22-31 s a mux and older ones 8-16 s, and
 # run_ms cannot say on what. Cloudflare's own 10-second samples of those containers show most of the extra with
 # almost no CPU and no bytes received, between solving YouTube's JS challenge and the download. yt-dlp has a wait
-# there: `[download] Sleeping N seconds as required by the site`, as long as the ad in front of the video. That fits
-# and was seen from a home line, but nobody has seen it in production. Hence `wait` as a phase of its own.
+# there: `[download] Sleeping N seconds as required by the site`, as long as the ad in front of the video or until it
+# can be skipped. That is `wait`. In a Preview of this file on 2026-12-26, with no account, it was 2-4 s on most muxes
+# and 13-14 s on 2 of 12 in new containers, and every other phase took as long in new ones as in old. Whether
+# production's new containers get the long ads more often is what its rows are for.
 #
 # NOTHING HERE MAY COST A MUX. yt-dlp's output is only ever read for the marks below and never kept, every step is
 # guarded, and a clock that could not be made or read is no header and the same file.
@@ -647,7 +649,11 @@ def _probe_cpu_us() -> int:
 
 
 def _probe_disk_us() -> int:
-    """Microseconds per MB read from the image, off the disk and not out of memory. Stops after 30 ms."""
+    """Microseconds per MB read from the image, off the disk and not out of memory. Asks for nothing more after 30 ms.
+
+    ONE READ CAN TAKE FAR LONGER, so this never runs in a mux's way (_MuxReport). In a Preview on 2026-12-26 two first
+    reads in 31 took 0.2 and 0.6 s for 64 KB, where the others were done in a few ms.
+    """
     fd = os.open(shutil.which("deno") or shutil.which("ffmpeg") or "", os.O_RDONLY)
     try:
         want = 1 << 20
@@ -713,18 +719,26 @@ def _leave_peer(me: _Peer) -> None:
 
 
 class _MuxReport:
-    """Everything the header says about one YouTube mux. Made before the run's own clock starts, normally in under 40 ms."""
+    """Everything the header says about one YouTube mux. Made before the run's own clock starts, in about 10 ms."""
 
     def __init__(self, me: _Peer):
         self.me = me
         self.once = {}
-        for name, probe in (("cpu", _probe_cpu_us), ("disk", _probe_disk_us), ("limit", _cpu_limit)):
-            try:
-                self.once[name] = probe()
-            except Exception:
-                pass   # a number that could not be had is left out, and the Worker writes -1
+        for name, probe in (("cpu", _probe_cpu_us), ("limit", _cpu_limit)):
+            self._ask(name, probe)
+        try:
+            # BESIDE THE RUN and not before it. One that is not back by the end is left out.
+            threading.Thread(target=self._ask, args=("disk", _probe_disk_us), daemon=True).start()
+        except RuntimeError:
+            pass
         self.before = self._times()
         self.clock = _PhaseClock()
+
+    def _ask(self, name, probe) -> None:
+        try:
+            self.once[name] = probe()
+        except Exception:
+            pass   # a number that could not be had is left out, and the Worker writes -1
 
     @staticmethod
     def _times() -> dict:
@@ -738,7 +752,7 @@ class _MuxReport:
         try:
             after = self._times()
             place = os.environ.get("CLOUDFLARE_LOCATION", "").lower()
-            numbers = {"run": stage["run_ms"], "up": stage["uptime_s"], **self.clock.ms, "bytes": size, **self.once,
+            numbers = {"run": stage["run_ms"], "up": stage["uptime_s"], **self.clock.ms, "bytes": size, **self.once.copy(),
                        **{k: after[k] - v for k, v in self.before.items() if k in after}, "peers": self.me.most}
             return ";".join([f"loc={place if _LOCATION.fullmatch(place) else 'none'}",
                              *(f"{k}={int(v)}" for k, v in numbers.items())])
