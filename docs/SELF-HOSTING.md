@@ -229,6 +229,15 @@ containers each time, so a quiet instance pays for that too. The comment on `sle
 Discord's window and show the cover still. Nothing faster than one vCPU helps
 ([Size the host](#size-the-host)).
 
+### Where the containers run
+
+Cloudflare starts a container wherever it has room, and one that slept can wake up somewhere else.
+TikTok gives a container in Europe no video address, so some TikTok videos get a plainer card in
+Discord. mbedfx.app keeps its containers in North America for that reason. To do the same, add
+`"constraints": { "regions": ["ENAM", "WNAM"] }` to the container entry in `wrangler.jsonc`.
+[Cloudflare's placement page](https://developers.cloudflare.com/containers/concepts/placement/) lists
+the other regions.
+
 ---
 
 ## Host it with Docker Compose

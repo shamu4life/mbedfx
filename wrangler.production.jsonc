@@ -197,6 +197,12 @@
     // WHAT IT DOES NOT FIX: the egress. ~40-50% of Cloudflare-egress YouTube requests are refused
     // where residential succeeds every time. This buys back seconds, not access.
     //
+    // NORTH AMERICA ONLY, since 2026-12-26 (`constraints`). Containers sleep since that day, and each start may land in
+    // another part of the world. TikTok gives no video address to a container in Europe: 9 of 9 calls from Frankfurt and
+    // London were refused in a Preview, and Discord then draws the plainer card. In production no TikTok was refused from
+    // 12-09 to 12-22, with all four here. On most days with one in Milan or Hong Kong a third to a half were. Under
+    // `previews`, below, the same line stands again: a Preview reads that block and not this one.
+    //
     // `name` IS PINNED TO THE OLD BRAND ON PURPOSE, and removing it breaks every deploy.
     //
     // Wrangler DERIVES a container application name from the Worker name when this is absent, so
@@ -208,7 +214,7 @@
     //
     // Renaming it for tidiness means deleting the application and letting the DO re-attach, which
     // re-provisions every container instance. Not worth it for a string only the dashboard shows.
-    { "name": "fxeverything-mediaresolver", "class_name": "MediaResolver", "image": "./container/Dockerfile", "max_instances": 10, "instance_type": "standard-2" }
+    { "name": "fxeverything-mediaresolver", "class_name": "MediaResolver", "image": "./container/Dockerfile", "max_instances": 10, "instance_type": "standard-2", "constraints": { "regions": ["ENAM", "WNAM"] } }
   ],
   // MUX_RUNNER is a PLAIN Durable Object, not a container — it holds no image and runs no process. Its
   // whole job is to own an ALARM, because an alarm handler gets 15 minutes of wall clock where
@@ -364,8 +370,8 @@
   // No secrets are set for Previews, so a Preview runs without credential pools and degrades the way an
   // unconfigured self-host does. Cron and the custom domains above never apply to a Preview
   // (Cloudflare's limitation), so no scheduled check runs there and no domain is claimed.
-  // The container keeps production's size, so a Preview's mux timing is production's; max_instances
-  // is a cap and does not bill.
+  // The container keeps production's size and its regions, so a Preview's mux timing is production's;
+  // max_instances is a cap and does not bill.
   //
   // THE SAME VARS AS PRODUCTION, all six, and test/wrangler-configs.test.mjs holds them equal. A Preview
   // is how a branch is measured before it merges, so a var that differs is something measured there that
@@ -399,7 +405,7 @@
       ]
     },
     "containers": [
-      { "class_name": "MediaResolver", "image": "./container/Dockerfile", "max_instances": 10, "instance_type": "standard-2" }
+      { "class_name": "MediaResolver", "image": "./container/Dockerfile", "max_instances": 10, "instance_type": "standard-2", "constraints": { "regions": ["ENAM", "WNAM"] } }
     ]
   }
 }

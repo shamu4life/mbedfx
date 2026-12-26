@@ -46,7 +46,8 @@ export class MediaResolver extends Container<Env> {
    * card: 1 of 12 cold Dailymotion heads, and those three get at most a few pastes a month.
    *
    * A WAKE CAN ALSO MOVE THE CONTAINER to another part of the world (developers.cloudflare.com/containers/concepts/
-   * placement). TikTok gives no video address to one in Europe: see `refused` in docs/METRICS.md.
+   * placement). TikTok gives no video address to one in Europe (`refused` in docs/METRICS.md), so production's stay in
+   * North America: `constraints` in wrangler.production.jsonc.
    *
    * TWO TIMERS, ONE NUMBER. The library's `sleepAfter` stops counting when a request is cut, so the process keeps the
    * time itself: IDLE_EXIT_S tells it how long.

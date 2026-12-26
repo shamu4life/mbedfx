@@ -243,6 +243,10 @@ Nobody else has anything to do.
   one more than 12. To keep containers awake, raise `IDLE_S` in `src/container.ts`.
 - **A deploy no longer cuts a download that is running.** A container that is being replaced now finishes
   its downloads first. A test deploy replaced all four during 119 downloads and cut none.
+- **mbedfx.app's containers stay in North America.** TikTok gives a container in Europe no video
+  address, and Discord then draws the plainer card. A container that wakes up can land anywhere, so
+  `wrangler.production.jsonc` now limits the regions. `wrangler.jsonc` doesn't; `docs/SELF-HOSTING.md`
+  has the line to add.
 - **A TikTok card can't be held up by a container that won't start.** It waits 3 seconds for the
   container's answer, then uses an address that takes Discord two redirects to follow. Until now nothing
   limited the wait.
