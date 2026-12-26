@@ -239,8 +239,8 @@ Nobody else has anything to do.
   mbedfx.app's four ran 94 container-hours a day for about five minutes of CPU. They now stop by
   themselves. Over the requests of 2026-11-26 to 12-22 that would have been 17 hours a day, and about $30
   a month where it was $163. The first video after a quiet spell is ready about 1.5 seconds later, because
-  a container has to start first. The slowest of 14 starts measured took 6.5 seconds. To keep containers
-  awake, raise `IDLE_S` in `src/container.ts`.
+  a container has to start first. Some starts are slower: of 50 on the test day, one took 6.5 seconds and
+  one more than 12. To keep containers awake, raise `IDLE_S` in `src/container.ts`.
 - **A deploy no longer cuts a download that is running.** A container that is being replaced now finishes
   its downloads first. A test deploy replaced all four during 119 downloads and cut none.
 - **A TikTok card can't be held up by a container that won't start.** It waits 3 seconds for the

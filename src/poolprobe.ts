@@ -195,7 +195,7 @@ export const POOL_PROBE_EVERY_MS = 6 * 3_600_000
  * X_LOGIN_MS and IG_LOGIN_MS (2.5 s); this bound is for the YouTube one, container `-J` calls with no
  * deadline of their own. Healthy, that is one call. Walled, it is four (three YT_TARGETS and the control),
  * and a warm `-J` measured 2.3 to 6.7 s (2026-07-26), so about 27 s at the slow end. The first one usually finds the
- * container asleep, which adds about 1.5 s (the slowest of 14 wakes measured 2026-12-26 took 6.5 s). 60 s is margin
+ * container asleep, which adds about 1.5 s (2026-12-26; one of 50 wakes took more than 12 s). 60 s is margin
  * over that, not a measurement. Over it the verdict is `unknown`, never `walled`, and the calls are left to finish
  * (probePools in worker.ts).
  */
