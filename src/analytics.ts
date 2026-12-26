@@ -767,11 +767,11 @@ export interface Env {
 export type TranslateSeam = 'head' | 'activity' | 'card'
 
 /**
- * HOW THE CONTAINER ANSWERED FOR A TIKTOK'S ADDRESS, beside `tt_onehop` and `tt_twohop`. `again`: its first connection
- * failed and a later one worked. `neterr`: none worked. `refused`: TikTok answered without an address we use. `late`: no
- * answer in AWEME_VIA_CONTAINER_MS. `down`: the container call itself failed. Empty when it wasn't asked.
+ * HOW THE CONTAINER ANSWERED FOR A TIKTOK'S ADDRESS, beside `tt_onehop` and `tt_twohop`. `late` is the one to watch now
+ * that containers sleep: no answer in AWEME_VIA_CONTAINER_MS. `refused`: TikTok answered without an address we use.
+ * `neterr`: the container could not reach TikTok. `down`: the container call failed. Empty when it wasn't asked.
  */
-export type HopNote = 'first' | 'again' | 'neterr' | 'refused' | 'late' | 'down'
+export type HopNote = 'found' | 'refused' | 'neterr' | 'late' | 'down'
 
 /**
  * Counters only. No URLs, no post IDs, no IPs, no verbatim user agents.

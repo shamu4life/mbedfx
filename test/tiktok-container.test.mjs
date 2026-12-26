@@ -20,7 +20,8 @@ const flush = async () => { for (let i = 0; i < 40; i++) await new Promise(r => 
 /** The video url the card gets when the container answers after `ms`, or never. */
 async function head(t, ms) {
   t.mock.timers.enable({ apis: ['setTimeout'] })
-  const env = { TRANSLATE_GOOGLE: 'off', MEDIA_RESOLVER: { getByName: () => ({ fetch: () => new Promise(r => { if (ms !== null) setTimeout(() => r(Response.json({ location: CDN })), ms) }) }) } }
+  const rows = []
+  const env = { TRANSLATE_GOOGLE: 'off', AE: { writeDataPoint: p => { rows.push(p.blobs.join(' ')) } }, MEDIA_RESOLVER: { getByName: () => ({ fetch: () => new Promise(r => { if (ms !== null) setTimeout(() => r(Response.json({ location: CDN })), ms) }) }) } }
   let post = null
   const work = liveFetchPost(ref, env).then(p => { post = p })
   await flush(); t.mock.timers.tick(2999); await flush()
@@ -29,7 +30,7 @@ async function head(t, ms) {
   const done = post !== null
   t.mock.timers.reset()
   if (done) await work
-  return { early, done, url: post?.media?.[0]?.url ?? '' }
+  return { early, done, url: post?.media?.[0]?.url ?? '', rows }
 }
 
 test('A CONTAINER THAT HAS TO WAKE UP IS WAITED FOR: at 2.9 s the card still gets the one-hop url', async t => {
@@ -38,9 +39,10 @@ test('A CONTAINER THAT HAS TO WAKE UP IS WAITED FOR: at 2.9 s the card still get
 })
 
 test('ONE THAT DOES NOT ANSWER COSTS THREE SECONDS, and the card keeps the url it had', async t => {
-  const { early, done, url } = await head(t, null)
+  const { early, done, url, rows } = await head(t, null)
   assert.deepEqual([early, done], [false, true])
   assert.match(url, /aweme\/v1\/play/)
+  assert.deepEqual(rows, ['tt tt_twohop  late'])
 })
 
 test('THE HOP COUNT SAYS HOW THE CONTAINER ANSWERED, so a two-hop card can be explained from the numbers', async () => {
@@ -53,9 +55,8 @@ test('THE HOP COUNT SAYS HOW THE CONTAINER ANSWERED, so a two-hop card can be ex
     await liveFetchPost(ref, env)
     return rows.filter(b => b[1].startsWith('tt_')).map(b => `${b[1]} ${b[3]}`).join()
   }
-  assert.equal(await noted(Response.json({ location: CDN, status: 302, tries: 1 })), 'tt_onehop first')
-  assert.equal(await noted(Response.json({ location: CDN, status: 302, tries: 3, error: 'gaierror' })), 'tt_onehop again')
-  assert.equal(await noted(Response.json({ location: null, status: 0, tries: 9, error: 'gaierror' })), 'tt_twohop neterr')
-  assert.equal(await noted(Response.json({ location: null, status: 404, tries: 1 })), 'tt_twohop refused')
+  assert.equal(await noted(Response.json({ location: CDN, status: 302 })), 'tt_onehop found')
+  assert.equal(await noted(Response.json({ location: null, status: 0, error: 'URLError' })), 'tt_twohop neterr')
+  assert.equal(await noted(Response.json({ location: null, status: 404 })), 'tt_twohop refused')
   assert.equal(await noted(new Response('no instance', { status: 503 })), 'tt_twohop down')
 })

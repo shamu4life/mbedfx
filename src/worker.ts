@@ -2660,7 +2660,7 @@ export const META_GENERATION = 'g13'
  * too, in the file that ships it.
  *
  * BOUNDED SINCE 2026-12-26, when containers began to sleep. The head waits for this, a container that has to be woken
- * first takes about two seconds, and one that will not start holds the library for half a minute. Past the bound the
+ * first takes 1.5 s longer, and one that will not start holds the library for half a minute. Past the bound the
  * card keeps the two-hop url, and the container is awake for the next one.
  */
 const AWEME_VIA_CONTAINER_MS = 3000
@@ -2687,7 +2687,7 @@ function awemeViaContainer(env: Env, ref: PostRef, hop: { note?: HopNote }): Awe
       if (u.protocol !== 'https:') return null
       if (!isTikTokCdnHost(u.hostname)) return null
       if (u.pathname.includes(AWEME_PLAY)) return null
-      hop.note = Number(j.tries) > 1 ? 'again' : 'first'
+      hop.note = 'found'
       return u.href
     } catch {
       hop.note = 'down'

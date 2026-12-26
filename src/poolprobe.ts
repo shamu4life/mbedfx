@@ -194,10 +194,10 @@ export const POOL_PROBE_EVERY_MS = 6 * 3_600_000
  * this at most (outage-smoke's ceiling test adds it). The X and Instagram reads stop themselves at
  * X_LOGIN_MS and IG_LOGIN_MS (2.5 s); this bound is for the YouTube one, container `-J` calls with no
  * deadline of their own. Healthy, that is one call. Walled, it is four (three YT_TARGETS and the control),
- * and a warm `-J` measured 2.3 to 6.7 s (2026-07-26), so about 27 s at the slow end. A cold boot in front of
- * them has not been measured; cold muxes, which add a download, measured 8 to 15 s (2026-11-24). 60 s is
- * margin over that, not a measurement. Over it the verdict is `unknown`, never `walled`, and the calls are
- * left to finish (probePools in worker.ts).
+ * and a warm `-J` measured 2.3 to 6.7 s (2026-07-26), so about 27 s at the slow end. The first one usually finds the
+ * container asleep, which adds about 1.5 s (the slowest of 14 wakes measured 2026-12-26 took 6.5 s). 60 s is margin
+ * over that, not a measurement. Over it the verdict is `unknown`, never `walled`, and the calls are left to finish
+ * (probePools in worker.ts).
  */
 export const POOL_PROBE_BUDGET_MS = 60_000
 

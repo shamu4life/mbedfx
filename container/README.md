@@ -270,7 +270,7 @@ render the cover still.
 
 On Cloudflare the container doesn't check `X-Resolver-Secret` today. A Cloudflare container gets
 environment variables only through its Container class's `envVars`, and `MediaResolver` in
-`src/container.ts` sets none, so @cloudflare/containers 0.3.7 starts it without any. `server.py`
+`src/container.ts` sets one, `IDLE_EXIT_S`. `server.py`
 then has no `RESOLVER_SECRET` and accepts every `/resolve` that reaches it. On Cloudflare the only
 way in is the Durable Object binding. A Worker secret named `RESOLVER_SECRET` makes the Worker send
 the header, and the container ignores it. Enforcing the secret there would take a code change
@@ -295,24 +295,32 @@ that runs it beside this container.
 
 ### Warm instances
 
-Instances are pooled onto `RESOLVER_SLOTS` keys, not minted per post. A deploy starts a gradual
-rollout that retires them over minutes, and an instance the rollout hasn't reached keeps the image
-it booted with until it sleeps (`sleepAfter`, 5m) or is otherwise recycled. A fresh post will most
-likely land on an existing warm slot, so pasting one is an unreliable way to reach a new image. The
-`RESOLVER_GENERATION` block in `src/worker.ts` has the note on the rollout.
+Instances are pooled onto `RESOLVER_SLOTS` keys, not minted per post. One that has had nothing to do
+for 5 minutes (`IDLE_S` in `src/container.ts`) ends its own process, and the next request boots it
+again on the current image. That makes the request about 1.5 seconds slower: over 14 wakes on
+2026-12-26 it took a median of 1.1 s to reach the new container, and yt-dlp's first start in it takes
+0.4 s longer than later ones. The slowest wake took 6.5 s.
 
-**Waiting out `sleepAfter` does not work under live traffic.** The outage of 2026-08-28 proved it.
-Any request resets the timer, so an instance serving a broken image is kept alive by the
-very requests it is failing. A correct, deployed container image sat behind seven broken instances
-for ten minutes, and six minutes of deliberately not touching the service did not clear it.
+Until 2026-12-26 no instance ever slept. `sleepAfter` only makes the library send SIGTERM, and
+`server.py` ignored it, because the kernel gives process 1 no signal it has no handler for. Fixing
+that alone put three of a Preview's four instances to sleep. The library never signalled the fourth: it
+still counted a request that had been cancelled as running. So the process also keeps its own idle time,
+which it gets as `IDLE_EXIT_S`. "LEAVING" in `container/server.py` has the reasoning.
 
-The lever that does work is `RESOLVER_GENERATION`. It names the Durable Objects, so bumping it sends
-the next request to a brand-new instance, which boots on the current image. It costs one cold boot
-per slot. The cached meta records are keyed by `META_GENERATION` and stay. The mux give-up marks are
-keyed under `RESOLVER_GENERATION` (`muxFailMarkKey`, `src/worker.ts`), so the bump also retires every
-give-up verdict written under the old generation, including the ones a broken image wrote. If this
-keeps happening, a shorter `sleepAfter` is the cheaper permanent fix; `src/container.ts` already
-argues that 3m is available.
+A deploy starts a gradual rollout that retires instances over minutes. Each one gets SIGTERM, finishes
+what it is running and whatever arrives meanwhile, and exits once nothing has run for 2 seconds.
+Cloudflare allows [15 minutes](https://developers.cloudflare.com/containers/configuration/rollouts/),
+and the longest mux takes 6. An instance the rollout hasn't reached keeps the image it booted with for
+as long as requests keep it awake. A fresh post can land on one, so pasting one is an unreliable way to
+reach a new image. The `RESOLVER_GENERATION` block in `src/worker.ts` has the note on the rollout.
+
+To get rid of a broken image under live traffic, bump `RESOLVER_GENERATION`. In the outage of
+2026-08-28 a correct, deployed image sat behind seven broken instances for ten minutes. The constant
+names the Durable Objects, so bumping it sends the next request to a brand-new instance, which boots
+on the current image. It costs one cold boot per slot. The cached meta records are keyed by
+`META_GENERATION` and stay. The mux give-up marks are keyed under `RESOLVER_GENERATION`
+(`muxFailMarkKey`, `src/worker.ts`), so the bump also retires every give-up verdict written under the
+old generation, including the ones a broken image wrote.
 
 ## Running it standalone
 
