@@ -4,7 +4,7 @@
 WHY (2026-12-26). Cloudflare's registry takes a layer's bytes at once and answers later, and on a slow day the wait grows
 with the layer: about 0.65 s per compressed MB. Docker gives up after 30 s. With one RUN per tool the layers were 172 MB
 (ffmpeg), 44 MB (Deno) and 32 MB (yt-dlp), and 12 of 14 pushes failed with `net/http: timeout awaiting response headers`.
-Only the largest layer counts, not the sum.
+Only the largest layer counts, not the sum. The base image brings one of 29.9 MB, which the registry has had each time.
 
     split_layers.py before LIST           write down every file there is
     split_layers.py after LIST OUT COUNT  put each new or changed one into OUT/1 .. OUT/COUNT
@@ -17,6 +17,8 @@ import shutil
 import stat
 import sys
 import zlib
+
+LIMIT = 28_000_000   # compressed: about 18 s of the 30
 
 
 def look(root: str, skip: tuple = ()) -> dict:
@@ -77,7 +79,13 @@ def place(path: str, root: str, out: str) -> None:
 
 def split(root: str, before: dict, out: str, count: int, skip: tuple = ()) -> list:
     new = [p for p, what in look(root, (*skip, out)).items() if before.get(p) != what]
-    folders = share_out({p: packed_size(p) for p in new if os.path.islink(p) or not os.path.isdir(p)}, count)
+    sizes = {p: packed_size(p) for p in new if os.path.islink(p) or not os.path.isdir(p)}
+    folders = share_out(sizes, count)
+    fullest, paths = max(folders)
+    if fullest > LIMIT:
+        raise SystemExit(f"A layer of {fullest / 1e6:.1f} MB compressed is over the limit of {LIMIT / 1e6:.0f}, and the push may "
+                         f"fail. Its largest file is {paths[0]}, {sizes[paths[0]] / 1e6:.1f} MB. If that is nearly all of it, "
+                         "leave the file out or cut it up, as the Dockerfile does with Deno. If not, use more layers.")
     folders[0][1][:0] = [p for p in new if os.path.isdir(p) and not os.path.islink(p)]   # an empty folder counts too
     for i, (_, paths) in enumerate(folders, 1):
         os.makedirs(os.path.join(out, str(i)))

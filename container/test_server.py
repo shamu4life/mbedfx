@@ -24,6 +24,7 @@ catch a bug. GitHub Actions runs it on ubuntu-latest, where python3 always exist
 NO NETWORK. Every test either avoids _safe_url's DNS lookup or stubs the resolver, matching the Node
 suite's rule. subprocess.run is stubbed everywhere so no yt-dlp or ffmpeg ever runs.
 """
+import contextlib
 import http.client
 import importlib.util
 import io
@@ -764,6 +765,27 @@ class RedditHls(unittest.TestCase):
                 out = srv._probe_clients()
                 self.assertIn("ffmpeg", out)
                 self.assertIs(out["hlsExtensionPicky"], want, answer)
+        finally:
+            srv._probe_one, srv._probe_tiktok, srv._probe_hls = real
+
+    def test_clients_reports_the_deno_or_none_and_never_waits_or_fails_for_it(self):
+        """A missing one showed nowhere: yt-dlp only warns, and it runs with --no-warnings."""
+        real = (srv._probe_one, srv._probe_tiktok, srv._probe_hls)
+        srv._probe_one = lambda c: {"client": c, "gvs": "ok"}
+        srv._probe_tiktok = srv._probe_hls = lambda: {}
+        def answer(cmd, **kw):
+            if cmd != ["deno", "--version"]:
+                return type("R", (), {"stdout": b"", "returncode": 0})()
+            self.assertLessEqual(kw["timeout"], 10)
+            if isinstance(says, Exception):
+                raise says
+            return type("R", (), {"stdout": says, "returncode": 0 if says else 127})()
+        srv.subprocess.run = answer
+        try:
+            for says, want in ((b"deno 2.9.10 (stable, release, x86_64-unknown-linux-gnu)\nv8 14.6\n", "2.9.10"),
+                               (b"", "none"), (FileNotFoundError("deno"), "none"),
+                               (subprocess.TimeoutExpired("deno", 10), "none")):
+                self.assertEqual(srv._probe_clients()["deno"], want)
         finally:
             srv._probe_one, srv._probe_tiktok, srv._probe_hls = real
 
@@ -1661,7 +1683,7 @@ class PhaseClock(unittest.TestCase):
             part.flush()
             opened, real, found = [], srv.os.open, srv.glob.glob
             srv.os.open = lambda path, *a, **kw: opened.append(path) or real(path, *a, **kw)
-            srv.glob.glob = lambda pattern: [part.name] if pattern == "/opt/deno/part.*" else []
+            srv.glob.glob = lambda pattern: [part.name] if pattern == "/usr/local/lib/deno/part.*" else []
             try:
                 self.assertGreater(srv._probe_disk_us(), 0)
             finally:
@@ -1734,6 +1756,8 @@ import importlib.util, socket, sys, time
 spec = importlib.util.spec_from_file_location("srv", sys.argv[1]); srv = importlib.util.module_from_spec(spec); spec.loader.exec_module(srv)
 srv.socket.getaddrinfo = lambda host, port, **kw: [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", port))]
 def run(cmd, **kw):
+    if cmd[0] == "deno":
+        return
     print("working", flush=True)
     time.sleep(float(sys.argv[2]))
     data = bytes.fromhex(sys.argv[3])
@@ -1744,6 +1768,11 @@ srv.DRAIN_QUIET_S, srv.IDLE_EXIT_S = float(sys.argv[4]), float(sys.argv[5])
 srv.Handler.timeout = 1
 srv._serve()
 """
+
+
+def _text(path):
+    with contextlib.suppress(FileNotFoundError), open(path) as f:
+        return f.read()
 
 
 class Stopping(unittest.TestCase):
@@ -1766,6 +1795,9 @@ class Stopping(unittest.TestCase):
         args = [str(takes), WHOLE.hex(), str(quiet), str(idle), str(extra)]
         self.proc = subprocess.Popen([sys.executable, "-c", SERVER_CODE, srv.__file__, *args],
                                      stdout=subprocess.PIPE, env={**os.environ, "PORT": str(self.port)})
+        self._until_it_answers()
+
+    def _until_it_answers(self):
         for _ in range(100):
             try:
                 urllib.request.urlopen(f"http://127.0.0.1:{self.port}/health", timeout=5).read()
@@ -1778,6 +1810,23 @@ class Stopping(unittest.TestCase):
         req = urllib.request.Request(f"http://127.0.0.1:{self.port}/resolve", method="POST", data=json.dumps({"page": PAGE}).encode())
         with urllib.request.urlopen(req, timeout=20) as r:
             got.append((r.status, r.read()))
+
+    def test_it_has_deno_put_together_as_it_starts_and_answers_meanwhile(self):
+        with tempfile.TemporaryDirectory() as folder:
+            log, go = os.path.join(folder, "log"), os.path.join(folder, "go")
+            with open(os.path.join(folder, "deno"), "w") as f:
+                f.write(f'#!/bin/sh\necho "$@" >> "{log}"\nfor i in $(seq 200); do [ -e "{go}" ] || sleep 0.05; done\necho made >> "{log}"\n')
+            os.chmod(f.name, 0o755)
+            env = {**os.environ, "PORT": str(self.port), "PATH": folder + ":" + os.environ["PATH"]}
+            self.proc = subprocess.Popen([sys.executable, srv.__file__], stdout=subprocess.PIPE, env=env)
+            self._until_it_answers()
+            for said in ("--version\n", "--version\nmade\n"):
+                deadline = time.monotonic() + 10
+                while _text(log) != said and time.monotonic() < deadline:
+                    time.sleep(0.05)
+                self.assertEqual(_text(log), said)
+                with open(go, "w"):
+                    pass
 
     def test_an_idle_server_leaves_with_a_clean_exit(self):
         self._start()

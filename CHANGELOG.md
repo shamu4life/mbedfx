@@ -28,7 +28,9 @@ If it sets `X_ACCOUNTS`, the Worker now spends those on age-gated tweets, so bef
 each X account a birth date and turn on its sensitive-media setting, or X may keep the media from it.
 If it sets any of `X_ACCOUNTS`, `IG_ACCOUNTS` or `YT_ACCOUNTS`, the half-hourly check now spends one
 account from each about four times a day to see whether it still works (see Added).
-Nobody else has anything to do.
+If you run the media container with a read-only root filesystem and `--tmpfs /tmp`, change that to
+`--tmpfs /tmp:exec`. Docker's tmpfs doesn't let programs run, and Deno is now put together there. Without
+the change YouTube videos stop playing. Nobody else has anything to do.
 
 ### Added
 
@@ -250,8 +252,8 @@ Nobody else has anything to do.
   largest layers, 172 MB of ffmpeg and 44 MB of Deno, and Docker stops waiting after 30 seconds. The
   image now has twelve layers of about 15 MB. It is also 67 MB smaller, without a graphics driver that
   Debian installs with ffmpeg and nothing here uses. The versions of ffmpeg, Deno and yt-dlp are the
-  same as before. If you run the image with a read-only root filesystem, make `/opt/deno` writable:
-  Deno is put together there on the first YouTube video.
+  same as before. Deno is now in parts, which each container puts together as it starts. `/_clients` has
+  a new `deno` field with its version, or `none` if it can't run. Without Deno no YouTube video plays.
 - **mbedfx.app's containers stay in North America.** TikTok gives a container in Europe no video
   address, and Discord then draws the plainer card. A container that wakes up can land anywhere, so
   `wrangler.production.jsonc` now limits the regions. `wrangler.jsonc` doesn't; `docs/SELF-HOSTING.md`

@@ -201,7 +201,7 @@ that measures player clients from the container's own egress: every earlier argu
 about `player_client` was settled on a laptop, and a laptop has a residential IP.
 
 ```sh
-curl -s 'https://mbedfx.app/_clients' | jq '{ok, ms, ytdlp, ffmpeg, hlsExtensionPicky, muxCheck, metaGate, muxPhases, serving, clients}'
+curl -s 'https://mbedfx.app/_clients' | jq '{ok, ms, ytdlp, ffmpeg, hlsExtensionPicky, muxCheck, metaGate, muxPhases, deno, serving, clients}'
 ```
 
 `ffmpeg` and `hlsExtensionPicky` (since 2026-10-04) say which image the probed instance is running:
@@ -214,6 +214,11 @@ instance's meta call reports whether its format selection picked anything, which
 waits for. Without it, an old image and a jar that can't play look the same: both keep the 🔞 note.
 `muxPhases: "x-mux-phases"` (since 2026-12-26) says the instance times its YouTube muxes by phase, which
 is where the [`phase_times`](#phase_times) rows come from.
+
+`deno` (since 2026-12-26) is the version of the Deno that yt-dlp runs, or `none`. Look at it even when `ok`
+is `true`. With no Deno the `default` client still serves bytes, but every YouTube mux fails with
+`Requested format is not available`. `container/README.md` ("Running it standalone") has the one setup
+known to cause it.
 
 It takes no input. The video id and the client list are constants in `container/server.py`, which is
 also what makes `/_smoke` comparable from run to run. It rides the existing authenticated `/resolve`,
@@ -387,7 +392,7 @@ from an image that doesn't send the `x-mux-phases` header yet.
 | `double9` | ffmpeg putting the file together |
 | `double10` | bytes in the finished file, `0` on a `fail` |
 | `double11` | a fixed CPU loop just before the run, in microseconds. Higher is a slower CPU |
-| `double12` | microseconds to read 1 MB of the image from disk, as the run starts. A read that stalls gives a very high one, and `-1` means it wasn't back by the end |
+| `double12` | microseconds to read 1 MB of the image from disk, as the run starts. A read that stalls gives a very high one, and `-1` means it wasn't back by the end. In a new container it can share the disk with Deno being put together |
 | `double13`, `double14`, `double15` | ms of CPU time spent working, waiting for the disk, and taken by the host for others, over the run and the whole container |
 | `double16` | ms the container was held back by its CPU limit during the run |
 | `double17` | that limit, in percent of one CPU |
