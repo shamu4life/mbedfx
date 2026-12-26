@@ -19,7 +19,7 @@ import { uploadDateOrEpoch } from '../uploaddate.ts'
  *
  * EVERYTHING PAST `title` IS OPTIONAL, and that is a deploy-ordering requirement rather than
  * tidiness: a deploy is not atomic and a pooled container instance keeps running the image it booted
- * with until sleepAfter, so an OLD instance still answers with only {title, thumbnail, uploader}.
+ * with until it sleeps or is replaced, so an OLD instance still answers with only {title, thumbnail, uploader}.
  * That response must degrade to the pre-2026-07-25 card, never to a throw.
  */
 export type FacebookMeta = {

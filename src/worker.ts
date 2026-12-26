@@ -2289,9 +2289,9 @@ async function serveMuxed(
  *
  * THE DEFECT (found 2026-07-24, and the biggest cause of "the video doesn't play"): both call sites used
  * a per-item instance name (`mux/{ref}/{i}`, `meta/{ref}`), so EVERY distinct video woke its own container
- * instance. wrangler caps that (`max_instances`) and an instance lingered ~10min (`sleepAfter` was 10m then; it
- * is 5m now, for reasons of cost argued at the field itself), so after a
- * handful of different videos in ten minutes EVERY mux failed with "Maximum number of running container
+ * instance. wrangler caps that (`max_instances`) and an instance stayed (it was read as ~10min, `sleepAfter` then;
+ * in fact none slept before 2026-12-26, see src/container.ts), so after a
+ * handful of different videos EVERY mux failed with "Maximum number of running container
  * instances exceeded" — which the route then degraded, silently, into a video-less card. The per-item name
  * bought nothing: `container/server.py` is a ThreadingHTTPServer, so ONE instance serves many muxes
  * concurrently, and "mux at most once" is enforced by the R2 head check, not by instance identity.
@@ -2315,8 +2315,8 @@ const RESOLVER_SLOTS = 4
  * jobs; the split happened after g13, and this log is what both of them inherit.
  *
  * WHY THE STRING EXISTS AT ALL. Pooling gave instances STABLE names, and a container instance keeps
- * running the image it started with until it idles out (`sleepAfter`) — so with steady traffic a
- * redeploy never takes effect: the 20-min duration cap shipped and every mux kept enforcing the old
+ * running the image it started with until it sleeps (`sleepAfter`) or a rollout replaces it — and until 2026-12-26
+ * none ever slept (src/container.ts), so a redeploy could go without effect: the 20-min duration cap shipped and every mux kept enforcing the old
  * 10-min one, because the four pooled instances were still the previous build. (The per-key naming this
  * replaced hid the problem — a new video meant a new name meant a new instance on the new image.)
  * Changing the string changes the instance names, which forces the new image in immediately. It was
@@ -2477,11 +2477,13 @@ const RESOLVER_SLOTS = 4
 // live traffic the seven broken instances were being kept alive by the very requests they were
 // failing. Six minutes of deliberate quiet did not clear it; `/_media/` still answered 503 and the
 // probe still answered 501, on an image that had been correct for ten minutes.
+// CORRECTED 2026-12-26: it was not the traffic. No amount of quiet could have cleared it, because `sleepAfter` only
+// sends SIGTERM and server.py, as process 1, never received one (container/server.py, STOPPING WHEN ASKED).
 //
 // THE COST IS PAID TO END AN OUTAGE RATHER THAN TO AVOID A WRONG RECORD, which is a use this constant
 // has not been put to before and is worth naming so the next reader does not think the records were
-// suspect. If this recurs, the cheaper permanent answer is a shorter `sleepAfter` (see
-// src/container.ts, which already argues 3m is available), not another bump.
+// suspect. (This ended by calling a shorter `sleepAfter` the cheaper permanent answer. It would have changed
+// nothing, for the reason above.)
 //
 // (no bump, 2026-11-24): META_GENERATION stays g13 although resolveFacebookMeta now stores a date it
 // used to drop. It falls back to `upload_date` when `timestamp` is missing (issue #49). The test at the
@@ -2536,9 +2538,10 @@ const RESOLVER_SLOTS = 4
  * 1.12.2's code. Not a response cache: a cache-busted request took 19s and did the real work.
  *
  * SEVEN MINUTES OF DELIBERATE QUIET DID NOT CLEAR IT, which is the same result the 2026-08-28 note
- * records for six. Take that pairing as the standing lesson rather than a coincidence: idling is not
- * a reliable way to cycle these instances, the platform's own instance census reports the DESIRED
- * image rather than the running one, and this constant is the only lever measured to work.
+ * records for six. The pairing was no coincidence, and its cause was found on 2026-12-26: the container ignored
+ * SIGTERM, which is all that `sleepAfter` sends, so idling could never cycle an instance. It does now. The other
+ * half still stands: the platform's own instance census reports the DESIRED image rather than the running one, and
+ * this constant is the lever that does not depend on either.
  *
  * THE MARKER FIELD IS THE PART WORTH COPYING. Without `hdrs` the stale image was indistinguishable
  * from a platform gate — the probe's `fetch: http-403` reads exactly like the `*-webapp-prime` cookie
@@ -2600,8 +2603,8 @@ const RESOLVER_SLOTS = 4
  * g19 -> g20, 2026-12-23, IN A SECOND DEPLOY, AFTER THE ROLLOUT FINISHED, the order the note above asks
  * for. #177 moved yt-dlp from 2026.11.23 to 2026.12.12 with no bump. The rollout to version 208 started
  * at 18:22:44 UTC and read `completed`, last updated 18:25:00. `/_clients` still answered
- * `ytdlp: 2026.11.23` at 18:27:30: an instance that booted on version 207 and was kept awake. So a
- * finished rollout does not move a running instance, and an image change needs this bump even when the
+ * `ytdlp: 2026.11.23` at 18:27:30: an instance that booted on version 207 and had not slept, as none could
+ * until 2026-12-26. So a finished rollout did not move a running instance, and an image change needs this bump even when the
  * change is only a pin. This deploy changes nothing in container/. The marker is `ytdlp` in `/_clients`.
  * Every record is fine. Give-up marks written under g19 are retired with it.
  */
@@ -3103,8 +3106,8 @@ async function muxJoined(env: Env, key: string, entry: MuxEntry): Promise<{ size
  * A SECOND, INDEPENDENT BOUND ON SPECULATIVE CONTAINER WORK — see the prewarm site in renderPostRoute.
  * The primary bound there is that the ref must already be in the post cache (so a real fetch+normalize
  * has vouched for it); this caps how many downloads ONE isolate will have outstanding before it adds
- * another one nobody has asked for yet. Deliberately small: RESOLVER_SLOTS is 4, an instance lingers
- * ~5min, and "Maximum number of running container instances exceeded" degrades every legitimate post
+ * another one nobody has asked for yet. Deliberately small: RESOLVER_SLOTS is 4, an instance stays
+ * `sleepAfter` past its last request, and "Maximum number of running container instances exceeded" degrades every legitimate post
  * on the pool to a video-less card. A skipped prewarm costs latency on one card; an exhausted pool
  * costs every card.
  *
@@ -3879,7 +3882,7 @@ async function settleMux(
  * Before it, the container was reachable only AFTER a successful fetch+normalize proved the ref named a
  * real post; with an unbounded prewarm, `GET /watch/?v=<any 11-char id>` boots an instance and runs
  * yt-dlp against an attacker-chosen page — and a loop over distinct ids saturates the pool
- * (RESOLVER_SLOTS 4, sleepAfter ~5min, PROC_TIMEOUT 120s, MAX_BYTES 300MB), which is exactly the
+ * (RESOLVER_SLOTS 4, PROC_TIMEOUT 120s, MAX_BYTES 300MB), which is exactly the
  * documented "Maximum number of running container instances exceeded" failure that degrades EVERY
  * legitimate post to a video-less card. So the call site prewarms only for a ref the POST CACHE already
  * holds — i.e. one a real fetch+normalize has already vouched for, restoring the pre-prewarm
@@ -4591,7 +4594,7 @@ const YTDLP_TTL: Record<'dm' | 'st' | 'im', number> = {
  * cachedMeta — read that gate chain before touching this. It matters more on this tier than anywhere
  * else in the file: there is NO cheaper upstream to vouch for the id first (the container is the tier's
  * only source, by definition), and the ids are short, so `/e/{2-16 alnum}` enumerates cheaply. Without
- * the gate, a loop over distinct ids saturates a 4-slot pool whose instances linger ~5 minutes and
+ * the gate, a loop over distinct ids saturates a 4-slot pool and
  * degrades EVERY platform's card to a video-less still.
  */
 function cachedYtdlpMeta(

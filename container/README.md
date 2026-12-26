@@ -167,8 +167,8 @@ and says nothing about this image.
 They were one string until 2026-08-29, and they answer two different questions:
 
 - `RESOLVER_GENERATION` is part of the pooled instance name. Pooled instances have stable names
-  and keep their booted image until `sleepAfter` (5m). Skip this bump and a redeploy under steady
-  traffic keeps answering with the old dict: the new fields arrive `undefined`, and the change looks
+  and keep their booted image until they sleep or are replaced. Skip this bump and a redeploy can go on
+  answering with the old dict: the new fields arrive `undefined`, and the change looks
   inert. Bumping it costs one cold boot per slot. The only stored objects it retires are the mux
   give-up marks, which `muxFailMarkKey` (`src/worker.ts`) keys under it on purpose.
 - `META_GENERATION` is the meta cache's key segment. Bumping it discards stored dates,
