@@ -536,8 +536,8 @@ class _CookieJar:
 # WHERE A YOUTUBE MUX'S TIME GOES (2026-12-26), sent as the `x-mux-phases` header for the Worker's `phase_times` row.
 #
 # WHAT IT IS FOR. On 2026-12-25 containers up for under two minutes took 22-31 s a mux and older ones 8-16 s, and
-# run_ms cannot say on what. Cloudflare's own 10-second samples of those containers show most of the extra with
-# almost no CPU and no bytes received, between solving YouTube's JS challenge and the download. yt-dlp has a wait
+# run_ms cannot say on what. Cloudflare's own 10-second samples of those containers show some of those runs standing
+# still, almost no CPU and no bytes received, between solving YouTube's JS challenge and the download. yt-dlp has a wait
 # there: `[download] Sleeping N seconds as required by the site`, as long as the ad in front of the video or until it
 # can be skipped. That is `wait`. In a Preview of this file on 2026-12-26, with no account, 37 of 42 muxes in North
 # America waited 2-5 s and 5 waited 12-14, as often in containers over seven minutes old as in new ones, and no other
@@ -652,7 +652,7 @@ def _probe_disk_us() -> int:
     """Microseconds per MB read from the image, off the disk and not out of memory. Asks for nothing more after 30 ms.
 
     ONE READ CAN TAKE FAR LONGER, so this never runs in a mux's way (_MuxReport). In a Preview on 2026-12-26 two first
-    reads in 31 took 0.2 and 0.6 s for 64 KB, where the others were done in a few ms.
+    reads in 44 took 0.2 and 0.6 s for 64 KB, where the others were done in a few ms.
     """
     fd = os.open(shutil.which("deno") or shutil.which("ffmpeg") or "", os.O_RDONLY)
     try:
