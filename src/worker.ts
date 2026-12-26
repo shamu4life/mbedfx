@@ -2612,12 +2612,17 @@ const RESOLVER_SLOTS = 4
  * g20 -> g21, prepared 2026-12-26 AS THE SECOND DEPLOY of the phase clock (container/server.py, _MuxReport), g20's
  * order: merge it only once NO CONTAINER OF THE OLDER IMAGE IS LEFT. The rollouts list saying `completed` is too
  * early. On 2026-12-23 the rollout to version 208 said so at 18:25:00, and three containers from before it ran on until
- * 18:28 and one until 18:39, 16 minutes after the start: that image ignores SIGTERM and waits for the SIGKILL. So
- * wait 20 minutes from the start of the first deploy's rollout, then look at the container metrics
- * (containersMetricsAdaptiveGroups in the GraphQL API, by placementId): no placement first seen before the rollout may
- * still report. The instances list proves nothing (g14's note). An instance on the old image sends no `x-mux-phases`,
- * so its muxes work and are timed as before and write no `phase_times` row. The marker is `muxPhases` in `/_clients`.
- * This deploy changes nothing in container/. Every record is fine. Give-up marks written under g20 are retired with it.
+ * 18:28 and one until 18:39. That image ignores SIGTERM, so a container goes when Cloudflare kills it: most went 5 to
+ * 6 minutes after the rollout began, and it may take 15. So wait 20 minutes from the start of the first deploy's
+ * rollout, then look at the container metrics (containersMetricsAdaptiveGroups in the GraphQL API, by placementId): no
+ * placement first seen before the rollout may still report. The instances list proves nothing (g14's note). An
+ * instance on the old image sends no `x-mux-phases`, so its muxes work and are timed as before and write no
+ * `phase_times` row. The marker is `muxPhases` in `/_clients`. This deploy changes nothing in container/. Every record
+ * is fine. Give-up marks written under g20 are retired with it.
+ *
+ * IT CARRIES RESOLVER_LOCATION TOO (resolverStub), because only a new name can be placed. 7 of the 16 objects of g17 to
+ * g20 landed outside North America, in Sydney, Vienna, Warsaw and Amsterdam, and the containers now stay inside it.
+ * Another value later needs another bump.
  *
  * WHAT IT ALSO DOES: every slot starts a new container on its next request, and new containers are the ones being
  * measured. The first muxes after it are the sample.
@@ -2688,7 +2693,7 @@ function awemeViaContainer(env: Env, ref: PostRef, hop: { note?: HopNote }): Awe
     try {
       const headers: Record<string, string> = { 'content-type': 'application/json' }
       if (env.RESOLVER_SECRET) headers['x-resolver-secret'] = env.RESOLVER_SECRET
-      const r = await resolverStub(resolver, refKey(ref)).fetch('http://media-resolver/resolve', {
+      const r = await resolverStub(env, resolver, refKey(ref)).fetch('http://media-resolver/resolve', {
         method: 'POST', body: JSON.stringify({ redirect: url, ua: TIKTOK_UA }), headers,
       })
       if (!r.ok) throw new Error('no answer')
@@ -2717,9 +2722,18 @@ function awemeViaContainer(env: Env, ref: PostRef, hop: { note?: HopNote }): Awe
  * `shift` IS FOR THE ONE CALL THAT WANTS A DIFFERENT INSTANCE: the try after a YouTube bot-check refusal
  * (ensureMuxed) passes 1 and lands on the next slot. The same four names, so it can never ask for a fifth
  * instance.
+ *
+ * THE ONE PLACE THAT NAMES A RESOLVER OBJECT, because of RESOLVER_LOCATION (Env, src/analytics.ts): Cloudflare reads the
+ * hint on the first call that ever uses a name and never again, so a caller that left it out could fix that object's
+ * place for good. A value that isn't one of Cloudflare's is dropped here, so a typo costs the hint and not the call.
  */
-function resolverStub(resolver: NonNullable<Env['MEDIA_RESOLVER']>, slotKey: string, shift = 0) {
-  return resolver.getByName(`resolver-${RESOLVER_GENERATION}-${resolverSlot(slotKey, shift)}`)
+const LOCATION_HINTS: readonly unknown[] = [
+  'wnam', 'enam', 'sam', 'weur', 'eeur', 'apac', 'apac-ne', 'apac-se', 'oc', 'afr', 'me',
+] satisfies DurableObjectLocationHint[]
+function resolverStub(env: Env, resolver: NonNullable<Env['MEDIA_RESOLVER']>, slotKey: string, shift = 0) {
+  const name = `resolver-${RESOLVER_GENERATION}-${resolverSlot(slotKey, shift)}`
+  const locationHint = env.RESOLVER_LOCATION
+  return LOCATION_HINTS.includes(locationHint) ? resolver.getByName(name, { locationHint }) : resolver.getByName(name)
 }
 function resolverSlot(slotKey: string, shift: number): number {
   let h = 2166136261
@@ -2940,7 +2954,7 @@ async function ensureMuxed(
     // THE SECOND TRY GOES TO THE NEXT SLOT, a different container, so one bad instance is not asked twice. The
     // refusals followed no slot, so that is not known to help, and it has a price: the next slot may be asleep,
     // and then this try waits for a cold boot that the first slot had already paid for.
-    const asked = resolverStub(resolver, slotKey, shift).fetch('http://media-resolver/resolve', {
+    const asked = resolverStub(env, resolver, slotKey, shift).fetch('http://media-resolver/resolve', {
       method: 'POST', body: JSON.stringify(body), headers,
     })
     /**
@@ -4031,7 +4045,7 @@ async function resolveFacebookMeta(ref: Extract<PostRef, { p: 'fb' }>, env: Env)
       // that DOES carry one. Facebook has no pool (there is no FB_ACCOUNTS secret and nothing asked
       // for one), so sending anything would mean picking some other platform's session — see
       // jarPlatform for why an unusable credential on the wire is a cost with no benefit.
-      const r = await resolverStub(resolver, refKey(ref)).fetch('http://media-resolver/resolve', {
+      const r = await resolverStub(env, resolver, refKey(ref)).fetch('http://media-resolver/resolve', {
         method: 'POST', body: JSON.stringify({ page: fbPageUrl(ref), meta: true }), headers,
       })
       if (!r.ok) return null
@@ -4540,7 +4554,7 @@ async function resolveYtdlpMeta(
     // NO COOKIE JAR — this one call serves dm, st AND im, none of which gate anything behind a
     // login, so there is no pool to spend and nothing a session would unlock. Stated rather than
     // left to inference, because the shape is identical to YouTube's call, which does carry one.
-    const r = await resolverStub(resolver, slot).fetch('http://media-resolver/resolve', {
+    const r = await resolverStub(env, resolver, slot).fetch('http://media-resolver/resolve', {
       method: 'POST', body: JSON.stringify({ page, meta: true }), headers,
     })
     if (!r.ok) return null
@@ -5362,7 +5376,7 @@ async function resolveYouTubeMetaFromContainer(
     // cookie could be handled. See ytGateUnmeasured for what the flag is for.
     const body = jar ? withCookieJar({ page: ytPageUrl(ref), meta: true }, env, 'yt') : { page: ytPageUrl(ref), meta: true }
     const jarred = 'cookies' in body
-    const r = await resolverStub(resolver, refKey(ref)).fetch('http://media-resolver/resolve', {
+    const r = await resolverStub(env, resolver, refKey(ref)).fetch('http://media-resolver/resolve', {
       method: 'POST', body: JSON.stringify(body), headers,
     })
     if (!r.ok) {
@@ -7543,7 +7557,7 @@ async function serve(req: Request, env: Env, ctx: ExecutionContext, d: Deps): Pr
     try {
       // A FIXED SLOT, not a hashed one: this is a diagnostic about the CLIENTS, and spreading it over
       // the pool would answer about a different instance each run and make two results incomparable.
-      const r = await resolverStub(resolver, 'client-probe').fetch('http://media-resolver/resolve', {
+      const r = await resolverStub(env, resolver, 'client-probe').fetch('http://media-resolver/resolve', {
         method: 'POST', body: JSON.stringify({ probe: true }), headers,
       })
       if (!r.ok) {

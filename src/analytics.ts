@@ -570,6 +570,12 @@ export interface Env {
    * added to the account after the code ships rather than before it.
    */
   AI?: { run(model: string, input: Record<string, unknown>): Promise<unknown> }
+  /**
+   * WHERE THE CONTAINERS' DURABLE OBJECTS GO: one of Cloudflare's location hints, best effort (resolverStub in worker.ts).
+   * Unset, each goes near its first request. wrangler.production.jsonc sets it. Not a `string`, so the Node
+   * adapter doesn't read it: there it could do nothing.
+   */
+  RESOLVER_LOCATION?: DurableObjectLocationHint
   // Optional shared secret sent to the media-resolver container in X-Resolver-Secret; when the
   // container has RESOLVER_SECRET set it rejects any call that does not present the match. Defence in
   // depth — the container is only reached over the internal DO binding, never a public route.
