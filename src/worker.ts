@@ -2604,8 +2604,17 @@ const RESOLVER_SLOTS = 4
  * finished rollout does not move a running instance, and an image change needs this bump even when the
  * change is only a pin. This deploy changes nothing in container/. The marker is `ytdlp` in `/_clients`.
  * Every record is fine. Give-up marks written under g19 are retired with it.
+ *
+ * g20 -> g21, prepared 2026-12-26 AS THE SECOND DEPLOY of the phase clock (container/server.py, _MuxReport), g20's
+ * order: merge it only once the rollouts list says the first deploy's version is `completed`. An instance on the old
+ * image sends no `x-mux-phases`, so its muxes work and are timed as before and write no `phase_times` row. The marker
+ * is `muxPhases` in `/_clients`. This deploy changes nothing in container/. Every record is fine. Give-up marks
+ * written under g20 are retired with it.
+ *
+ * WHAT IT ALSO DOES: every slot starts a new container on its next request, and new containers are the ones being
+ * measured. The first muxes after it are the sample.
  */
-const RESOLVER_GENERATION = 'g20'
+const RESOLVER_GENERATION = 'g21'
 /**
  * THE STORED-RECORD HALF, pinned at the value the shared string had when it split, so the split
  * itself invalidates nothing. Read by metaCacheKey and by nothing else.
