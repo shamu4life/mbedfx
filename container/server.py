@@ -539,9 +539,9 @@ class _CookieJar:
 # run_ms cannot say on what. Cloudflare's own 10-second samples of those containers show most of the extra with
 # almost no CPU and no bytes received, between solving YouTube's JS challenge and the download. yt-dlp has a wait
 # there: `[download] Sleeping N seconds as required by the site`, as long as the ad in front of the video or until it
-# can be skipped. That is `wait`. In a Preview of this file on 2026-12-26, with no account, it was 2-4 s on most muxes
-# and 13-14 s on 2 of 12 in new containers, and every other phase took as long in new ones as in old. Whether
-# production's new containers get the long ads more often is what its rows are for.
+# can be skipped. That is `wait`. In a Preview of this file on 2026-12-26, with no account, 37 of 42 muxes in North
+# America waited 2-5 s and 5 waited 12-14, as often in containers over seven minutes old as in new ones, and no other
+# phase differed by age either. Whether production's new containers get the long ads more often is what its rows are for.
 #
 # NOTHING HERE MAY COST A MUX. yt-dlp's output is only ever read for the marks below and never kept, every step is
 # guarded, and a clock that could not be made or read is no header and the same file.

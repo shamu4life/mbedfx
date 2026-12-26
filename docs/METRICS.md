@@ -393,6 +393,9 @@ from an image that doesn't send the `x-mux-phases` header yet.
 | `double17` | that limit, in percent of one CPU |
 | `double18` | the most muxes that ran in the container at once during this one, itself included |
 
+In a Preview without an account on 2026-12-26, `double7` was 2 to 5 seconds on 37 of 42 muxes in North America
+and 12 to 14 on the other five. It was `0` on all 12 in Taipei, where the download itself was slower.
+
 A number the container couldn't read is `-1`. Two muxes in one container share a CPU, so compare rows whose
 `double18` is `1`. The container's age when the run began is `double3 - double2 / 1000`:
 
