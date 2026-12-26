@@ -400,14 +400,16 @@ A number the container couldn't read is `-1`. Two muxes in one container share a
 `double18` is `1`. The container's age when the run began is `double3 - double2 / 1000`:
 
 ```sql
--- Where the time goes, in containers under two minutes old and in ones over ten.
-SELECT if(double3 - double2 / 1000 < 120, 'young', 'old') AS age,
+-- Where the time goes, in containers under two minutes old and in ones over ten. The wait is short or long
+-- with little between, so it is counted and not averaged, and per location because some get no ads.
+SELECT if(double3 - double2 / 1000 < 120, 'young', 'old') AS age, blob6 AS location,
   SUM(_sample_interval) AS n,
+  sumIf(_sample_interval, double7 >= 10000) AS long_waits,
   quantileExactWeighted(0.5)(double2, _sample_interval) AS run,
+  quantileExactWeighted(0.5)(double2 - double7, _sample_interval) AS run_without_wait,
   quantileExactWeighted(0.5)(double4, _sample_interval) AS start,
   quantileExactWeighted(0.5)(double5, _sample_interval) AS api,
   quantileExactWeighted(0.5)(double6, _sample_interval) AS js,
-  quantileExactWeighted(0.5)(double7, _sample_interval) AS wait,
   quantileExactWeighted(0.5)(double8, _sample_interval) AS dl,
   quantileExactWeighted(0.5)(double9, _sample_interval) AS ffmpeg,
   quantileExactWeighted(0.5)(double10, _sample_interval) / 1000000 AS mb
@@ -415,7 +417,7 @@ FROM mbedfx_counters
 WHERE timestamp > NOW() - INTERVAL '7' DAY
   AND blob1 = 'yt' AND blob2 = 'phase_times' AND blob5 = 'ok' AND double18 = 1
   AND (double3 - double2 / 1000 < 120 OR double3 - double2 / 1000 > 600)
-GROUP BY age
+GROUP BY age, location ORDER BY age, location
 ```
 
 ### `card_gave_up`
