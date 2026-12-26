@@ -1576,7 +1576,7 @@ class _Work:
 
     def __init__(self):
         self._changed = threading.Condition()
-        self._running = 0
+        self._running = self._ended = 0
 
     def __enter__(self):
         with self._changed:
@@ -1585,13 +1585,18 @@ class _Work:
     def __exit__(self, *exc):
         with self._changed:
             self._running -= 1
+            self._ended += 1
             self._changed.notify_all()
 
     def wait_quiet(self, seconds: float) -> None:
         """Returns once nothing has run, and nothing has ended, for `seconds`."""
         with self._changed:
-            while self._changed.wait(seconds) or self._running:
-                pass
+            while True:
+                ended = self._ended
+                self._changed.wait(seconds)
+                # Not by what wait() returns: that is a timeout too when a request ends in the moment it runs out.
+                if not self._running and self._ended == ended:
+                    return
 
 
 _work = _Work()
