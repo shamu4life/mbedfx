@@ -42,6 +42,7 @@ import os
 import random
 import re
 import shutil
+import signal
 import socket
 import struct
 import subprocess
@@ -1548,6 +1549,60 @@ def _ffmpeg_version():
         return "unknown"
 
 
+# STOPPING WHEN ASKED (2026-12-26). This process is process 1 of its container, and the kernel does not deliver a signal
+# to process 1 that it has no handler for. Python installs none for SIGTERM, so every SIGTERM was dropped, and SIGTERM
+# is all that src/container.ts's `sleepAfter` sends (@cloudflare/containers 0.3.7, Container.stop) and the first thing
+# a rollout sends. So no container ever slept, whatever sleepAfter said: one ran from 12-17 to 12-23 through hours with
+# nothing to do. And a deploy cut whatever its old containers were downloading.
+#
+# NOTHING IS REFUSED ON THE WAY OUT. A Durable Object has one container, so work turned away here would have nowhere
+# else to go until this process is gone. It is served, and the process leaves at the first moment that nothing has run
+# for DRAIN_QUIET_S. A rollout allows 15 minutes for that (developers.cloudflare.com/containers/configuration/rollouts),
+# and one page mux takes MUX_PAGE_TIMEOUT at most. For `sleepAfter` that moment is now: the library sends the signal
+# only when no request is running, a long mux included, because it counts one as running until its last byte is out.
+#
+# NOT AT ONCE, for the last bytes: write() returns when the kernel has them, and the machine they are in goes with this
+# process.
+DRAIN_QUIET_S = 2.0
+
+
+class _Work:
+    """How many requests are being answered, and a way to wait for none."""
+
+    def __init__(self):
+        self._changed = threading.Condition()
+        self._running = 0
+
+    def __enter__(self):
+        with self._changed:
+            self._running += 1
+            self._changed.notify_all()
+
+    def __exit__(self, *exc):
+        with self._changed:
+            self._running -= 1
+            self._changed.notify_all()
+
+    def wait_quiet(self, seconds: float) -> None:
+        """Returns once nothing has run for `seconds` on end."""
+        with self._changed:
+            while True:
+                self._changed.wait_for(lambda: self._running == 0)
+                if not self._changed.wait(seconds) and self._running == 0:
+                    return
+
+
+_work = _Work()
+
+
+def _leave_when_quiet(*_signal) -> None:
+    """The SIGTERM handler. In a thread, because a handler runs in the main one, which is the one accepting requests."""
+    def leave():
+        _work.wait_quiet(DRAIN_QUIET_S)
+        os._exit(0)
+    threading.Thread(target=leave, daemon=True).start()
+
+
 class Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
 
@@ -1581,6 +1636,10 @@ class Handler(BaseHTTPRequestHandler):
             self._json_error(404, "not found")
 
     def do_POST(self):
+        with _work:
+            self._answer()
+
+    def _answer(self):
         if self.path != "/resolve":
             return self._json_error(404, "not found")
         if RESOLVER_SECRET and self.headers.get("x-resolver-secret") != RESOLVER_SECRET:
@@ -1773,6 +1832,11 @@ class Handler(BaseHTTPRequestHandler):
                 pass
 
 
-if __name__ == "__main__":
+def _serve() -> None:
+    signal.signal(signal.SIGTERM, _leave_when_quiet)
     port = int(os.environ.get("PORT", "8080"))
     ThreadingHTTPServer(("0.0.0.0", port), Handler).serve_forever()
+
+
+if __name__ == "__main__":
+    _serve()

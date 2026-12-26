@@ -1712,5 +1712,92 @@ class PhaseClock(unittest.TestCase):
             srv._probe_one, srv._probe_tiktok, srv._hls_picky_known, srv._probe_hls = real
 
 
+# The real server in a process of its own, as in the container, with nothing real behind it: names resolve to a public
+# address, and yt-dlp is a stand-in that takes `argv[2]` seconds and writes a whole file.
+SERVER_CODE = r"""
+import importlib.util, socket, sys, time
+spec = importlib.util.spec_from_file_location("srv", sys.argv[1]); srv = importlib.util.module_from_spec(spec); spec.loader.exec_module(srv)
+srv.socket.getaddrinfo = lambda host, port, **kw: [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", port))]
+def run(cmd, **kw):
+    print("working", flush=True)
+    time.sleep(float(sys.argv[2]))
+    open(cmd[cmd.index("-o") + 1], "wb").write(bytes.fromhex(sys.argv[3]))
+    return type("R", (), {"returncode": 0, "stdout": b""})()
+srv.subprocess.run = run
+srv._serve()
+"""
+
+
+class Stopping(unittest.TestCase):
+    """SIGTERM ENDS THE PROCESS ONCE NOTHING IS RUNNING (2026-12-26). It used to be ignored, so no container ever slept."""
+
+    def setUp(self):
+        with socket.socket() as s:
+            s.bind(("127.0.0.1", 0))
+            self.port = s.getsockname()[1]
+        self.proc = None
+
+    def tearDown(self):
+        if self.proc and self.proc.poll() is None:
+            self.proc.kill()
+        if self.proc:
+            self.proc.wait()
+            self.proc.stdout.close()
+
+    def _start(self, takes=0.0):
+        self.proc = subprocess.Popen([sys.executable, "-c", SERVER_CODE, srv.__file__, str(takes), WHOLE.hex()],
+                                     stdout=subprocess.PIPE, env={**os.environ, "PORT": str(self.port)})
+        for _ in range(100):
+            try:
+                urllib.request.urlopen(f"http://127.0.0.1:{self.port}/health", timeout=5).read()
+                return
+            except OSError:
+                time.sleep(0.05)
+        self.fail("the server did not start")
+
+    def _mux(self, got):
+        req = urllib.request.Request(f"http://127.0.0.1:{self.port}/resolve", method="POST", data=json.dumps({"page": PAGE}).encode())
+        with urllib.request.urlopen(req, timeout=20) as r:
+            got.append((r.status, r.read()))
+
+    def test_an_idle_server_leaves_with_a_clean_exit(self):
+        self._start()
+        started = time.monotonic()
+        self.proc.terminate()
+        self.assertEqual(self.proc.wait(10), 0)
+        self.assertGreater(time.monotonic() - started, srv.DRAIN_QUIET_S - 0.2, "and not before its last bytes could be sent")
+
+    def test_a_mux_that_is_running_is_finished_and_so_is_one_that_comes_meanwhile(self):
+        self._start(takes=1.5)
+        got, late = [], []
+        first = threading.Thread(target=self._mux, args=(got,))
+        first.start()
+        self.assertEqual(self.proc.stdout.readline(), b"working\n")
+        self.proc.terminate()
+        self.proc.terminate()   # sleepAfter sends it again every five minutes
+        time.sleep(0.5)
+        self.assertIsNone(self.proc.poll())
+        self._mux(late)
+        first.join()
+        self.assertEqual((got, late), ([(200, WHOLE)], [(200, WHOLE)]))
+        self.assertEqual(self.proc.wait(10), 0, "and then it goes")
+
+    def test_quiet_is_counted_from_the_last_work_and_not_from_the_signal(self):
+        work, done = srv._Work(), []
+        def one(after, takes):
+            time.sleep(after)
+            with work:
+                time.sleep(takes)
+        started = time.monotonic()
+        threads = [threading.Thread(target=one, args=a) for a in ((0, 0.3), (0.5, 0.2))]
+        waiting = threading.Thread(target=lambda: (work.wait_quiet(0.4), done.append(time.monotonic() - started)))
+        for t in (*threads, waiting):
+            t.start()
+        for t in (*threads, waiting):
+            t.join(10)
+        self.assertGreater(done[0], 1.0)
+        self.assertLess(done[0], 3.0)
+
+
 if __name__ == "__main__":
     unittest.main()

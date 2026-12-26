@@ -58,4 +58,24 @@ export class MediaResolver extends Container<Env> {
    * media_hit vs media_miss for dm/st/im/fb/yt rather than on the bill, which lags a day.
    */
   sleepAfter = '5m'
+
+  /**
+   * ONE MORE TRY WHEN THE CONTAINER WENT AWAY UNDER A REQUEST. One can arrive in the moment between the SIGTERM and the
+   * container being gone, or be running in a container that a rollout or a crash takes, and the library answers both
+   * with a 500 of its own: `Container suddenly disconnected, try again`. So this does. Every caller passes here, so a
+   * metadata call and another platform's mux get it too.
+   *
+   * ONLY FOR THE LIBRARY'S OWN 500, which is plain text. server.py's errors are JSON, and one of those is an answer.
+   *
+   * WHAT IT CAN COST: a mux that was cut is a second download, and on YouTube a second use of the account. Without it
+   * the runner's schedule makes the same second download 35 s later.
+   */
+  override async fetch(request: Request): Promise<Response> {
+    const again = request.clone()
+    const res = await super.fetch(request)
+    if (res.status !== 500 || res.headers.get('content-type')?.startsWith('application/json')) return res
+    // Until it is really gone: before that, the same dying container would be asked.
+    for (let i = 0; i < 10 && this.ctx.container?.running; i++) await scheduler.wait(300)
+    return super.fetch(again)
+  }
 }
