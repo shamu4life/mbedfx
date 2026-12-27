@@ -5,7 +5,8 @@
 parts=/usr/local/lib/deno
 made() {
   for dir in "$parts" "${TMPDIR:-/tmp}/deno"; do
-    [ -x "$dir/deno" ] && return   # never true on a noexec mount
+    # `-x` is never true on a noexec mount. The time says it is this image's: a volume on /tmp outlives the image.
+    [ -x "$dir/deno" ] && [ "$(stat -c %Y "$dir/deno")" = "$(stat -c %Y "$parts/part.aa")" ] && return
   done
   return 1
 }
@@ -14,6 +15,7 @@ made || {
   exec 9< "$parts" && flock 9   # one at a time, and whoever comes meanwhile waits for it
   made || for dir in "$parts" "${TMPDIR:-/tmp}/deno"; do
     mkdir -p "$dir" && cat "$parts"/part.* > "$dir/new" && chmod +x "$dir/new" && [ -x "$dir/new" ] &&
+      touch -r "$parts/part.aa" "$dir/new" &&
       mv "$dir/new" "$dir/deno" && break
     rm -f "$dir/new"
   done 2> /dev/null

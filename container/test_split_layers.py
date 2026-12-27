@@ -171,6 +171,18 @@ class DenoInParts(unittest.TestCase):
         self._whole(os.path.join(self.temp, "deno/deno"))
         self.assertEqual(os.listdir(os.path.join(self.temp, "deno")), ["deno"])
 
+    def test_a_temp_folder_that_outlives_the_image_does_not_keep_an_old_deno(self):
+        """A volume on /tmp does. The next image can have the older file times: a rollback, or a build from the cache."""
+        os.mkdir(os.path.join(self.parts, "new"))
+        self.assertEqual(self._calls(), [self.RAN])
+        for name in ("part.aa", "part.ab", "part.ac"):
+            path = os.path.join(self.parts, name)
+            with open(path, "wb") as f:
+                f.write(b"#!/bin/sh\necho the other image\n" if name == "part.aa" else b"")
+            os.utime(path, (1_700_000_000, 1_700_000_000))
+        self.assertEqual(self._calls(8), [(b"the other image\n", b"", 0)] * 8)
+        self.assertEqual(os.listdir(os.path.join(self.temp, "deno")), ["deno"])
+
     def test_with_nowhere_to_run_it_from_it_says_so_and_leaves_nothing_behind(self):
         """A noexec mount: the file is there, and its executable bit doesn't count."""
         self._instead("chmod", "exit 0\n")
