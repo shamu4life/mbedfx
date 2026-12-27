@@ -699,8 +699,9 @@ curl localhost:8080/health
 ```
 
 `container/Dockerfile` installs an x86_64 Deno binary and `container/README.md` requires
-linux/amd64, which `--platform` pins above. What an arm64 build produces is unrecorded; nobody has
-built or resolved on one.
+linux/amd64, which `--platform` pins above. An arm64 build starts and answers `/health`, but its Deno
+can't run, and YouTube videos need it. That much was tried under emulation on 2026-12-27. Nobody has
+resolved a video on one.
 
 ### The test suite
 

@@ -14,12 +14,12 @@ RUN python -B /split_layers.py before /before.json
 
 # The last `rm` takes out Mesa's software renderer: 64 of this step's 172 MB in a layer, 39 of them the one file libLLVM.
 # Debian brings it with ffmpeg for drawing on a screen. ffmpeg and ffprobe link none of the three, and server.py only
-# copies streams. NO `-f` FOR libLLVM: if Debian moves or renames it, the build has to stop here, or it is back in a layer.
+# copies streams. With `-f` the image still builds once Mesa stops bringing them, and if libLLVM only moves, the limit in
+# split_layers.py stops the build. The folder is aarch64-linux-gnu on ARM, where the same limit would stop it.
 RUN apt-get update \
  && apt-get install -y --no-install-recommends ffmpeg ca-certificates curl unzip \
  && rm -rf /var/lib/apt/lists/* \
- && rm /usr/lib/x86_64-linux-gnu/libLLVM* \
- && rm -f /usr/lib/x86_64-linux-gnu/libgallium* /usr/lib/x86_64-linux-gnu/libz3*
+ && rm -f /usr/lib/*-linux-gnu/libLLVM* /usr/lib/*-linux-gnu/libgallium* /usr/lib/*-linux-gnu/libz3*
 
 # Deno — the JS runtime yt-dlp needs to solve YouTube's signature / n-param challenges (the "EJS"
 # requirement, https://github.com/yt-dlp/yt-dlp/wiki/EJS). Measured 2026-07-22: WITHOUT a JS runtime a

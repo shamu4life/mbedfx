@@ -107,11 +107,6 @@ class Split(unittest.TestCase):
         sl.split(self.root, before, self.out, 2)
         self.assertEqual(set(self._got()), {"lib/small", "lib/libBig.so"})
 
-    def test_the_build_stops_when_there_is_no_llvm_to_take_out(self):
-        with open(os.path.join(HERE, "Dockerfile")) as f:
-            lines = [ln.strip(" &\\\n") for ln in f if "libLLVM*" in ln]
-        self.assertEqual(lines, ["rm /usr/lib/x86_64-linux-gnu/libLLVM*"], "with -f it would go on")
-
     def test_the_dockerfile_copies_every_folder_it_asks_for(self):
         """One COPY line short, and a twelfth of ffmpeg, Deno and yt-dlp is missing from an image that builds and starts."""
         with open(os.path.join(HERE, "Dockerfile")) as f:
@@ -137,6 +132,7 @@ class DenoInParts(unittest.TestCase):
                 f.write(self.PROGRAM[i * 1_100_000:(i + 1) * 1_100_000])
         with open(os.path.join(HERE, "deno.sh")) as f:
             self.script = f.read().replace("/usr/local/lib/deno", self.parts)
+        self.own = os.path.join(self.temp, f"deno-{os.getuid()}")
 
     def _instead(self, name, body):
         path = os.path.join(self.bin, name)
@@ -144,10 +140,10 @@ class DenoInParts(unittest.TestCase):
             f.write("#!/bin/sh\n" + body)
         os.chmod(path, 0o755)
 
-    def _calls(self, count=1):
+    def _calls(self, count=1, scripts=None):
         env = {**os.environ, "TMPDIR": self.temp, "PATH": self.bin + ":" + os.environ["PATH"]}
-        calls = [subprocess.Popen(["sh", "-c", self.script, "deno", "run", "a b"], env=env, stdin=subprocess.PIPE,
-                                  stdout=subprocess.PIPE, stderr=subprocess.PIPE) for _ in range(count)]
+        calls = [subprocess.Popen(["sh", "-c", script, "deno", "run", "a b"], env=env, stdin=subprocess.PIPE,
+                                  stdout=subprocess.PIPE, stderr=subprocess.PIPE) for script in scripts or [self.script] * count]
         return [(*c.communicate(b"in\n", 20), c.returncode) for c in calls]
 
     RAN = (b"in\nrun a b\n", b"", 7)
@@ -168,8 +164,8 @@ class DenoInParts(unittest.TestCase):
     def test_where_the_image_cannot_be_written_to_it_goes_in_the_temp_folder(self):
         os.mkdir(os.path.join(self.parts, "new"))   # in the way of the file, also for root, whom no mode bit stops
         self.assertEqual(self._calls(8), [self.RAN] * 8)
-        self._whole(os.path.join(self.temp, "deno/deno"))
-        self.assertEqual(os.listdir(os.path.join(self.temp, "deno")), ["deno"])
+        self._whole(os.path.join(self.own, "deno"))
+        self.assertEqual((os.listdir(self.own), os.stat(self.own).st_mode & 0o777), (["deno"], 0o700))
 
     def test_a_temp_folder_that_outlives_the_image_does_not_keep_an_old_deno(self):
         """A volume on /tmp does. The next image can have the older file times: a rollback, or a build from the cache."""
@@ -181,7 +177,51 @@ class DenoInParts(unittest.TestCase):
                 f.write(b"#!/bin/sh\necho the other image\n" if name == "part.aa" else b"")
             os.utime(path, (1_700_000_000, 1_700_000_000))
         self.assertEqual(self._calls(8), [(b"the other image\n", b"", 0)] * 8)
-        self.assertEqual(os.listdir(os.path.join(self.temp, "deno")), ["deno"])
+        self.assertEqual(os.listdir(self.own), ["deno"])
+
+    def test_two_containers_with_one_temp_folder_do_not_write_at_the_same_time(self):
+        os.mkdir(os.path.join(self.parts, "new"))
+        other = self.parts + "-of-another"
+        shutil.copytree(self.parts, other)   # with its times
+        self._instead("chmod", f'echo made >> "{self.temp}/log"\nsleep 0.5\nexec {shutil.which("chmod")} "$@"\n')
+        self.assertEqual(self._calls(scripts=[self.script, self.script.replace(self.parts, other)] * 4), [self.RAN] * 8)
+        with open(os.path.join(self.temp, "log")) as f:
+            self.assertEqual(f.read(), "made\n")
+
+    def _planted(self, path, says="not ours"):
+        """A program that deno.sh would take for its own, by its bit and its time."""
+        with open(path, "w") as f:
+            f.write(f"#!/bin/sh\necho {says}\n")
+        os.chmod(path, 0o755)
+        os.utime(path, ns=(0, os.stat(os.path.join(self.parts, "part.aa")).st_mtime_ns))
+
+    def test_a_link_someone_put_in_the_temp_folder_is_neither_run_nor_written_through(self):
+        os.mkdir(os.path.join(self.parts, "new"))
+        theirs = os.path.join(self.temp, "theirs")
+        os.mkdir(theirs)
+        self._planted(os.path.join(theirs, "deno"))
+        os.symlink(theirs, self.own)
+        [(out, err, code)] = self._calls()
+        self.assertEqual((out, code, os.listdir(theirs)), (b"", 127, ["deno"]))
+        self.assertIn(b"this user's own", err)
+        os.unlink(self.own)
+        os.mkdir(self.own, 0o700)
+        os.symlink(os.path.join(theirs, "deno"), os.path.join(self.own, "deno"))
+        self.assertEqual(self._calls(), [self.RAN])
+        self._whole(os.path.join(self.own, "deno"))
+        with open(os.path.join(theirs, "deno")) as f:
+            self.assertIn("not ours", f.read())
+
+    @unittest.skipUnless(os.getuid() == 0, "only root can give a file away, as in the image")
+    def test_what_belongs_to_another_user_in_the_temp_folder_is_not_run(self):
+        os.mkdir(os.path.join(self.parts, "new"))
+        os.mkdir(self.own, 0o700)
+        self._planted(os.path.join(self.own, "deno"))
+        self.assertEqual(self._calls(), [(b"not ours\n", b"", 0)], "it is only the owner that tells them apart")
+        os.chown(os.path.join(self.own, "deno"), 1000, 1000)
+        self.assertEqual(self._calls(), [self.RAN])
+        os.chown(self.own, 1000, 1000)
+        self.assertEqual([c[2] for c in self._calls()], [127])
 
     def test_with_nowhere_to_run_it_from_it_says_so_and_leaves_nothing_behind(self):
         """A noexec mount: the file is there, and its executable bit doesn't count."""
@@ -190,7 +230,7 @@ class DenoInParts(unittest.TestCase):
         self.assertEqual((out, code), (b"", 127))
         self.assertIn(b"--tmpfs /tmp:exec", err)
         self.assertEqual(sorted(os.listdir(self.parts)), ["part.aa", "part.ab", "part.ac"])
-        self.assertEqual(os.listdir(os.path.join(self.temp, "deno")), [])
+        self.assertEqual(os.listdir(self.own), [])
 
     def test_the_build_mends_a_checkout_from_windows(self):
         with open(os.path.join(HERE, "Dockerfile")) as f:

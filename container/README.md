@@ -351,13 +351,14 @@ docker run --rm -p 127.0.0.1:8080:8080 -e RESOLVER_SECRET=<a long random string>
 
 `--platform linux/amd64` is not optional on an ARM host. The Dockerfile fetches
 `deno-x86_64-unknown-linux-gnu.zip` by name, so an arm64 build lands an x86_64 binary that cannot
-execute. Nothing fails at build time or at boot. Only YouTube breaks, and only at the moment a
-`{page}` resolve reaches for the JS runtime, which is a long way from the cause.
+execute. The image builds, starts and answers `/health`, and only YouTube breaks. The container's log
+has an error from `deno` as it starts, and `/_clients` shows `deno` as `none`.
 
 Deno is put together as the container starts, in the image or, if the image can't be written to, in
-`/tmp`. With `--user 1000`, or a read-only root and a volume on `/tmp`, there is nothing to add. A
-read-only root with a tmpfs on `/tmp` needs `:exec`, because Docker's tmpfs doesn't let programs run
-otherwise:
+`/tmp`. There it gets a folder that only the container's user can open, `/tmp/deno-0` for root. If
+another user already has something at that name, Deno doesn't run and the log says why. With
+`--user 1000`, or a read-only root and a volume on `/tmp`, there is nothing to add. A read-only root
+with a tmpfs on `/tmp` needs `:exec`, because Docker's tmpfs doesn't let programs run otherwise:
 
 ```sh
 docker run --rm --read-only --tmpfs /tmp:exec -p 127.0.0.1:8080:8080 -e RESOLVER_SECRET=<a long random string> media-resolver

@@ -217,7 +217,7 @@ is where the [`phase_times`](#phase_times) rows come from.
 
 `deno` (since 2026-12-26) is the version of the Deno that yt-dlp runs, or `none`. Look at it even when `ok`
 is `true`. With no Deno the `default` client still serves bytes, but every YouTube mux fails with
-`Requested format is not available`. `container/README.md` ("Running it standalone") has the one setup
+`Requested format is not available`. `container/README.md` ("Running it standalone") has the setups
 known to cause it.
 
 It takes no input. The video id and the client list are constants in `container/server.py`, which is
