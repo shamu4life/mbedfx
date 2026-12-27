@@ -169,13 +169,13 @@ name if you changed it. Both commands need `curl` and `jq`:
 
 ```bash
 curl -s 'https://mbedfx-selfhost.<YOUR_SUBDOMAIN>.workers.dev/_api/v1?url=https%3A%2F%2Fbsky.app%2Fprofile%2Fbsky.app%2Fpost%2F3msqpuobiwk2t' | jq .ok
-curl -s https://mbedfx-selfhost.<YOUR_SUBDOMAIN>.workers.dev/_clients | jq '{ok, ytdlp, serving}'
+curl -s https://mbedfx-selfhost.<YOUR_SUBDOMAIN>.workers.dev/_clients | jq '{ok, ytdlp, deno, serving}'
 ```
 
 The first prints `true` when the Bluesky post loaded. On Workers Paid the second reaches the
 container and reports which YouTube player clients served bytes, which can take 20 seconds or more.
 On Workers Free there is no container, so `/_clients` answers 503 and the second prints `"ok": false`
-with `null` for the other two.
+with `null` for the other three.
 
 Then:
 
@@ -337,12 +337,13 @@ docker compose -f adapters/node/compose.yaml ps        # both services "healthy"
 curl -s 'http://127.0.0.1:8787/_api/v1?url=https%3A%2F%2Fbsky.app%2Fprofile%2Fbsky.app%2Fpost%2F3msqpuobiwk2t' | jq .ok
 curl -s -A 'Mozilla/5.0 (compatible; Discordbot/2.0; +https://discordapp.com)' \
   http://127.0.0.1:8787/jack/status/20 | grep -o '<meta property="og:[a-z:]*" content="[^"]*"'
-curl -s http://127.0.0.1:8787/_clients | jq '{ok, ytdlp, serving}'
+curl -s http://127.0.0.1:8787/_clients | jq '{ok, ytdlp, deno, serving}'
 ```
 
 The API call prints `true` when the Bluesky post loaded. The second prints the card's `og:` tags as
 Discord would see them. `/_clients` asks the resolver to fetch one YouTube video with each player
-client and reports which ones served bytes. It can take 20 seconds or more. `/_health` shows no runs until
+client and reports which ones served bytes. It can take 20 seconds or more. If `deno` is `none`, no
+YouTube video will play, whatever `ok` says. `/_health` shows no runs until
 the first scheduled check, at the next :00 or :30.
 
 ### Put it behind HTTPS
@@ -698,8 +699,9 @@ curl localhost:8080/health
 ```
 
 `container/Dockerfile` installs an x86_64 Deno binary and `container/README.md` requires
-linux/amd64, which `--platform` pins above. What an arm64 build produces is unrecorded; nobody has
-built or resolved on one.
+linux/amd64, which `--platform` pins above. An arm64 build starts and answers `/health`, but its Deno
+can't run, and YouTube videos need it. That much was tried under emulation on 2026-12-27. Nobody has
+resolved a video on one.
 
 ### The test suite
 
@@ -876,7 +878,7 @@ The resolver's responses:
 | | |
 |---|---|
 | `200 video/mp4` | the result file, streamed. Where ffmpeg writes it (a `{video}` tracks mux, a yt-dlp merge, the HLS fixup) it is a remux, never a transcode: `-c copy -movflags +faststart`. A single-format `{page}` download is the site's own file written verbatim, so not necessarily faststart. An ISO-BMFF result is sent only once its top-level boxes all walk as whole and an mdat carries data, else `502 incomplete result`; that catches a file cut off inside a box, not a short input ffmpeg rewrote into whole boxes. WebM, FLV and MPEG-TS are passed through unjudged |
-| `200 application/json` | meta mode, a passthrough of `yt-dlp -J`; or probe mode, `{video, ytdlp, ffmpeg, hlsExtensionPicky, muxCheck, metaGate, muxPhases, ms, serving, clients, tiktok, hls}`. `GET /_clients` on the Worker wraps that in an `ok` |
+| `200 application/json` | meta mode, a passthrough of `yt-dlp -J`; or probe mode, `{video, ytdlp, ffmpeg, hlsExtensionPicky, muxCheck, metaGate, muxPhases, ms, serving, clients, tiktok, hls, deno}`. `GET /_clients` on the Worker wraps that in an `ok` |
 | `4xx/5xx application/json` | `{"error": "..."}`, plus a `detail` line and `run_ms`, `uptime_s`, `variant` on a `502` mux failed. A `200` mux carries the same three as `x-mux-run-ms`, `x-mux-uptime-s` and `x-mux-variant` headers. A YouTube mux adds `x-mux-phases` on both, `name=number` pairs for the `phase_times` counter (`docs/METRICS.md`); an image without it is fine. `400` bad json / `need 'page' or 'video'` / invalid source; `401` unauthorized; `404` not found; `502` mux failed, meta failed, empty or oversized result, incomplete result; `504` mux timed out, meta timed out; `500` internal error |
 | `GET /health` | `200 ok` |
 

@@ -27,9 +27,8 @@ services:
     build:
       context: ../../container
     # container/Dockerfile downloads the x86_64 Deno build by name, so the image has to be amd64. On an
-    # ARM host this runs under emulation. Without the line, reading the Dockerfile, an arm64 build would
-    # boot and answer /health and fail only when a {page} resolve runs Deno. Not measured: nobody has
-    # built one.
+    # ARM host this runs under emulation. Without the line, an arm64 build boots and answers /health, and
+    # only Deno, which YouTube needs, can't run (built and started under emulation, 2026-12-27).
     platform: linux/amd64
     environment:
       RESOLVER_SECRET: ${RESOLVER_SECRET:?set RESOLVER_SECRET in adapters/node/.env}

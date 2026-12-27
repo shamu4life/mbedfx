@@ -657,8 +657,8 @@ def _probe_disk_us() -> int:
     ONE READ CAN TAKE FAR LONGER, so this never runs in a mux's way (_MuxReport). In a Preview on 2026-12-26 two first
     reads in 44 took 0.2 and 0.6 s for 64 KB, where the others were done in a few ms.
     """
-    # A file of the image's own. `deno` on the PATH is a script here, and what it runs was written after the start (deno.sh).
-    fd = os.open(next(iter(glob.glob("/opt/deno/part.*")), None) or shutil.which("ffmpeg") or "", os.O_RDONLY)
+    # A file of the image's own. `deno` on the PATH is a script, and what it runs was written after the start (deno.sh).
+    fd = os.open(next(iter(glob.glob("/usr/local/lib/deno/part.*")), None) or shutil.which("ffmpeg") or "", os.O_RDONLY)
     try:
         want = 1 << 20
         at = random.randrange(0, max(1, os.fstat(fd).st_size - want)) & ~(CHUNK - 1)
@@ -1530,7 +1530,22 @@ def _probe_clients():
         "clients": rows,
         "tiktok": tiktok,
         "hls": hls,
+        "deno": _deno_version(),
     }
+
+
+def _deno_version() -> str:
+    """The version of the Deno that yt-dlp runs, or "none".
+
+    WITHOUT ONE every YouTube mux fails with "Requested format is not available", which looks like YouTube's doing. yt-dlp
+    only warns, and it runs with --no-warnings here. `serving` doesn't show it either: `default` still serves.
+    """
+    try:
+        out = subprocess.run(["deno", "--version"], capture_output=True, timeout=10, stdin=subprocess.DEVNULL)
+        said = re.match(rb"deno (\d[\w.+-]*)", out.stdout or b"")
+        return said[1].decode()[:32] if said else "none"
+    except Exception:
+        return "none"
 
 
 def _ytdlp_version():
@@ -1859,8 +1874,21 @@ class Handler(BaseHTTPRequestHandler):
                 pass
 
 
+def _make_deno() -> None:
+    """Has deno.sh put Deno together. The first YouTube video in a container waited about 0.5 s for that (Preview, 2026-12-26).
+
+    A video that comes while this runs waits for it, in deno.sh. NO TIME LIMIT: a killed one leaves the next to start over.
+    What it says when it can't goes to the container's log.
+    """
+    try:
+        subprocess.run(["deno", "--version"], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL)
+    except OSError:
+        pass   # no Deno here at all, which /_clients says too
+
+
 def _serve() -> None:
     signal.signal(signal.SIGTERM, lambda *_: _leave_after(DRAIN_QUIET_S))
+    threading.Thread(target=_make_deno, daemon=True).start()
     if IDLE_EXIT_S > 0:
         _leave_after(IDLE_EXIT_S)
     port = int(os.environ.get("PORT", "8080"))

@@ -257,9 +257,8 @@ one 172 MB layer and Deno in one of 44 MB, 12 of 14 pushes failed on 2026-12-26.
 spreads what it installs over twelve layers of about 15 MB (`split_layers.py`), and the build log
 lists their sizes. If you add something large, raise the 12 and add a `COPY` line for each new layer.
 
-Deno is one file, so the image holds it in four parts, and `deno.sh` joins them on the first YouTube
-video after a container starts. That needs `/opt/deno` to be writable, which matters only if you run
-the image with a read-only root filesystem.
+Deno is one file, so the image holds it in four parts, and `deno.sh` joins them as a container starts.
+If a layer comes out over 28 MB, the build stops and names the largest file in it.
 
 A branch other than `main` gets a Worker Preview instead, built by
 `npx wrangler preview -c wrangler.production.jsonc` since 2026-11-25. Before then it ran
@@ -352,8 +351,18 @@ docker run --rm -p 127.0.0.1:8080:8080 -e RESOLVER_SECRET=<a long random string>
 
 `--platform linux/amd64` is not optional on an ARM host. The Dockerfile fetches
 `deno-x86_64-unknown-linux-gnu.zip` by name, so an arm64 build lands an x86_64 binary that cannot
-execute. Nothing fails at build time or at boot. Only YouTube breaks, and only at the moment a
-`{page}` resolve reaches for the JS runtime, which is a long way from the cause.
+execute. The image builds, starts and answers `/health`, and only YouTube breaks. The container's log
+has an error from `deno` as it starts, and `/_clients` shows `deno` as `none`.
+
+Deno is put together as the container starts, in the image or, if the image can't be written to, in
+`/tmp`. There it gets a folder that only the container's user can open, `/tmp/deno-0` for root. If
+another user already has something at that name, Deno doesn't run and the log says why. With
+`--user 1000`, or a read-only root and a volume on `/tmp`, there is nothing to add. A read-only root
+with a tmpfs on `/tmp` needs `:exec`, because Docker's tmpfs doesn't let programs run otherwise:
+
+```sh
+docker run --rm --read-only --tmpfs /tmp:exec -p 127.0.0.1:8080:8080 -e RESOLVER_SECRET=<a long random string> media-resolver
+```
 
 Check that it answers:
 

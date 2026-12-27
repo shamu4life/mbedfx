@@ -14,11 +14,12 @@ RUN python -B /split_layers.py before /before.json
 
 # The last `rm` takes out Mesa's software renderer: 64 of this step's 172 MB in a layer, 39 of them the one file libLLVM.
 # Debian brings it with ffmpeg for drawing on a screen. ffmpeg and ffprobe link none of the three, and server.py only
-# copies streams.
+# copies streams. With `-f` the image still builds once Mesa stops bringing them, and if libLLVM only moves, the limit in
+# split_layers.py stops the build. The folder is aarch64-linux-gnu on ARM, where the same limit would stop it.
 RUN apt-get update \
  && apt-get install -y --no-install-recommends ffmpeg ca-certificates curl unzip \
  && rm -rf /var/lib/apt/lists/* \
- && rm -f /usr/lib/x86_64-linux-gnu/libLLVM* /usr/lib/x86_64-linux-gnu/libgallium* /usr/lib/x86_64-linux-gnu/libz3*
+ && rm -f /usr/lib/*-linux-gnu/libLLVM* /usr/lib/*-linux-gnu/libgallium* /usr/lib/*-linux-gnu/libz3*
 
 # Deno — the JS runtime yt-dlp needs to solve YouTube's signature / n-param challenges (the "EJS"
 # requirement, https://github.com/yt-dlp/yt-dlp/wiki/EJS). Measured 2026-07-22: WITHOUT a JS runtime a
@@ -27,7 +28,11 @@ RUN apt-get update \
 # single static binary on PATH; yt-dlp auto-detects it.
 # IN PARTS, because one file can't be in two layers and this one is 44 MB in a layer. deno.sh puts them together.
 RUN curl -fsSL https://github.com/denoland/deno/releases/latest/download/deno-x86_64-unknown-linux-gnu.zip -o /tmp/deno.zip \
- && unzip -o /tmp/deno.zip -d /tmp && mkdir /opt/deno && split -b 25M /tmp/deno /opt/deno/part. && rm /tmp/deno.zip /tmp/deno
+ && unzip -o /tmp/deno.zip -d /tmp && mkdir /usr/local/lib/deno && split -b 25M /tmp/deno /usr/local/lib/deno/part. \
+ && rm /tmp/deno.zip /tmp/deno
+COPY deno.sh /usr/local/bin/deno
+# A Windows checkout can bring it with \r\n and without its executable bit, and then yt-dlp only says it has no JS runtime.
+RUN sed -i 's/\r$//' /usr/local/bin/deno && chmod 755 /usr/local/bin/deno
 
 # yt-dlp[default,curl-cffi] — the curl-cffi extra gives --impersonate a browser-TLS target, which
 # Vimeo (and other impersonation-gated sites) need: without it they fail "attempting impersonation, but
@@ -156,7 +161,6 @@ COPY --from=build /layers/9/ /
 COPY --from=build /layers/10/ /
 COPY --from=build /layers/11/ /
 COPY --from=build /layers/12/ /
-COPY deno.sh /usr/local/bin/deno
 
 WORKDIR /app
 COPY server.py .

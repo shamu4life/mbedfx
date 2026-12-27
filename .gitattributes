@@ -1,0 +1,2 @@
+# A Windows checkout with core.autocrlf would give these a #!/bin/sh\r, and Linux finds no such program.
+*.sh text eol=lf
