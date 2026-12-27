@@ -444,10 +444,12 @@ some upload dates. Videos with audio uploaded between about 2024-05 and 2025-11 
 of 8 when measured as Discordbot on 2026-10-04 (see the `-extension_picky` paragraph above). The fix
 has not yet been measured in production.
 
-Since 2026-08-28 this runs on `standard-2` (1 vCPU) instead of `basic` (1/4 vCPU). Measured from
-production egress the same day, a per-client YouTube extract takes 3.1-4.7 s; it took 14-17 s before,
-and for weeks that figure had been read as YouTube throttling. Do not go past `standard-2`: the work
-is single-threaded, and the gain stops dead at one core.
+On 2026-08-28 this moved from `basic` (1/4 vCPU) to `standard-2` (1 vCPU). Measured from production
+egress the same day, a per-client YouTube extract takes 3.1-4.7 s; it took 14-17 s before, and for
+weeks that figure had been read as YouTube throttling. One video alone gets no faster past one vCPU,
+because the work is single-threaded. Videos made at the same time share the CPU, so mbedfx.app's
+containers have had two vCPUs since 2026-12-27, with the memory and disk of `standard-2`. Both
+measurements are in `wrangler.production.jsonc`.
 
 Also measured 2026-08-28 from that egress, with no PO token anywhere: `default`, `web_embedded`,
 `tv_simply`, `mweb` and `web_safari` all served bytes, and only `android_vr` was refused. `tv_simply`

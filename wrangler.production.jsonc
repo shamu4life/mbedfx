@@ -175,29 +175,44 @@
     // previous generation is still awake (5 minutes past its last request) — without it, those stragglers hold the
     // whole cap and EVERY mux fails with "Maximum number of running container instances exceeded", which
     // the media route can only degrade into a video-less card.
-    // INSTANCE TYPE: standard-2 (1 vCPU, 6 GiB, 12 GB), moved up from `basic` (1/4 vCPU, 1 GiB) on
-    // 2026-08-28. THE QUARTER CORE WAS COSTING US MOST OF A MUX BUDGET, and it had been read as
-    // YouTube throttling for weeks.
+    // INSTANCE TYPE: standard-2's memory and disk (6 GiB, 12 GB) with a second vCPU, since 2026-12-27. It was `basic`
+    // (1/4 vCPU, 1 GiB) until 2026-08-28 and standard-2 (1 vCPU) after that. THE QUARTER CORE WAS COSTING US MOST OF A
+    // MUX BUDGET, and it had been read as YouTube throttling for weeks.
     //
-    // MEASURED, same connection and video, only --cpus/--memory varying, median of 3 across two ids —
-    // yt-dlp EXTRACTION only, no media bytes, which is the phase that runs before any progress shows:
+    // ONE VIDEO ALONE GAINS NOTHING PAST 1 vCPU. Measured 2026-08-28 on one connection, only --cpus/--memory varying,
+    // median of 3 across two ids, yt-dlp EXTRACTION only, one at a time:
     //     basic       1/4 vCPU   14.1s / 16.9s
     //     standard-1  1/2 vCPU    9.1s /  9.3s
     //     standard-2  1   vCPU    5.7s /  5.7s
     //     standard-4  4   vCPU    5.4s /  5.4s
-    // The production `yt-dlp -J` extract has long been recorded at 15.9s "from Cloudflare egress".
-    // That matches `basic` almost exactly, RESIDENTIALLY, with no gate involved: it was our own CPU.
+    // The work is single-threaded, and the same flat top shows in the two pure-CPU controls (ffmpeg -c copy remux
+    // 1.15 -> 0.55 -> 0.59s; a CPU-bound python loop 5.28 -> 1.56 -> 1.67s). The production `yt-dlp -J` extract had long
+    // been recorded at 15.9s "from Cloudflare egress". That is `basic` almost exactly, RESIDENTIALLY, with no gate
+    // involved: it was our own CPU.
     //
-    // DO NOT GO PAST standard-2. The gain stops dead at 1 vCPU because the work is single-threaded —
-    // 4 vCPU measured identical (5.4s vs 5.7s), and the same flat top shows in the two pure-CPU
-    // controls (ffmpeg -c copy remux 1.15 -> 0.55 -> 0.59s; a CPU-bound python loop 5.28 -> 1.56 ->
-    // 1.67s). standard-3/4 is provisioned memory billed for nothing.
+    // SEVERAL VIDEOS AT ONCE SHARE THE CPU, and that test never ran two. Measured 2026-12-27 in two Previews with the same
+    // image, both in North America, medians of five rounds, 1 vCPU -> 2:
+    //     at once   whole run without the ad   JS challenge     CPU time used by all
+    //        1          11.9 -> 11.8s          2.5 -> 2.1s          5.9 ->  6.1s
+    //        2          13.7 ->  8.1s          5.3 -> 2.3s         11.4 ->  9.0s
+    //        3          17.8 -> 10.5s          7.4 -> 3.2s         16.6 -> 14.1s
+    // The JS challenge is the fair column: the whole runs were mostly in different data centres. In the two that both had,
+    // two at once took 10.6 -> 10.5s and 18.5 -> 12.1s, and three took 17.5 -> 13.2s and 24.4 -> 18.0s.
+    // It is rare: over 27 days 97 of 396 YouTube muxes overlapped another one, in any of the four slots.
     //
-    // WHAT IT COSTS, so the bill is not a surprise: memory and disk bill on PROVISIONED size for the
-    // whole time an instance is alive, INCLUDING the idle minutes before it sleeps — only CPU bills on use.
-    // Modelled at 4 slots alive continuously: basic ~$29/mo, standard-2 ~$166/mo. Until 2026-12-26 that
-    // was the bill, because no container could sleep. Now IDLE_S (src/container.ts, 300 s) is the cost
-    // dial; the table on it has what other values cost.
+    // NOT standard-3 OR 4: their extra memory is billed and nothing here uses it. standard-3 would add about $10 a month.
+    //
+    // WATCH YOUTUBE'S BOT CHECK. It goes by place: in a test on 2026-12-27 each size had one place that was refused every
+    // time. Of 31 pairs of containers given the same video, two vCPUs met it in 9 and one in 8, by place 2 against 2. That
+    // was nine places in all, and two more failures without a known reason were on two vCPUs only, so keep watching.
+    // docs/METRICS.md, under `phase_times`, has the query and the number to go back at. TO GO BACK: "instance_type":
+    // "standard-2", here and under `previews`.
+    //
+    // WHAT IT COSTS: memory and disk bill on PROVISIONED size for the whole time an instance is alive, INCLUDING the idle
+    // minutes before it sleeps. CPU bills on use, so the second vCPU adds next to nothing. The requests of 2026-11-26 to
+    // 12-22 come to about $30 a month either way. That is with containers that sleep, which they do since 2026-12-26;
+    // awake around the clock, the four slots were about $166. IDLE_S (src/container.ts, 300 s) is the cost dial, and the
+    // table on it has what other values cost.
     //
     // WHAT IT DOES NOT FIX: the egress. ~40-50% of Cloudflare-egress YouTube requests are refused
     // where residential succeeds every time. This buys back seconds, not access.
@@ -220,7 +235,7 @@
     //
     // Renaming it for tidiness means deleting the application and letting the DO re-attach, which
     // re-provisions every container instance. Not worth it for a string only the dashboard shows.
-    { "name": "fxeverything-mediaresolver", "class_name": "MediaResolver", "image": "./container/Dockerfile", "max_instances": 10, "instance_type": "standard-2", "constraints": { "regions": ["ENAM", "WNAM"] } }
+    { "name": "fxeverything-mediaresolver", "class_name": "MediaResolver", "image": "./container/Dockerfile", "max_instances": 10, "instance_type": { "vcpu": 2, "memory_mib": 6144, "disk_mb": 12000 }, "constraints": { "regions": ["ENAM", "WNAM"] } }
   ],
   // MUX_RUNNER is a PLAIN Durable Object, not a container — it holds no image and runs no process. Its
   // whole job is to own an ALARM, because an alarm handler gets 15 minutes of wall clock where
@@ -412,7 +427,7 @@
       ]
     },
     "containers": [
-      { "class_name": "MediaResolver", "image": "./container/Dockerfile", "max_instances": 10, "instance_type": "standard-2", "constraints": { "regions": ["ENAM", "WNAM"] } }
+      { "class_name": "MediaResolver", "image": "./container/Dockerfile", "max_instances": 10, "instance_type": { "vcpu": 2, "memory_mib": 6144, "disk_mb": 12000 }, "constraints": { "regions": ["ENAM", "WNAM"] } }
     ]
   }
 }

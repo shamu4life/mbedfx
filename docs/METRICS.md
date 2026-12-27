@@ -464,6 +464,41 @@ WHERE timestamp > NOW() - INTERVAL '7' DAY
 GROUP BY age, location ORDER BY age, location
 ```
 
+The fourth is for watching the containers with two vCPUs, which mbedfx.app has had since 2026-12-27.
+YouTube's bot check goes by place. It refuses some places nearly every time, and in the test below a
+stopped container was always replaced in the same place.
+
+That day each of 32 videos went to a fresh container with one vCPU and to a fresh one with two, in two
+Previews. Both results are known for 31 of them: two vCPUs met the bot check in 9 and one vCPU in 8. By
+place it was 2 against 2, and each size had one place that was refused every time, ord14 with two and
+iad14 with one. The places differ, and no difference between the sizes showed. A moderate one could have
+been missed, because the test saw only nine places, five with two vCPUs and four with one. Two more videos
+failed with two vCPUs only, in dfw17 and dfw20, and these rows don't say why. If those were refusals too,
+it was 11 against 8.
+
+```sql
+-- YouTube's failures by place and CPU limit: 100 is one vCPU, 200 is two.
+SELECT blob6 AS location, double17 AS cpu_limit,
+  SUM(_sample_interval) AS tries,
+  sumIf(_sample_interval, blob8 = 'bot') AS bot_check,
+  sumIf(_sample_interval, blob5 = 'fail' AND blob8 != 'bot') AS other_failures
+FROM mbedfx_counters
+WHERE timestamp > NOW() - INTERVAL '7' DAY AND blob1 = 'yt' AND blob2 = 'phase_times'
+GROUP BY location, cpu_limit ORDER BY location, cpu_limit
+```
+
+Go back to `standard-2` if 15 or more of the first 50 tries at `200` are bot checks and they come from at
+least two places. All of them in one place can be one bad address, and one vCPU gets those too. Cloudflare
+keeps five instances placed, so one such place is about a fifth of the tries. Two can be bad luck at
+either size, so compare afterwards: if the rate stays high on `standard-2`, the size wasn't the cause.
+Refusals come in waves, and one vCPU has had bad days. On 2026-12-23, 56 of 96 YouTube muxes failed, and
+26 of 59 the day after, for reasons that weren't recorded yet. A container that never started or timed out
+isn't in this query. It is a `pool` or `timeout` in `blob8` of `stage_times`.
+
+There is little to compare with. With one vCPU these rows cover only the first hours of 2026-12-27: 16 tries and 3
+bot checks, all in yyz04. `stage_times` has the reason since 2026-12-25, without the place: 117 tries, 21
+bot checks and 6 other failures, most of them before the containers were kept in North America.
+
 ### `card_gave_up`
 
 A render drew the poster because the mux alarm had already used every attempt on this video in the

@@ -161,6 +161,12 @@ the change YouTube videos stop playing. Nobody else has anything to do.
 
 ### Changed
 
+- **mbedfx.app's containers have a second CPU.** YouTube videos made at the same time in one container
+  shared a single one. With two at once, the JavaScript puzzle YouTube sets for each video now takes about
+  2 seconds where it took 5, and with three about 3 where it took 7. One video alone is no faster. It
+  costs next to nothing, because Cloudflare bills CPU by use and the memory stays the same.
+  `wrangler.jsonc` stays on `standard-2`, so nobody else's deployment changes. `docs/METRICS.md` has a
+  query to see whether YouTube's bot check turns up more often since then, and the number to go back at.
 - **Posts rated 18+ lose the `[sensitive]` label.** Since the owner's call on 2026-11-29, an
   age-restricted YouTube video, an NSFW Reddit or Lemmy post, an X post with sensitive media, and the
   other ratings listed under Added unfurl like any other post, in Discord, Telegram and every other

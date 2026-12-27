@@ -2253,7 +2253,7 @@ async function serveMuxed(
     /**
      * WITH NO RUNNER, LOOK FOR ANOTHER ISOLATE'S BYTES BEFORE STARTING A SECOND DOWNLOAD. muxInflight is
      * isolate-local and Discord's media proxy lands wherever it lands, so on a cold yt `{page}` video the head
-     * render's isolate is almost certainly making it right now, on the same one-vCPU container slot. With a runner
+     * render's isolate is almost certainly making it right now, on the same container slot. With a runner
      * there is nothing to look for: it says who is on the video, and this waits for that run.
      */
     if (!head && !held && yt && !env.MUX_RUNNER) head = await pollHead(cache, key, MEDIA_JOIN_MS)

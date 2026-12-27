@@ -226,8 +226,8 @@ three containers, so a quiet instance pays for that too. The comment on `sleepAf
 
 `basic` is cheaper and slower. The measured YouTube extract is 14.1 s on `basic`, 9.1 s on
 `standard-1` and 5.7 s on `standard-2`, and a slower extract makes a first paste more likely to miss
-Discord's window and show the cover still. Nothing faster than one vCPU helps
-([Size the host](#size-the-host)).
+Discord's window and show the cover still. A second vCPU helps only when videos are made at the same
+time ([Size the host](#size-the-host)).
 
 ### Where the containers run
 
@@ -588,11 +588,14 @@ with nothing written, on every attempt. If your egress is slower than Cloudflare
 Size it for yt-dlp's extraction, not for ffmpeg's remux. The public instance ran the resolver on a
 quarter of a vCPU until 2026-08-28 and paid 14-17 s per YouTube extract for it. On one vCPU the same
 extract measured 3.1-4.7 s per client from the same egress that day. For a long time that 15.9 s was
-read as YouTube throttling a datacenter IP, when it was our own CPU. The gain stops at one vCPU,
-because the hot path is single-threaded Python and an `ffmpeg -c copy` remux, so four cores buy
-nothing over one. Both `wrangler.production.jsonc` and the generic `wrangler.jsonc` ask for
-`standard-2` (1 vCPU, 6 GiB memory, 12 GB disk). A self-hoster wants at least one dedicated core and
-enough disk for `MAX_BYTES` plus the unmerged tracks, per concurrent mux.
+read as YouTube throttling a datacenter IP, when it was our own CPU. For one video the gain stops at
+one vCPU, because the hot path is single-threaded Python and an `ffmpeg -c copy` remux. Videos made at
+the same time share the CPU. With two YouTube videos at once, solving the JavaScript challenge took 2.3 s
+on two vCPUs and 5.3 s on one. With three it was 3.2 s and 7.4 s (2026-12-27). `wrangler.jsonc` asks for
+`standard-2` (1 vCPU, 6 GiB memory, 12 GB disk). mbedfx.app's own file has the same memory and disk
+with two vCPUs, which costs next to nothing more because Cloudflare bills CPU by use. A self-hoster
+wants at least one dedicated core and enough disk for `MAX_BYTES` plus the unmerged tracks, per
+concurrent mux.
 
 ---
 
