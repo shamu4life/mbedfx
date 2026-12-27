@@ -202,10 +202,11 @@
     //
     // NOT standard-3 OR 4: their extra memory is billed and nothing here uses it. standard-3 would add about $10 a month.
     //
-    // WATCH YOUTUBE'S BOT CHECK. In that test 3 of the 8 containers with two vCPUs met it. With one it was 3 of 88 in North
-    // America, that day and the day before. It can be chance, or larger containers get other addresses. docs/METRICS.md,
-    // under `phase_times`, has the query and the number to go back at. TO GO BACK: "instance_type": "standard-2", here and
-    // under `previews`.
+    // WATCH YOUTUBE'S BOT CHECK. It goes by place: in a test on 2026-12-27 each size had one place that was refused every
+    // time. Of 31 pairs of containers given the same video, two vCPUs met it in 9 and one in 8, by place 2 against 2. That
+    // was nine places in all, and two more failures without a known reason were on two vCPUs only, so keep watching.
+    // docs/METRICS.md, under `phase_times`, has the query and the number to go back at. TO GO BACK: "instance_type":
+    // "standard-2", here and under `previews`.
     //
     // WHAT IT COSTS: memory and disk bill on PROVISIONED size for the whole time an instance is alive, INCLUDING the idle
     // minutes before it sleeps. CPU bills on use, so the second vCPU adds next to nothing. The requests of 2026-11-26 to

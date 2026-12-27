@@ -465,9 +465,16 @@ GROUP BY age, location ORDER BY age, location
 ```
 
 The fourth is for watching the containers with two vCPUs, which mbedfx.app has had since 2026-12-27.
-YouTube's bot check refuses some containers nearly every time for as long as they run. In the test before
-that change it came up in 3 of 8 containers with two vCPUs (one in ord14, two in ewr01). With one vCPU it
-was 3 of 88 in North America, that day and the day before (two in yyz04, one in mia10).
+YouTube's bot check goes by place. It refuses some places nearly every time, and in the test below a
+stopped container was always replaced in the same place.
+
+That day each of 32 videos went to a fresh container with one vCPU and to a fresh one with two, in two
+Previews. Both results are known for 31 of them: two vCPUs met the bot check in 9 and one vCPU in 8. By
+place it was 2 against 2, and each size had one place that was refused every time, ord14 with two and
+iad14 with one. The places differ, and no difference between the sizes showed. A moderate one could have
+been missed, because the test saw only nine places, five with two vCPUs and four with one. Two more videos
+failed with two vCPUs only, in dfw17 and dfw20, and these rows don't say why. If those were refusals too,
+it was 11 against 8.
 
 ```sql
 -- YouTube's failures by place and CPU limit: 100 is one vCPU, 200 is two.
@@ -481,11 +488,12 @@ GROUP BY location, cpu_limit ORDER BY location, cpu_limit
 ```
 
 Go back to `standard-2` if 15 or more of the first 50 tries at `200` are bot checks and they come from at
-least two places. All of them in one place can be one bad address, and one vCPU gets those too. Then
-compare: if the rate stays high on `standard-2`, the size wasn't the cause. Refusals come in waves, and
-one vCPU has had bad days. On 2026-12-23, 56 of 96 YouTube muxes failed, and 26 of 59 the day after, for
-reasons that weren't recorded yet. A container that never started or timed out isn't in this query. It
-is a `pool` or `timeout` in `blob8` of `stage_times`.
+least two places. All of them in one place can be one bad address, and one vCPU gets those too. Cloudflare
+keeps five instances placed, so one such place is about a fifth of the tries. Two can be bad luck at
+either size, so compare afterwards: if the rate stays high on `standard-2`, the size wasn't the cause.
+Refusals come in waves, and one vCPU has had bad days. On 2026-12-23, 56 of 96 YouTube muxes failed, and
+26 of 59 the day after, for reasons that weren't recorded yet. A container that never started or timed out
+isn't in this query. It is a `pool` or `timeout` in `blob8` of `stage_times`.
 
 There is little to compare with. With one vCPU these rows cover only the first hours of 2026-12-27: 16 tries and 3
 bot checks, all in yyz04. `stage_times` has the reason since 2026-12-25, without the place: 117 tries, 21
