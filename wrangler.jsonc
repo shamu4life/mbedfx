@@ -63,10 +63,10 @@
     // NO `name`: wrangler derives <worker name>-mediaresolver, so the application follows the Worker
     // name and cannot collide with the one the production file pins.
     //
-    // standard-2 (1 vCPU, 6 GiB, 12 GB), as production. The measured yt-dlp extract is 14.1s on basic,
-    // 9.1s on standard-1 and 5.7s here, and nothing faster than 1 vCPU helps (the production file has
-    // the table). Smaller is cheaper and slower: a first paste is more likely to miss Discord's window
-    // and show the cover still.
+    // standard-2 (1 vCPU, 6 GiB, 12 GB). The measured yt-dlp extract is 14.1s on basic, 9.1s on
+    // standard-1 and 5.7s here, and one video alone gains nothing from more. Production has a second
+    // vCPU for videos made at the same time (that file has both tables). Smaller is cheaper and slower:
+    // a first paste is more likely to miss Discord's window and show the cover still.
     //
     // COST. Instances bill memory and disk on provisioned size for as long as they are awake, idle
     // included, and one sleeps after 5 minutes with nothing to do (IDLE_S in src/container.ts). Four slots
