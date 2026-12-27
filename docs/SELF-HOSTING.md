@@ -238,6 +238,11 @@ Discord. mbedfx.app keeps its containers in North America for that reason. To do
 [Cloudflare's placement page](https://developers.cloudflare.com/containers/concepts/placement/) lists
 the other regions.
 
+To put the Durable Objects in front of the containers there too, set the variable `RESOLVER_LOCATION` to
+`enam` or another of
+[Cloudflare's location hints](https://developers.cloudflare.com/durable-objects/reference/data-location/).
+An existing object never moves, so a later change also needs a new `RESOLVER_GENERATION` in `src/worker.ts`.
+
 ---
 
 ## Host it with Docker Compose

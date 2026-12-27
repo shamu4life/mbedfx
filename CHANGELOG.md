@@ -256,6 +256,9 @@ Nobody else has anything to do.
   address, and Discord then draws the plainer card. A container that wakes up can land anywhere, so
   `wrangler.production.jsonc` now limits the regions. `wrangler.jsonc` doesn't; `docs/SELF-HOSTING.md`
   has the line to add.
+- **`RESOLVER_LOCATION` says where the containers' Durable Objects go.** Every request to a container
+  passes through one. Unset, Cloudflare puts each near its first request, and 7 of mbedfx.app's last 16
+  landed in Europe or Australia. mbedfx.app now sets `enam`, eastern North America.
 - **A TikTok card can't be held up by a container that won't start.** It waits 3 seconds for the
   container's answer, then uses an address that takes Discord two redirects to follow. Until now nothing
   limited the wait.
