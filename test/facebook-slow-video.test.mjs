@@ -1,7 +1,7 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
-import { FB_DOC_META_MS, FB_HEAD_META_MS, handle, liveFetchPost, MUX_WAIT_BOT_MS, MUX_WAIT_FLOOR_MS } from '../src/worker.ts'
+import { FB_DOC_META_MS, FB_DOC_MS, FB_HEAD_META_MS, handle, liveFetchPost, MUX_WAIT_BOT_MS, MUX_WAIT_FLOOR_MS } from '../src/worker.ts'
 import {
   asFacebookVideo, facebookPluginCard, facebookPostCard, facebookVideoCard, fbNamesVideo,
 } from '../src/platforms/facebook/normalize.ts'
@@ -15,8 +15,8 @@ import {
  * One of four new reels did it the same day.
  *
  * TWO RULES CAME OUT OF IT, and both are here. A link whose page says it is a video is drawn as one, with the
- * picture as its poster, whether yt-dlp was slow or refused. And the page, which answers in under a second, starts the download without
- * waiting for the extract, but only once it has said there is a video.
+ * picture as its poster, whether yt-dlp was slow or refused. And the page, which answers in under a second, starts
+ * the download without waiting for the extract, but only once it has said there is a video.
  *
  * Every route test uses its own id: the in-flight maps are module-level.
  */
@@ -93,10 +93,10 @@ function world({ meta, mux = async () => new Response('MP4', { headers: { 'conte
     AE: { writeDataPoint(d) { rows.push(d.blobs[1]) } },
     ASSETS: { async fetch() { return new Response('a') } },
     TRANSLATE_GOOGLE: 'off',
-    MEDIA_RESOLVER: { getByName: () => ({ async fetch(_u, init) {
+    MEDIA_RESOLVER: { getByName: name => ({ async fetch(_u, init) {
       if (JSON.parse(init.body).meta === true) { seen.meta++; return meta() }
       seen.mux.push(Date.now() - t0)
-      return mux()
+      return mux(name)
     } }) },
     MEDIA_CACHE: {
       async head(k) { const v = store.get(k); return v ? { size: v.length } : null },
@@ -168,6 +168,42 @@ test('A REFUSED EXTRACT DOES NOT MAKE A REEL A PHOTO — the download has the la
   assert.deepEqual(await attachments(none, still), ['image'], 'and with no download either, the picture and never a dead player')
 })
 
+test('A REFUSED DOWNLOAD IS ASKED OF THE NEXT CONTAINER, once', async () => {
+  // Five refusals in four minutes from one container on 2026-12-31, for a reel another container had made.
+  const id = '900000000000008', slots = []
+  PAGES.set(id, REEL)
+  const w = world({ meta: async () => Response.json(META), mux: async name => {
+    slots.push(name)
+    return slots.length === 1 ? new Response('no', { status: 502 })
+      : new Response('MP4', { headers: { 'content-type': 'video/mp4', 'content-length': '3' } })
+  } })
+  const html = await (await handle(req(`/reel/${id}`), w.env, w.ctx, w.d)).text()
+  assert.deepEqual(await attachments(w, html), ['video'])
+  assert.equal(slots.length, 2)
+  assert.notEqual(slots[0], slots[1], 'the one that refused is not asked twice')
+  assert.ok(w.rows.includes('mux_ok') && !w.rows.includes('mux_gate'), 'one dispatch, counted by how it ended')
+
+  // A wall it hit on time is not a refusal, and another container would only spend it again.
+  const slow = '900000000000009'
+  PAGES.set(slow, REEL)
+  let runs = 0
+  const t = world({ meta: async () => Response.json(META), mux: async () => { runs++; await wait(2200); return new Response('no', { status: 504 }) } })
+  await (await handle(req(`/reel/${slow}`), t.env, t.ctx, t.d)).text()
+  await wait(1000)
+  assert.equal(runs, 1)
+})
+
+test('THE DOCUMENT WAITS FOR A VIDEO FROM A CONTAINER JUST OUT OF SLEEP', async () => {
+  // Three reels of 28 finished 0.3 to 1.4 s after a document that waited MUX_WAIT_BOT_MS (2026-12-31).
+  const id = '900000000000010'
+  PAGES.set(id, REEL)
+  const w = world({ meta: async () => Response.json(META), mux: async () => {
+    await wait(4000); return new Response('MP4', { headers: { 'content-type': 'video/mp4', 'content-length': '3' } })
+  } })
+  const html = await (await handle(req(`/reel/${id}`), w.env, w.ctx, w.d)).text()
+  assert.deepEqual(await attachments(w, html), ['video'])
+})
+
 test('WITH NO CONTAINER A REEL IS ITS PICTURE, cached — nothing could make the video', async () => {
   const id = '900000000000007'
   PAGES.set(id, REEL)
@@ -181,7 +217,7 @@ test('WITH NO CONTAINER A REEL IS ITS PICTURE, cached — nothing could make the
 
 test('THE HEAD AND THE DOCUMENT TOGETHER STAY INSIDE THE 10 s DISCORD GIVES A CARD', () => {
   // 11.7 s on the first paste in a new Preview, with META_TIMEOUT_MS in both. 500 ms each for the page and the routes.
-  const head = FB_HEAD_META_MS + MUX_WAIT_FLOOR_MS + 500, doc = FB_DOC_META_MS + MUX_WAIT_BOT_MS + 500
+  const head = FB_HEAD_META_MS + MUX_WAIT_FLOOR_MS + 500, doc = Math.max(FB_DOC_MS, FB_DOC_META_MS + MUX_WAIT_BOT_MS) + 500
   assert.ok(head + doc < 10_000, `${head} + ${doc}`)
   assert.ok(head < 5140 && doc < 5140, 'and each inside what one request gets (card-muxing.test.mjs)')
 })

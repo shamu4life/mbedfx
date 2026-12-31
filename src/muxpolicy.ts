@@ -181,7 +181,7 @@ export const MUX_TOTAL_HORIZON_MS =
  * SO ensureMuxed ASKS ONCE MORE AT ONCE, on the next container slot, inside the same run, and everybody already
  * waiting on the run gets the second answer without knowing there were two.
  *
- * ONLY FOR THIS REFUSAL. A private, removed, too long or unselectable video answers the same thing two
+ * ONLY FOR THIS REFUSAL ON YOUTUBE (Facebook's rule is in ensureMuxed). A private, removed, too long or unselectable video answers the same thing two
  * seconds later, a timeout has already spent six minutes of a slot, and a session YouTube calls
  * rate-limited is one more request worse off. Those keep the alarm's schedule, which is also still behind
  * this one: the extra try replaces nothing.

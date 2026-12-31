@@ -874,8 +874,8 @@ export interface MuxStage {
   /** Seconds since the container process started (x-mux-uptime-s); -1 when unknown. Small = cold boot. */
   uptimeS: number
   /**
-   * A YOUTUBE PAGE ATTEMPT ONLY (2026-12-25): whether this was the dispatch's first try or the one after a
-   * bot-check refusal, and why it failed (`none` when it did not). Two closed vocabularies from
+   * A YOUTUBE PAGE ATTEMPT (2026-12-25) OR A FACEBOOK ONE (2026-12-31): whether this was the dispatch's first try or
+   * the one after a refusal, and why it failed (`none` when it did not). Two closed vocabularies from
    * src/muxpolicy.ts. Every other row leaves the columns empty.
    */
   yt?: { turn: MuxTurn; why: YtMuxWhy }
@@ -888,7 +888,7 @@ export interface MuxStage {
 
 /**
  * THE `stage_times` ROW. blobs: platform, 'stage_times', 'none', route, result, variant, and on a YouTube
- * page attempt turn, why.
+ * or Facebook page attempt turn, why.
  * doubles: 1, fetchMs, runMs, r2Ms, uptimeS, and lagMs where there is one. `fetchMs - runMs` is boot, queueing
  * and transfer.
  */

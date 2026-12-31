@@ -323,9 +323,9 @@ rows, so it never affects their average.
 | Column | Holds |
 |---|---|
 | `blob4` | `tracks` (ffmpeg from URLs) or `page` (yt-dlp) |
-| `blob5` | `ok`, `fail`, `refused` (bytes not stored), or `error` (a second YouTube try that never got an answer) |
+| `blob5` | `ok`, `fail`, `refused` (bytes not stored), or `error` (a second try that never got an answer) |
 | `blob6` | `reuse` or `fallback` (Reddit's connection reuse, and whether it had to retry without it), `default`, `page`, or `unknown` from an older container image |
-| `blob7` | YouTube `page` rows only, since 2026-12-25: `first`, or `retry` for the extra try after a bot-check refusal |
+| `blob7` | YouTube `page` rows since 2026-12-25 and Facebook ones since 2026-12-31: `first`, or `retry` for the extra try after a refusal (on YouTube, only a bot-check one) |
 | `blob8` | the same rows: why it failed. `bot` is "Sign in to confirm you're not a bot", `download` means YouTube refused the bytes, `format` means nothing it listed could be picked, and `gate`, `empty`, `incomplete`, `timeout`, `pool`, `badsource` and `error` are the `mux_*` outcomes. `none` when it worked |
 | `double2` | ms from the Worker's request to the container's answer: boot, queueing and the run |
 | `double3` | the container's own run time in ms, or `-1` when unknown |
@@ -347,7 +347,8 @@ GROUP BY platform, route, variant
 ```
 
 A YouTube mux that YouTube's bot check refuses is tried once more at once, on another container
-(`MuxTurn`, `src/muxpolicy.ts`), so one mux can leave two `stage_times` rows. The `mux_*` rows still
+(`MuxTurn`, `src/muxpolicy.ts`), so one mux can leave two `stage_times` rows. Since 2026-12-31 a refused Facebook
+mux is too, whatever the refusal said, but without the pause described below. The `mux_*` rows still
 count it once, by how it ended, and `mux_ok`'s milliseconds include the refused try. If the
 second try fails too, the video is paused for 45 seconds (`MUX_REFUSED_PAUSE_MS`). Its cards still count
 `card_degraded`, with no `mux_*` or `stage_times` row beside them, because nothing was started.

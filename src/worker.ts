@@ -3000,14 +3000,14 @@ async function ensureMuxed(
   let muxed: Response | null = null
   /** The successful attempt's stages, finished below once the R2 write has been timed. */
   let okStage: MuxStage | null = null
-  /** The bot-check refusal the second try follows, kept in case that try gets no answer at all. */
+  /** The refusal the second try follows, kept in case that try gets no answer at all. */
   let refused: { outcome: MuxOutcome; detail: string } | null = null
   for (let i = 0; i < attempts.length; i++) {
     const { body, turn } = attempts[i]
     const route: MuxStage['route'] = typeof body.page === 'string' ? 'page' : 'tracks'
     const shift = turn === 'retry' ? 1 : 0
-    const ytOf = (why: YtMuxWhy): Pick<MuxStage, 'yt' | 'lagMs'> => (site === 'yt' && route === 'page'
-      ? { yt: { turn, why }, ...(turn === 'first' ? { lagMs: report.lagMs } : {}) } : {})
+    const ytOf = (why: YtMuxWhy): Pick<MuxStage, 'yt' | 'lagMs'> => ((site === 'yt' || site === 'fb') && route === 'page'
+      ? { yt: { turn, why }, ...(site === 'yt' && turn === 'first' ? { lagMs: report.lagMs } : {}) } : {})
     const t0 = Date.now()
     // THE SECOND TRY GOES TO THE NEXT SLOT, a different container, so one bad instance is not asked twice. The
     // refusals followed no slot, so that is not known to help, and it has a price: the next slot may be asleep,
@@ -3027,7 +3027,7 @@ async function ensureMuxed(
     if (!attempt) {
       // A SECOND TRY THAT GOT NO ANSWER LEAVES THE FIRST ONE'S STANDING. As a throw it would reach the alarm,
       // where that means "this learned nothing about the video" and leaves no give-up mark
-      // (recordMuxGiveUp). Something was learned: YouTube refused. An answer that comes after all is let go.
+      // (recordMuxGiveUp). Something was learned: the site refused. An answer that comes after all is let go.
       asked.then(r => r.body?.cancel()).catch(() => undefined)
       countStage(env, site, {
         route, result: 'error', fetchMs: Date.now() - t0, r2Ms: 0, variant: 'unknown', runMs: -1, uptimeS: -1,
@@ -3084,10 +3084,17 @@ async function ensureMuxed(
      * `mux_*` STILL COUNTS ONE ROW PER DISPATCH, for the try that decided it, with the whole wait in it.
      * This refusal is in `stage_times`, and in the log, where `wrangler tail` would otherwise lose sight
      * of every refusal the second try repairs.
+     *
+     * AND A FACEBOOK REFUSAL, whatever it said (2026-12-31). One container refused the same public reel five times
+     * in four minutes, in about 1.5 s each, while it made other reels, and another container had made that very
+     * reel. A second reel went the same way. So it follows the container and the reel together, and the next slot is
+     * the way out. Facebook's wording doesn't separate this from a video that is gone, so a gone one costs a second
+     * short try. A timeout or an over-long video is another outcome and gets none.
      */
-    if (site === 'yt' && route === 'page' && why === 'bot' && turn === 'first') {
+    const askAgain = site === 'yt' ? why === 'bot' : site === 'fb' && outcome === 'mux_gate'
+    if (askAgain && route === 'page' && turn === 'first') {
       refused = { outcome, detail: logDetail(detail) }
-      console.error('mux refused by the bot check, asking once more', key, attempt.status, refused.detail)
+      console.error(site === 'yt' ? 'mux refused by the bot check, asking once more' : 'mux refused, asking the next container once', key, attempt.status, refused.detail)
       attempts.push({ body, turn: 'retry' })
       continue
     }
@@ -4053,11 +4060,16 @@ const META_TIMEOUT_MS = HTML_DEADLINE_MS - MUX_WAIT_FLOOR_MS
  * THE TWO ARE ONE BUDGET. A head that timed out is not cached, so the document asks again, and Discord gives the
  * whole card about 10 s from the head. With 4700 in both, the first paste in a new Preview (2026-12-31, a container
  * that had never run) took 5.3 s for the head and 6.4 s for the document, and 11.7 s is a message with no card
- * at all. Now the worst case is 4000 plus the mux floor, then 2500 plus MUX_WAIT_BOT_MS: about 8.5 s, and the document
- * stays inside the 5.14 s one request gets (YT_MUX_BOT_MS).
+ * at all.
+ *
+ * FB_DOC_MS IS THE DOCUMENT'S WHOLE WAIT, details and video together. It was MUX_WAIT_BOT_MS (1500) after the details,
+ * and the same day three reels of 28 were stills because a container just out of sleep finished 0.3 to 1.4 s after
+ * that. When the details use up FB_DOC_META_MS the video still gets MUX_WAIT_BOT_MS, so the longest document is 4 s
+ * and stays inside the 5.14 s one request gets (YT_MUX_BOT_MS).
  */
-export const FB_HEAD_META_MS = 4000
+export const FB_HEAD_META_MS = 3500
 export const FB_DOC_META_MS = 2500
+export const FB_DOC_MS = 3500
 
 /**
  * THE SAME CALL, ON A SURFACE THAT IS NOT A CRAWLER — and the bug is that there was only one number.
@@ -7950,8 +7962,8 @@ async function serve(req: Request, env: Env, ctx: ExecutionContext, d: Deps): Pr
        * the trade. Scoped two ways, and both scopes are load-bearing.
        *
        * `p === 'yt'` because the raise is priced against YouTube's mux distribution and nothing
-       * else's, and because fb/dm/st/im pay META_TIMEOUT_MS (4700) inside the `getPost` above, which
-       * is awaited SEQUENTIALLY before this Promise.all. A global raise would take their activity
+       * else's, and because dm/st/im pay META_TIMEOUT_MS (4700) inside the `getPost` above, which
+       * is awaited SEQUENTIALLY before this Promise.all. (fb has had its own since 2026-12-31: FB_DOC_MS.) A global raise would take their activity
        * worst case from ~6.2s to ~8.7s, past the 5.14s bound, for a budget nobody measured for them.
        *
        * `kind === 'activity'` because toOEmbed reads exactly two things off the post — the author
@@ -7996,7 +8008,11 @@ async function serve(req: Request, env: Env, ctx: ExecutionContext, d: Deps): Pr
       const promising = ytPromiseOn(env) && r.kind === 'activity' && media.ref.p === 'yt'
         && Array.isArray(media.media) && media.media.some(m => m?.remux?.page && promisable(m, env))
       const muxBudget = Math.min(left,
-        promising ? MUX_WAIT_FLOOR_MS : r.kind === 'activity' && media.ref.p === 'yt' ? YT_MUX_BOT_MS : botBudget)
+        promising ? MUX_WAIT_FLOOR_MS
+          : r.kind === 'activity' && media.ref.p === 'yt' ? YT_MUX_BOT_MS
+          // Its details came out of the same budget, in getPost above (FB_DOC_MS).
+          : r.kind === 'activity' && post.ref.p === 'fb' ? Math.max(botBudget, FB_DOC_MS - (Date.now() - armStarted))
+          : botBudget)
       const [settledApi, meta, xlate] = await Promise.all([
         settleMux(media, env, ctx, muxBudget, client, promising ? 'promise' : 'wait', link.linked ? post.ref.p : undefined),
         r.kind === 'activity' ? deadline(youtubeMeta(r.ref, post, env, ctx), Math.min(left, promising ? MUX_WAIT_FLOOR_MS : YT_META_BOT_MS)) : null,
