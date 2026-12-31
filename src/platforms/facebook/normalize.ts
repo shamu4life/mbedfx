@@ -242,7 +242,7 @@ const FB_OG = (html: string, prop: string): string => {
 
 /** Meta's image CDNs. The og:image url reaches the renderer and can be fetched, so it is range-checked. */
 const FB_IMG_HOSTS = ['fbcdn.net', 'cdninstagram.com']
-function fbImage(url: string): boolean {
+export function fbImage(url: string): boolean {
   try {
     const u = new URL(url)
     if (u.protocol !== 'https:') return false

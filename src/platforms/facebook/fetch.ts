@@ -1,5 +1,5 @@
 import type { PostRef } from '../../types.ts'
-import { fbPageUrl } from './normalize.ts'
+import { fbImage, fbPageUrl } from './normalize.ts'
 import { askTwice } from '../../fetchretry.ts'
 
 /**
@@ -95,4 +95,29 @@ export async function fetchFacebookPageUrl(url: string): Promise<string | null> 
 
 export function fetchFacebookPage(ref: Extract<PostRef, { p: 'fb' }>): Promise<string | null> {
   return fetchFacebookPageUrl(fbPageUrl(ref))
+}
+
+/** container/server.py's MAX_BYTES, for the one kind of video that never goes there. */
+const FILE_MAX_BYTES = 393_216_000
+/** A copy that takes this long has lost the reader, and yt-dlp still has to have its turn in the same waitUntil. */
+const FILE_COPY_MS = 15_000
+
+/**
+ * A VIDEO'S FINISHED FILE, at the address its own page gave (facebookVideoFile), or null. The body is not read here: the
+ * caller streams it into R2.
+ *
+ * THE HOST IS CHECKED AGAIN, because by now the address may have been through the post cache, and a redirect is not
+ * followed, because where it leads was not checked. WHAT COMES BACK IS CHECKED FOR WHAT IT SAYS IT IS: Meta answers
+ * 200 with pages, and R2 would keep one as the video for good.
+ *
+ * NO-RETRY: the second ask is yt-dlp, which gets an address of its own.
+ */
+export async function fetchFacebookFile(url: string): Promise<Response | null> {
+  if (!fbImage(url)) return null
+  const res = await fetch(url, { redirect: 'manual', signal: AbortSignal.timeout(FILE_COPY_MS) })
+  const length = Number(res.headers.get('content-length'))
+  const isVideo = res.status === 200 && res.body !== null && /^video\/mp4\b/i.test(res.headers.get('content-type') ?? '')
+  if (isVideo && length > 0 && length <= FILE_MAX_BYTES) return res
+  void res.body?.cancel()
+  return null
 }

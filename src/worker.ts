@@ -75,7 +75,7 @@ import {
   fbNamesVideo, fbPageUrl, fbPluginUrl,
   normalizeFacebook, type FacebookMeta,
 } from './platforms/facebook/normalize.ts'
-import { fetchFacebookPage, fetchFacebookPageUrl } from './platforms/facebook/fetch.ts'
+import { fetchFacebookFile, fetchFacebookPage, fetchFacebookPageUrl } from './platforms/facebook/fetch.ts'
 import { fetchPinterest, resolvePinShortlink } from './platforms/pinterest/fetch.ts'
 import { normalizePinterest } from './platforms/pinterest/normalize.ts'
 import { fetchLemmy } from './platforms/lemmy/fetch.ts'
@@ -2958,30 +2958,18 @@ export function logDetail(body: string): string {
   }
 }
 
-/** container/server.py's MAX_BYTES, for the one kind of video that never goes there. */
-const FILE_MAX_BYTES = 393_216_000
-/** A copy that takes this long has lost the reader, and yt-dlp still has to have its turn inside the same waitUntil. */
-const FILE_COPY_MS = 15_000
-
 /**
  * COPY A FINISHED MP4 INTO R2, with no container at all. True when it is stored.
  *
  * NOT THE CONTAINER'S `{video}` ROUTE, which looks made for it. That one hands ffmpeg `-http_persistent 0`, an option of
  * its HLS reader, and a plain mp4 input fails on it at once ("Option not found"): 8 of 8 on a Preview,
  * 2026-12-31. The file needs no remuxing anyway, and this way nothing has to wake up first.
- *
- * THE BYTES ARE CHECKED FOR WHAT THEY SAY THEY ARE, because Meta answers 200 with pages. A redirect is not followed:
- * the address was checked against Meta's CDN and the next one was not.
  */
 async function copyFinished(cache: R2Bucket, key: string, file: string, env: Env): Promise<boolean> {
   try {
-    const res = await fetch(file, { redirect: 'manual', signal: AbortSignal.timeout(FILE_COPY_MS) })
-    const length = Number(res.headers.get('content-length'))
-    if (res.status === 200 && res.body && /^video\/mp4\b/i.test(res.headers.get('content-type') ?? '') && length > 0 && length <= FILE_MAX_BYTES) {
-      return await putMuxed(cache, key, res, env)
-    }
-    void res.body?.cancel()
-    console.error('finished file not copied', key, res.status, res.headers.get('content-type'), length)
+    const res = await fetchFacebookFile(file)
+    if (res) return await putMuxed(cache, key, res, env)
+    console.error('finished file not copied', key)
   } catch (e) {
     console.error('finished file not copied', key, e instanceof Error ? e.name : 'error')
   }
