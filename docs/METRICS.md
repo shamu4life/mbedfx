@@ -322,7 +322,7 @@ rows, so it never affects their average.
 
 | Column | Holds |
 |---|---|
-| `blob4` | `tracks` (ffmpeg from URLs), `page` (yt-dlp) or, since 2026-12-31, `file`: the Worker copied a finished Facebook video itself and no container was involved. A `page` row right after a failed `file` row is the fallback |
+| `blob4` | `tracks` (ffmpeg from URLs), `page` (yt-dlp) or, since 2026-12-31, `file` (the Worker copied a finished Facebook video itself, with no container). When a copy fails, yt-dlp's `page` row follows it |
 | `blob5` | `ok`, `fail`, `refused` (bytes not stored), or `error` (a second try that never got an answer) |
 | `blob6` | `reuse` or `fallback` (Reddit's connection reuse, and whether it had to retry without it), `default`, `page`, or `unknown` from an older container image |
 | `blob7` | YouTube `page` rows since 2026-12-25 and Facebook ones since 2026-12-31: `first`, or `retry` for the extra try after a refusal (on YouTube, only a bot-check one) |
@@ -347,10 +347,10 @@ GROUP BY platform, route, variant
 ```
 
 A YouTube mux that YouTube's bot check refuses is tried once more at once, on another container
-(`MuxTurn`, `src/muxpolicy.ts`), so one mux can leave two `stage_times` rows. Since 2026-12-31 a refused Facebook
-mux is too, whatever the refusal said, but without the pause described below. The `mux_*` rows still
-count it once, by how it ended, and `mux_ok`'s milliseconds include the refused try. If the
-second try fails too, the video is paused for 45 seconds (`MUX_REFUSED_PAUSE_MS`). Its cards still count
+(`MuxTurn`, `src/muxpolicy.ts`), so one mux can leave two `stage_times` rows. The `mux_*` rows still
+count it once, by how it ended, and `mux_ok`'s milliseconds include the refused try. Since 2026-12-31 a
+Facebook mux gets a second try after any refusal. If a YouTube video's second try fails too, the video
+is paused for 45 seconds (`MUX_REFUSED_PAUSE_MS`). Its cards still count
 `card_degraded`, with no `mux_*` or `stage_times` row beside them, because nothing was started.
 
 A mux that runs in a request is cut off by Cloudflare 30 seconds after the response, and then it writes no

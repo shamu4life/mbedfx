@@ -247,15 +247,15 @@ the change YouTube videos stop playing. Nobody else has anything to do.
 
 ### Fixed
 
-- **A Facebook reel no longer turns into a picture.** mbedfx used to wait for yt-dlp before it knew a
-  link was a video. When yt-dlp took longer than 4.7 seconds or was refused, the card showed the reel's
-  cover as an ordinary photo, was cached that way, and no video was ever made. For some reels Facebook
-  makes yt-dlp wait 7 to 9 seconds, and Discord gives up at about 10. The Worker now reads the reel's
-  own page as well, which takes about a second and names the finished video file, and copies that file
-  itself without starting a container. yt-dlp still does the job when the page names no file for that
-  reel, or when the copy fails. If Facebook refuses yt-dlp too, one more container is asked. `/watch`
-  links, and share links that lead to a video, work the same way. On 2026-12-31, 5 of 14 new reels
-  played on their first paste before this change, and 27 of 27 others did with it.
+- **A Facebook reel no longer turns into a picture.** The card used to wait for yt-dlp to say that a link
+  was a video. When yt-dlp was refused, or took longer than 4.7 seconds, the card became a photo of the
+  reel's cover, stayed in the cache like that, and no video was made. Facebook keeps yt-dlp waiting 7 to
+  9 seconds for some reels, and Discord gives up at about 10. The Worker now reads the reel's own page
+  at the same time, which takes about a second, and copies the finished video file named there without
+  starting a container. yt-dlp still does the job when the page gives no file or no length, or when the
+  copy fails. If Facebook refuses yt-dlp, a second container tries once. `/watch` links and share links
+  to a video work the same way. In a script that asks for cards the way Discord does, 5 of 14 new reels
+  played on the first paste before this change. With it, 27 of 27 others did.
 - **An idle container goes to sleep.** The containers that download and join videos were meant to stop
   after 5 minutes with nothing to do. None ever did, because they ignored the signal that asks them to.
   mbedfx.app's four ran 94 container-hours a day for about five minutes of CPU. They now stop by

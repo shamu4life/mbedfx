@@ -191,6 +191,21 @@ test('THE PAGE NAMES THE FINISHED FILE, and only the one with this video\'s own 
   assert.equal(card.media[0].duration, 20)
 })
 
+test('A WATCH PAGE KEEPS THE LENGTH IN THE MANIFEST BESIDE THE ADDRESS, and another video\'s is not borrowed', () => {
+  const watched = (id, manifest) => `{"id":"${id}","width":720,"playable_duration_in_ms":9000},"videoDeliveryLegacyFields":{"dash_manifest_xml_string":${manifest},"dash_manifest_url":null,"browser_native_sd_url":null,"browser_native_hd_url":"https:\\/\\/video.xx.fbcdn.net\\/${id}-hd.mp4","id":"${id}"}`
+  const mpd = d => JSON.stringify(`<MPD type="static" mediaPresentationDuration="${d}">`)
+  const watch = id => ({ p: 'fb', kind: 'watch', id })
+  const media = (html, id) => facebookVideoCard(html, watch(id)).media[0]
+  assert.equal(media(page(watched('222', mpd('PT58.5S'))), '222').duration, 58.5)
+  assert.match(media(page(watched('222', mpd('PT58.5S'))), '222').remux.file, /222-hd/)
+  assert.equal(media(page(watched('222', mpd('PT0H4M12.7S'))), '222').duration, 252.7)
+  assert.equal(media(page(watched('222', mpd('PT1H0M0S'))), '222').remux.file, undefined, 'an hour is too long')
+  const borrowed = media(page(watched('111', mpd('PT20S')), watched('222', 'null')), '222')
+  assert.deepEqual([borrowed.duration, borrowed.remux.file], [undefined, undefined])
+  const keyless = page(watched('111', mpd('PT20S')), watched('222', 'null').replace('"videoDeliveryLegacyFields":', '"other":'))
+  assert.equal(media(keyless, '222').duration, undefined, 'nor when the object goes by another name')
+})
+
 test('A FILE WITH NO KNOWN LENGTH, OR TOO LONG A ONE, IS LEFT TO yt-dlp, whose route has the ceiling', () => {
   assert.equal(fileOf(page(listed('222', { ms: 0 })), reel('222')), undefined)
   assert.equal(fileOf(page(listed('222', { ms: 1501000 })), reel('222')), undefined)

@@ -438,15 +438,16 @@ const FB_FILE_MAX_SECONDS = 1500
  * (ensureMuxed), so an address that has expired costs a moment and not the video.
  *
  * AND ONLY WITH A KNOWN LENGTH, because the copy goes nowhere near yt-dlp's `duration<?1500 & !is_live`. A broadcast
- * that has not ended has no length.
+ * that has not ended has no length. A /reel/ page writes it beside the id. A /watch/ page puts other fields between
+ * them, so there it comes from the DASH manifest in the same object as the address, when that has one (2 of 3 pages).
  */
 function facebookVideoFile(html: string, id: string): { file?: string; duration?: number } {
   if (!/^\d+$/.test(id)) return {}
-  const ms = Number(html.match(new RegExp(`"id":"${id}","playable_duration_in_ms":(\\d+)`))?.[1])
-  if (!(ms > 0)) return {}
-  const duration = ms / 1000
   const value = String.raw`(null|"(?:[^"\\]|\\.){1,4000}")`
   const found = html.match(new RegExp(`"browser_native_sd_url":${value},"browser_native_hd_url":${value},"id":"${id}"`))
+  const beside = Number(html.match(new RegExp(`"id":"${id}","playable_duration_in_ms":(\\d+)`))?.[1]) / 1000
+  const duration = beside > 0 ? beside : manifestSeconds(html, found?.index)
+  if (!(duration > 0)) return {}
   if (!found || duration > FB_FILE_MAX_SECONDS) return { duration }
   try {
     const file = JSON.parse(found[2]) ?? JSON.parse(found[1])
@@ -454,6 +455,15 @@ function facebookVideoFile(html: string, id: string): { file?: string; duration?
   } catch {
     return { duration }
   }
+}
+
+/** The length in the DASH manifest that shares an object with the address at `at`, or 0. Never one from another video. */
+function manifestSeconds(html: string, at = -1): number {
+  const start = at < 0 ? -1 : html.lastIndexOf('"videoDeliveryLegacyFields":{', at)
+  const own = start < 0 ? '' : html.slice(start, at)
+  if (own.includes('"browser_native_hd_url"')) return 0
+  const m = own.match(/mediaPresentationDuration=\\"PT(?:(\d+)H)?(?:(\d+)M)?(?:([\d.]+)S)?\\"/)
+  return m ? Number(m[1] ?? 0) * 3600 + Number(m[2] ?? 0) * 60 + Number(m[3] ?? 0) : 0
 }
 
 /**
