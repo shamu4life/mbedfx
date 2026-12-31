@@ -71,10 +71,11 @@ import {
   youtubeVouched,
 } from './platforms/youtube/normalize.ts'
 import {
-  facebookAgeGate, facebookCaptionCard, facebookPluginCard, facebookPostCard, fbPageUrl, fbPluginUrl,
+  asFacebookVideo, facebookAgeGate, facebookCaptionCard, facebookPluginCard, facebookPostCard, facebookVideoCard,
+  fbNamesVideo, fbPageUrl, fbPluginUrl,
   normalizeFacebook, type FacebookMeta,
 } from './platforms/facebook/normalize.ts'
-import { fetchFacebookPage, fetchFacebookPageUrl } from './platforms/facebook/fetch.ts'
+import { fetchFacebookFile, fetchFacebookPage, fetchFacebookPageUrl } from './platforms/facebook/fetch.ts'
 import { fetchPinterest, resolvePinShortlink } from './platforms/pinterest/fetch.ts'
 import { normalizePinterest } from './platforms/pinterest/normalize.ts'
 import { fetchLemmy } from './platforms/lemmy/fetch.ts'
@@ -154,14 +155,17 @@ export interface FetchReport {
    * one connection reset cached a crosspost with no media for POST_TTL after Reddit recovered (review,
    * 2026-10-11). Set by the Reddit arm (normalize.ts redditIncomplete), and since 2026-11-29 by the
    * YouTube arm for an age wall the account jar has not measured yet (see the end of that arm). Also for a
-   * YouTube title oEmbed was too slow to give (`late`, 2026-12-23).
+   * YouTube title oEmbed was too slow to give (`late`, 2026-12-23), and for a Facebook video drawn from its page
+   * because yt-dlp had not answered in time (2026-12-31).
    */
   incomplete?: true
   /**
    * THE ONE FIELD THE CALLER SETS: called by the YouTube arm as soon as oEmbed has answered without saying
-   * `gone`, or run out of time, so renderPostRoute can start a cold video's mux before the fetch returns.
+   * `gone`, or run out of time, so renderPostRoute can start a cold video's mux before the fetch returns. The
+   * Facebook arm calls it when the video's own page has loaded and says it is one (2026-12-31), with the
+   * finished file's address when the page gives one (facebookVideoFile).
    */
-  onNotGone?: () => void
+  onNotGone?: (file?: string) => void
 }
 
 export interface Deps {
@@ -376,7 +380,7 @@ function prewarmLinked(link: string, env: Env, ctx: ExecutionContext | undefined
  * decide that the ref is worth it; this holds the bounds they share. The cap is read here, at the moment of
  * dispatch, because two of the three callers get here after an await.
  */
-function startMuxEarly(ref: PostRef, env: Env, ctx: ExecutionContext): void {
+function startMuxEarly(ref: PostRef, env: Env, ctx: ExecutionContext, file?: string): void {
   const pre = env.MEDIA_RESOLVER && env.MEDIA_CACHE ? prewarmable(ref) : null
   if (!pre || muxesHeld() >= SPECULATIVE_MUX_CAP) return
   const key = `mux/${refKey(ref)}/${pre.index}`
@@ -384,7 +388,9 @@ function startMuxEarly(ref: PostRef, env: Env, ctx: ExecutionContext): void {
   // waitUntil ceiling means the videos most worth starting early are the ones an early start cannot finish.
   // (A YouTube page mux runs in the alarm from the start and needs only the second line.)
   ctx.waitUntil(scheduleMux(env, key, refKey(ref), pre.source))
-  ctx.waitUntil(muxOnce(env, key, pre.source, refKey(ref), jarPlatform(ref)).catch(() => null))
+  // `file` is for this try only. The alarm may run twenty minutes from now, when the address can be stale (scheduleMux).
+  const source = file ? { ...pre.source, file } : pre.source
+  ctx.waitUntil(muxOnce(env, key, source, refKey(ref), jarPlatform(ref)).catch(() => null))
 }
 
 /**
@@ -437,6 +443,23 @@ async function storedYouTube(ref: PostRef, env: Env): Promise<Post | null> {
   if (ref.p !== 'yt' || !env.MEDIA_RESOLVER || !env.MEDIA_CACHE) return null
   const head = await env.MEDIA_CACHE.head(`mux/${refKey(ref)}/0`).catch(() => null)
   return head ? normalizeYouTube({ ok: false }, ref) : null
+}
+
+/**
+ * THE SAME FOR A FACEBOOK VIDEO, because the file can be ready long before yt-dlp has described it. The head waits
+ * FB_HEAD_META_MS for that, the document FB_DOC_META_MS, and this route waited as long as the head, with the video in
+ * the bucket the whole time: on 2026-12-31 one stored 2 s into a paste was still unserved at 10 s, when Discord stops.
+ *
+ * FOR A DAY AND NOT FOR THE BUCKET'S 60, unlike YouTube's. FB_META_TTL_MS is how long a video deleted from Facebook has
+ * always gone on being served here, and keeping one longer is not this shortcut's to decide.
+ *
+ * INDEX 0 ONLY. The poster's address is on the page and nowhere in the ref.
+ */
+async function storedFacebook(ref: PostRef, index: unknown, env: Env): Promise<Post | null> {
+  if (ref.p !== 'fb' || index !== 0 || !env.MEDIA_RESOLVER || !env.MEDIA_CACHE) return null
+  const head = await env.MEDIA_CACHE.head(`mux/${refKey(ref)}/0`).catch(() => null)
+  if (!head?.uploaded || Date.now() - head.uploaded.getTime() > FB_META_TTL_MS) return null
+  return normalizeFacebook({ title: 'Facebook video' }, ref)
 }
 
 /**
@@ -1573,8 +1596,58 @@ export async function liveFetchPost(
       // three paragraphs above takes this call EXPECTING yt-dlp to decline, so every Facebook photo
       // with a slow or cold container would sit up to 8700ms — with a human watching the converter
       // spinner — before reaching the plugin fragment that is what actually renders it.
-      const meta = await cachedFacebookMeta(ref, env, ctx)
+      /**
+       * A LINK THAT MAY BE A VIDEO ASKS FOR ITS PAGE BESIDE THE EXTRACT, NOT AFTER IT (2026-12-31), for two reasons.
+       *
+       * THE VIDEO STARTS SOONER. yt-dlp took 3-6 s to describe four new reels, and only then did the download
+       * start, 2-3 s more, so every first paste was a still. The page answers in under a second, and one that
+       * describes a video is the proof prewarmable() asks for before a download may start: the same bargain
+       * YouTube makes with oEmbed. Not for a photo, post or group link, whose page seldom names a video.
+       *
+       * AND A SLOW OR REFUSED EXTRACT NO LONGER MAKES IT A PHOTO. `fromPage` below is that half: see facebookVideoCard.
+       *
+       * ASKED ONLY WHEN THERE IS NO STORED RECORD, so a video somebody already pasted costs Facebook no request.
+       */
+      let asked: Promise<string | null> | undefined
+      const maybeVideo = ref.kind === 'reel' || ref.kind === 'watch' || ref.kind === 'share'
+      const mreport: MetaReport = {
+        onMiss: maybeVideo ? () => {
+          asked = fetchFacebookPage(ref)
+          if (report?.onNotGone) {
+            const seen = asked.then(html => {
+              const card = facebookVideoCard(html, ref)
+              if (card) report.onNotGone?.(card.media[0]?.remux?.file)
+            })
+            ctx?.waitUntil(seen.catch(() => undefined))
+          }
+        } : undefined,
+      }
+      // `metaBudgetMs` counts here for these three only, and never above META_TIMEOUT_MS: they have the page to fall
+      // back on. For the other kinds the argument above still holds.
+      const meta = await cachedFacebookMeta(ref, env, ctx,
+        maybeVideo ? Math.min(META_TIMEOUT_MS, metaBudgetMs ?? FB_HEAD_META_MS) : undefined, mreport)
       if (!meta) {
+        /**
+         * NO DETAILS, BUT ITS PAGE SAYS IT IS A VIDEO, so it is drawn as one and the download decides the rest: a
+         * player if the bytes arrive, the still if they do not.
+         *
+         * A TIMEOUT: the extract is still running and its answer reaches R2 a moment later. The card is
+         * `incomplete`, never cached, and whole on the next request.
+         *
+         * A REFUSAL IS NOT PROOF OF A PHOTO EITHER. On 2026-12-31 production's container refused a public reel in 2.2 s
+         * that a Preview's extracted and played three minutes later. The Post is cached like any other, so a reel
+         * that is refused for good costs one extract per POST_TTL, and muxFailKey stops its downloads.
+         *
+         * NOT WITHOUT A CONTAINER: nothing could make the video, and the picture is then the whole card.
+         */
+        const fromPage = (video: () => Post | null): Post | null => {
+          const card = env.MEDIA_RESOLVER && env.MEDIA_CACHE ? video() : null
+          if (card) {
+            count(env, 'fb', 'page_video', client, mreport.timedOut ? 0 : 1)
+            if (report && mreport.timedOut) report.incomplete = true
+          }
+          return card
+        }
         /**
          * NOT A VIDEO — so try the POST surface before giving up. Facebook's share sheet hands out one
          * opaque code for videos AND for photo/text posts (/share/{code} 302s to either), so a
@@ -1594,7 +1667,9 @@ export async function liveFetchPost(
          * FAILS SAFE: a throw, an empty body or a decoy all return null from either half, and null
          * lands on exactly the generic failure card this arm already produced.
          */
-        const page = await fetchFacebookPage(ref)
+        const page = await (asked ?? fetchFacebookPage(ref))
+        const video = fromPage(() => facebookVideoCard(page, ref))
+        if (video) return video
         const card = facebookPostCard(page, ref)
         if (card) {
           count(env, 'fb', 'fullpage_recovered', client)
@@ -1618,6 +1693,8 @@ export async function liveFetchPost(
         if (ref.kind !== 'share') {
           const viaPlugin = facebookPluginCard(await fetchFacebookPageUrl(fbPluginUrl(fbPageUrl(ref))), ref)
           if (viaPlugin) {
+            const slow = fromPage(() => fbNamesVideo(ref) ? asFacebookVideo(viaPlugin, ref) : null)
+            if (slow) return slow
             count(env, 'fb', 'plugin_recovered', client)
             return viaPlugin
           }
@@ -1686,6 +1763,8 @@ export async function liveFetchPost(
           const resolved = loc ? route(new URL(stripMetaTracking(loc), 'https://www.facebook.com')) : null
           if (resolved?.kind === 'post' && resolved.ref.p === 'fb') {
             const viaPermalink = await fetchFacebookPageUrl(fbPageUrl(resolved.ref))
+            const slow = fromPage(() => facebookVideoCard(viaPermalink, ref, resolved.ref))
+            if (slow) return slow
             const recovered = facebookPostCard(viaPermalink, ref)
             if (recovered) {
               count(env, 'fb', 'fullpage_recovered', client)
@@ -1696,6 +1775,8 @@ export async function liveFetchPost(
             const sharePlugin = facebookPluginCard(
               await fetchFacebookPageUrl(fbPluginUrl(fbPageUrl(resolved.ref))), ref)
             if (sharePlugin) {
+              const slowShare = fromPage(() => fbNamesVideo(resolved.ref) ? asFacebookVideo(sharePlugin, ref) : null)
+              if (slowShare) return slowShare
               count(env, 'fb', 'plugin_recovered', client)
               return sharePlugin
             }
@@ -2080,7 +2161,7 @@ function pinShortUnresolved(): Response {
  */
 function getPost(
   ref: PostRef, d: Deps, env: Env, client: ClientClass, ctx: ExecutionContext, origin: string,
-  metaBudgetMs?: number, onNotGone?: () => void,
+  metaBudgetMs?: number, onNotGone?: (file?: string) => void,
 ): Promise<{ post: Post | null; cached: boolean; failReason?: GateReason; incomplete: boolean }> {
   const report: FetchReport = { onNotGone }
   // `ctx` rides through to the fetchers whose upstream is the container (fb, dm/st/im), which need it
@@ -2894,6 +2975,24 @@ export function logDetail(body: string): string {
   }
 }
 
+/**
+ * COPY A FINISHED MP4 INTO R2, with no container at all. True when it is stored.
+ *
+ * NOT THE CONTAINER'S `{video}` ROUTE, which looks made for it. That one hands ffmpeg `-http_persistent 0`, an option of
+ * its HLS reader, and a plain mp4 input fails on it at once ("Option not found"): 8 of 8 on a Preview,
+ * 2026-12-31. The file needs no remuxing anyway, and this way nothing has to wake up first.
+ */
+async function copyFinished(cache: R2Bucket, key: string, file: string, env: Env): Promise<boolean> {
+  try {
+    const res = await fetchFacebookFile(file)
+    if (res) return await putMuxed(cache, key, res, env)
+    console.error('finished file not copied', key)
+  } catch (e) {
+    console.error('finished file not copied', key, e instanceof Error ? e.name : 'error')
+  }
+  return false
+}
+
 async function ensureMuxed(
   env: Env, key: string, from: Media['remux'], slotKey: string, platform: CredentialPlatform | null,
   report: MuxReport = {},
@@ -2909,6 +3008,17 @@ async function ensureMuxed(
    */
   const startedAt = Date.now()
   const site = muxPlatformOf(slotKey)
+  if (from.file) {
+    const copied = await copyFinished(cache, key, from.file, env)
+    const stored = copied ? await cache.head(key) : null
+    countStage(env, site, {
+      route: 'file', result: stored ? 'ok' : 'fail', variant: 'default', fetchMs: Date.now() - startedAt, runMs: -1, r2Ms: 0, uptimeS: -1,
+    })
+    if (stored) {
+      countMux(env, site, 'mux_ok', Date.now() - startedAt)
+      return stored
+    }
+  }
   const headers: Record<string, string> = { 'content-type': 'application/json' }
   if (env.RESOLVER_SECRET) headers['x-resolver-secret'] = env.RESOLVER_SECRET
   /**
@@ -2942,14 +3052,14 @@ async function ensureMuxed(
   let muxed: Response | null = null
   /** The successful attempt's stages, finished below once the R2 write has been timed. */
   let okStage: MuxStage | null = null
-  /** The bot-check refusal the second try follows, kept in case that try gets no answer at all. */
+  /** The refusal the second try follows, kept in case that try gets no answer at all. */
   let refused: { outcome: MuxOutcome; detail: string } | null = null
   for (let i = 0; i < attempts.length; i++) {
     const { body, turn } = attempts[i]
     const route: MuxStage['route'] = typeof body.page === 'string' ? 'page' : 'tracks'
     const shift = turn === 'retry' ? 1 : 0
-    const ytOf = (why: YtMuxWhy): Pick<MuxStage, 'yt' | 'lagMs'> => (site === 'yt' && route === 'page'
-      ? { yt: { turn, why }, ...(turn === 'first' ? { lagMs: report.lagMs } : {}) } : {})
+    const ytOf = (why: YtMuxWhy): Pick<MuxStage, 'yt' | 'lagMs'> => ((site === 'yt' || site === 'fb') && route === 'page'
+      ? { yt: { turn, why }, ...(site === 'yt' && turn === 'first' ? { lagMs: report.lagMs } : {}) } : {})
     const t0 = Date.now()
     // THE SECOND TRY GOES TO THE NEXT SLOT, a different container, so one bad instance is not asked twice. The
     // refusals followed no slot, so that is not known to help, and it has a price: the next slot may be asleep,
@@ -2969,7 +3079,7 @@ async function ensureMuxed(
     if (!attempt) {
       // A SECOND TRY THAT GOT NO ANSWER LEAVES THE FIRST ONE'S STANDING. As a throw it would reach the alarm,
       // where that means "this learned nothing about the video" and leaves no give-up mark
-      // (recordMuxGiveUp). Something was learned: YouTube refused. An answer that comes after all is let go.
+      // (recordMuxGiveUp). Something was learned: the site refused. An answer that comes after all is let go.
       asked.then(r => r.body?.cancel()).catch(() => undefined)
       countStage(env, site, {
         route, result: 'error', fetchMs: Date.now() - t0, r2Ms: 0, variant: 'unknown', runMs: -1, uptimeS: -1,
@@ -3026,10 +3136,17 @@ async function ensureMuxed(
      * `mux_*` STILL COUNTS ONE ROW PER DISPATCH, for the try that decided it, with the whole wait in it.
      * This refusal is in `stage_times`, and in the log, where `wrangler tail` would otherwise lose sight
      * of every refusal the second try repairs.
+     *
+     * AND A FACEBOOK REFUSAL, whatever it said (2026-12-31). One container refused the same public reel five times
+     * in four minutes, in about 1.5 s each, while it made other reels, and another container had made that very
+     * reel. A second reel went the same way. So it follows the container and the reel together, and the next slot is
+     * the way out. Facebook's wording doesn't separate this from a video that is gone, so a gone one costs a second
+     * short try. A timeout or an over-long video is another outcome and gets none.
      */
-    if (site === 'yt' && route === 'page' && why === 'bot' && turn === 'first') {
+    const askAgain = site === 'yt' ? why === 'bot' : site === 'fb' && outcome === 'mux_gate'
+    if (askAgain && route === 'page' && turn === 'first') {
       refused = { outcome, detail: logDetail(detail) }
-      console.error('mux refused by the bot check, asking once more', key, attempt.status, refused.detail)
+      console.error(site === 'yt' ? 'mux refused by the bot check, asking once more' : 'mux refused, asking the next container once', key, attempt.status, refused.detail)
       attempts.push({ body, turn: 'retry' })
       continue
     }
@@ -3988,6 +4105,25 @@ function prewarmable(ref: PostRef): { index: number; source: NonNullable<Media['
 const META_TIMEOUT_MS = HTML_DEADLINE_MS - MUX_WAIT_FLOOR_MS
 
 /**
+ * HOW LONG A FACEBOOK VIDEO'S DETAILS ARE WAITED FOR, in the head and in the document Discord draws from. Both are
+ * shorter than META_TIMEOUT_MS because running out no longer costs the card: the video's page has everything
+ * but the date and the size (facebookVideoCard).
+ *
+ * THE TWO ARE ONE BUDGET. A head that timed out is not cached, so the document asks again, and Discord gives the
+ * whole card about 10 s from the head. With 4700 in both, the first paste in a new Preview (2026-12-31, a container
+ * that had never run) took 5.3 s for the head and 6.4 s for the document, and 11.7 s is a message with no card
+ * at all.
+ *
+ * FB_DOC_MS IS THE DOCUMENT'S WHOLE WAIT, details and video together. It was MUX_WAIT_BOT_MS (1500) after the details,
+ * and the same day three reels of 28 were stills because a container just out of sleep finished 0.3 to 1.4 s after
+ * that. When the details use up FB_DOC_META_MS the video still gets MUX_WAIT_BOT_MS, so the longest document is 4 s
+ * and stays inside the 5.14 s one request gets (YT_MUX_BOT_MS).
+ */
+export const FB_HEAD_META_MS = 3500
+export const FB_DOC_META_MS = 2500
+export const FB_DOC_MS = 3500
+
+/**
  * THE SAME CALL, ON A SURFACE THAT IS NOT A CRAWLER — and the bug is that there was only one number.
  *
  * `getPost` is one function on every surface, so the container metadata call — the one that decides
@@ -4417,13 +4553,15 @@ function metaAttempt<T>(
  * reason: the answer stays `T | null` (that null is what every caller branches on) while the one detail
  * it hides rides out beside it.
  *
- * ONE FIELD, because there is one distinction worth counting: `timedOut` means the container was still
+ * ONE FIELD COMES OUT, because there is one distinction worth counting: `timedOut` means the container was still
  * working when our budget ran out, which is a fact about US. Every other null — no binding, a refused
  * dispatch, or the extract's own "no title" — is left unflagged. Optional and last, so the callers that
  * do not count (the mux paths, the tests that call these directly) are untouched.
  */
 interface MetaReport {
   timedOut?: boolean
+  /** SET BY THE CALLER: called once there is no stored record, before the container is asked. */
+  onMiss?: () => void
 }
 
 /**
@@ -4460,6 +4598,7 @@ async function cachedMeta<T>(
 ): Promise<T | null> {
   const hit = await readCachedMeta<T>(ref, env, ttlMs, valid)
   if (hit) return hit
+  report?.onMiss?.()
   // Checked HERE rather than left to the resolver's own null: with no binding no container call
   // happened, so this is not evidence about the id and must not poison the negative cache with it.
   if (!env.MEDIA_RESOLVER) return null
@@ -4515,12 +4654,12 @@ const metaHasTitle = (j: unknown): boolean => {
  * shipped. Only the surfaces with a bigger ceiling of their own pass one — see META_TIMEOUT_API_MS.
  */
 function cachedFacebookMeta(
-  ref: Extract<PostRef, { p: 'fb' }>, env: Env, ctx?: ExecutionContext, budgetMs = META_TIMEOUT_MS,
+  ref: Extract<PostRef, { p: 'fb' }>, env: Env, ctx?: ExecutionContext, budgetMs = META_TIMEOUT_MS, report?: MetaReport,
 ): Promise<FacebookMeta | null> {
   return cachedMeta<FacebookMeta>(
     // FB_FAIL_TTL_MS is 0 — Facebook does NOT negative-cache, deliberately; see the constant.
     ref, env, ctx, FB_META_TTL_MS, budgetMs, FB_FAIL_TTL_MS, metaHasTitle,
-    () => resolveFacebookMeta(ref, env),
+    () => resolveFacebookMeta(ref, env), report,
   )
 }
 
@@ -6823,7 +6962,7 @@ async function renderPostRoute(
    */
   const started = Date.now()
   const pre = env.MEDIA_RESOLVER && env.MEDIA_CACHE ? prewarmable(ref) : null
-  const startNow = () => startMuxEarly(ref, env, ctx)
+  const startNow = (file?: string) => startMuxEarly(ref, env, ctx, file)
   /**
    * ONLY FOR A REF THE POST CACHE ALREADY HOLDS — the bound on speculative container work, and the
    * reason is reachability rather than cost: see prewarmable(). A cache entry exists only because a
@@ -6849,7 +6988,9 @@ async function renderPostRoute(
    * pastes from production and never more than OEMBED_RELEASE_MS (platforms/youtube/fetch.ts), after which
    * the mux starts anyway. Any answer but "no such video", a failure included, starts it.
    */
-  const early = pre && ref.p === 'yt' ? startNow : undefined
+  // FACEBOOK SINCE 2026-12-31, on the same terms: its arm calls this when the video's own page has loaded and
+  // describes a video, and never for a link whose page does not.
+  const early = pre && (ref.p === 'yt' || ref.p === 'fb') ? startNow : undefined
   const loading = getPost(ref, d, env, client, ctx, origin, undefined, early)
   // AND THE LOAD OUTLIVES THE READER. At T0 the mux and its alarm were in waitUntil before anything was
   // awaited, so a crawler that hung up at once still left both behind. Now they start inside this load, which
@@ -6921,7 +7062,9 @@ async function renderPostRoute(
     // fetch cannot land inside the head (0 of 139 inside 1500 ms), and Discord draws this card from the
     // activity document anyway. Measured on a stubbed harness: heads of 5.0 s fell to 3.0-4.6 s.
     settleMux(media, env, ctx,
-      link.linked || (media.ref.p === 'yt' && Array.isArray(media.media) && media.media.some(m => m?.remux?.page && promisable(m, env)))
+      // A FACEBOOK VIDEO STILL WAITING FOR ITS DETAILS TAKES IT AS WELL: this head is late already, and the document
+      // Discord draws from is asked for next (FB_HEAD_META_MS).
+      link.linked || (incomplete && ref.p === 'fb') || (media.ref.p === 'yt' && Array.isArray(media.media) && media.media.some(m => m?.remux?.page && promisable(m, env)))
         ? MUX_WAIT_FLOOR_MS
         : Math.max(MUX_WAIT_FLOOR_MS, Math.min(MUX_WAIT_BOT_MS, HTML_DEADLINE_MS - (Date.now() - started))),
       client, 'wait', link.linked ? post.ref.p : undefined),
@@ -7658,7 +7801,7 @@ async function serve(req: Request, env: Env, ctx: ExecutionContext, d: Deps): Pr
     case 'media': {
       // Deliberately does NOT branch on client class: every class gets the same 302.
       // That is what lets us skip detecting Discord's fake-Firefox media proxy.
-      const stored = await storedYouTube(r.ref, env)
+      const stored = await storedYouTube(r.ref, env) ?? await storedFacebook(r.ref, r.index, env)
       const { post, cached } = stored ? { post: stored, cached: true } : await getPost(r.ref, d, env, client, ctx, origin)
       // media_miss means "this cost an upstream fetch", not "404". The spec's alert
       // watches the miss/hit ratio to detect fetch amplification; keying it on 404s
@@ -7792,7 +7935,11 @@ async function serve(req: Request, env: Env, ctx: ExecutionContext, d: Deps): Pr
       // Taken before the post is loaded, so a composed Reddit card's budgets below are a deadline on the
       // whole document: a cold Reddit fetch here shrinks them instead of stacking on them.
       const armStarted = Date.now()
-      const { post, cached } = await getPost(r.ref, d, env, client, ctx, origin)
+      // On fb the video may be started from here too. The head does it when its copy of the page describes a video, but
+      // Facebook gave the head an unusable page once in 20 pastes (2026-12-31) and this request a good one.
+      const { post, cached } = await (r.ref.p === 'fb'
+        ? getPost(r.ref, d, env, client, ctx, origin, FB_DOC_META_MS, file => startMuxEarly(r.ref, env, ctx, file))
+        : getPost(r.ref, d, env, client, ctx, origin))
       // Counted before the null check, like media: this measures whether the request cost an
       // upstream fetch, not whether it succeeded. Keying it on success would hide the very
       // amplification the counter exists to expose.
@@ -7871,8 +8018,8 @@ async function serve(req: Request, env: Env, ctx: ExecutionContext, d: Deps): Pr
        * the trade. Scoped two ways, and both scopes are load-bearing.
        *
        * `p === 'yt'` because the raise is priced against YouTube's mux distribution and nothing
-       * else's, and because fb/dm/st/im pay META_TIMEOUT_MS (4700) inside the `getPost` above, which
-       * is awaited SEQUENTIALLY before this Promise.all. A global raise would take their activity
+       * else's, and because dm/st/im pay META_TIMEOUT_MS (4700) inside the `getPost` above, which
+       * is awaited SEQUENTIALLY before this Promise.all. (fb has had its own since 2026-12-31: FB_DOC_MS.) A global raise would take their activity
        * worst case from ~6.2s to ~8.7s, past the 5.14s bound, for a budget nobody measured for them.
        *
        * `kind === 'activity'` because toOEmbed reads exactly two things off the post — the author
@@ -7917,7 +8064,11 @@ async function serve(req: Request, env: Env, ctx: ExecutionContext, d: Deps): Pr
       const promising = ytPromiseOn(env) && r.kind === 'activity' && media.ref.p === 'yt'
         && Array.isArray(media.media) && media.media.some(m => m?.remux?.page && promisable(m, env))
       const muxBudget = Math.min(left,
-        promising ? MUX_WAIT_FLOOR_MS : r.kind === 'activity' && media.ref.p === 'yt' ? YT_MUX_BOT_MS : botBudget)
+        promising ? MUX_WAIT_FLOOR_MS
+          : r.kind === 'activity' && media.ref.p === 'yt' ? YT_MUX_BOT_MS
+          // Its details came out of the same budget, in getPost above (FB_DOC_MS).
+          : r.kind === 'activity' && post.ref.p === 'fb' ? Math.max(botBudget, FB_DOC_MS - (Date.now() - armStarted))
+          : botBudget)
       const [settledApi, meta, xlate] = await Promise.all([
         settleMux(media, env, ctx, muxBudget, client, promising ? 'promise' : 'wait', link.linked ? post.ref.p : undefined),
         r.kind === 'activity' ? deadline(youtubeMeta(r.ref, post, env, ctx), Math.min(left, promising ? MUX_WAIT_FLOOR_MS : YT_META_BOT_MS)) : null,

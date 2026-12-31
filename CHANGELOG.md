@@ -247,6 +247,16 @@ the change YouTube videos stop playing. Nobody else has anything to do.
 
 ### Fixed
 
+- **A Facebook reel no longer turns into a picture.** The card used to wait for yt-dlp to say that a link
+  was a video. When yt-dlp was refused, or took longer than 4.7 seconds, the card became a photo of the
+  reel's cover, stayed in the cache like that, and no video was made. Facebook keeps yt-dlp waiting 7 to
+  9 seconds for some reels, and Discord gives up at about 10. The Worker now reads the reel's own page
+  at the same time, which takes about a second, and copies the finished video file named there without
+  starting a container. yt-dlp still does the job when the page gives no file or no length, or when the
+  copy fails. If Facebook refuses yt-dlp, a second container tries once. A stored video is served right
+  away, even while yt-dlp is still working on its details. `/watch` links and share links to a video work
+  the same way. In a script that asks for cards the way Discord does, 5 of 14 reels played on the first
+  paste before this change. With it, 30 of 30 reel and `/watch` links did, the slowest in 7.3 seconds.
 - **An idle container goes to sleep.** The containers that download and join videos were meant to stop
   after 5 minutes with nothing to do. None ever did, because they ignored the signal that asks them to.
   mbedfx.app's four ran 94 container-hours a day for about five minutes of CPU. They now stop by

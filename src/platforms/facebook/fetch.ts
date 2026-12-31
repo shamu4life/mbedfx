@@ -1,5 +1,5 @@
 import type { PostRef } from '../../types.ts'
-import { fbPageUrl } from './normalize.ts'
+import { fbImage, fbPageUrl } from './normalize.ts'
 import { askTwice } from '../../fetchretry.ts'
 
 /**
@@ -21,9 +21,10 @@ import { askTwice } from '../../fetchretry.ts'
  * and the real page are distinguished only by what is in them, which is why the caller's assertion is
  * facebookPostCard returning non-null rather than any check on this response.
  *
- * FALLBACK-ONLY. worker.ts reaches this solely after the container's yt-dlp has already declined the
- * url — i.e. the post is not a video — so the video path never pays for it, and a post that is not
- * renderable either way costs exactly one extra request on an already-failing path.
+ * A FALLBACK FOR PHOTO, POST AND GROUP LINKS: worker.ts asks for their page only after the container's yt-dlp has
+ * declined the url, so a post that is not renderable either way costs one extra request on an already-failing
+ * path. A REEL, WATCH OR SHARE LINK ASKS AT ONCE, beside yt-dlp, since 2026-12-31 (the fb arm of
+ * liveFetchPost), and only when no stored record answers.
  *
  * REDIRECTS ARE FOLLOWED because the whole point is the share link: /share/{code}/ 302s to the real
  * /{page}/posts/{id}/, and the code is opaque until it does. `redirect: 'follow'` is the default and is
@@ -92,6 +93,37 @@ export async function fetchFacebookPageUrl(url: string): Promise<string | null> 
   }
 }
 
+/**
+ * A WATCH LINK'S PAGE IS ASKED FOR AT ITS /reel/ ADDRESS. One /watch/ page took 5.1, 5.6 and 7.0 s to answer, which
+ * put its card past Discord's 10 s, and its /reel/ page took 0.5 s. Measured 2026-12-31 from a residential line over
+ * fifteen ids, full-length page videos and made-up ids among them: /reel/ gave a card wherever /watch/ did, and once
+ * named the file when /watch/ had not. fbPageUrl keeps the /watch/ spelling, for yt-dlp and for the reader's link.
+ */
 export function fetchFacebookPage(ref: Extract<PostRef, { p: 'fb' }>): Promise<string | null> {
-  return fetchFacebookPageUrl(fbPageUrl(ref))
+  return fetchFacebookPageUrl(fbPageUrl(ref.kind === 'watch' ? { ...ref, kind: 'reel' } : ref))
+}
+
+/** container/server.py's MAX_BYTES, for the one kind of video that never goes there. */
+const FILE_MAX_BYTES = 393_216_000
+/** A copy that takes this long has lost the reader, and yt-dlp still has to have its turn in the same waitUntil. */
+const FILE_COPY_MS = 15_000
+
+/**
+ * A VIDEO'S FINISHED FILE, at the address its own page gave (facebookVideoFile), or null. The body is not read here: the
+ * caller streams it into R2.
+ *
+ * THE HOST IS CHECKED AGAIN, because by now the address may have been through the post cache, and a redirect is not
+ * followed, because where it leads was not checked. WHAT COMES BACK IS CHECKED FOR WHAT IT SAYS IT IS: Meta answers
+ * 200 with pages, and R2 would keep one as the video for good.
+ *
+ * NO-RETRY: the second ask is yt-dlp, which gets an address of its own.
+ */
+export async function fetchFacebookFile(url: string): Promise<Response | null> {
+  if (!fbImage(url)) return null
+  const res = await fetch(url, { redirect: 'manual', signal: AbortSignal.timeout(FILE_COPY_MS) })
+  const length = Number(res.headers.get('content-length'))
+  const isVideo = res.status === 200 && res.body !== null && /^video\/mp4\b/i.test(res.headers.get('content-type') ?? '')
+  if (isVideo && length > 0 && length <= FILE_MAX_BYTES) return res
+  void res.body?.cancel()
+  return null
 }

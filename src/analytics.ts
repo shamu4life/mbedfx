@@ -217,6 +217,10 @@ export type Outcome2 =
   // ever overtakes `plugin_recovered`, Meta has narrowed the plugin and most Facebook cards have
   // quietly become captions with no picture — which no card will announce, since they all render.
   | 'caption_recovered'
+  // `page_video` is a Facebook VIDEO drawn from its page because yt-dlp gave no details (since 2026-12-31,
+  // facebookVideoCard). double2 says why: 0, it was still working when our budget ran out, or 1, it refused. Until
+  // then both were counted as `fullpage_recovered` or `plugin_recovered` and drawn as a photo with no video coming.
+  | 'page_video'
   /**
    * WHERE A REDDIT POST'S BODY CAME FROM when its embed page carried none (src/platforms/reddit/caption.ts),
    * one count per post-cache miss on `rd`. Added 2026-10-11 with the lookup itself, because every one of
@@ -855,8 +859,11 @@ export function countMux(env: Env, platform: Platform | 'none', outcome: MuxOutc
 
 /** One container attempt's stages. Every field is a number or a fixed word: no url, no ref. */
 export interface MuxStage {
-  /** `tracks` (ffmpeg from urls) or `page` (yt-dlp), from the attempt the Worker sent. */
-  route: 'tracks' | 'page'
+  /**
+   * `tracks` (ffmpeg from urls) or `page` (yt-dlp), from the attempt the Worker sent, or `file`, which no container
+   * saw: the Worker's own copy of a finished mp4 (copyFinished, 2026-12-31).
+   */
+  route: 'tracks' | 'page' | 'file'
   /** `ok` (bytes stored), `fail` (the container said no), `refused` (bytes not stored), `error` (no answer). */
   result: 'ok' | 'fail' | 'refused' | 'error'
   /** The container's x-mux-variant: `reuse`, `fallback`, `default`, `page`; `unknown` from an older image. */
@@ -870,8 +877,8 @@ export interface MuxStage {
   /** Seconds since the container process started (x-mux-uptime-s); -1 when unknown. Small = cold boot. */
   uptimeS: number
   /**
-   * A YOUTUBE PAGE ATTEMPT ONLY (2026-12-25): whether this was the dispatch's first try or the one after a
-   * bot-check refusal, and why it failed (`none` when it did not). Two closed vocabularies from
+   * A YOUTUBE PAGE ATTEMPT (2026-12-25) OR A FACEBOOK ONE (2026-12-31): whether this was the dispatch's first try or
+   * the one after a refusal, and why it failed (`none` when it did not). Two closed vocabularies from
    * src/muxpolicy.ts. Every other row leaves the columns empty.
    */
   yt?: { turn: MuxTurn; why: YtMuxWhy }
@@ -884,7 +891,7 @@ export interface MuxStage {
 
 /**
  * THE `stage_times` ROW. blobs: platform, 'stage_times', 'none', route, result, variant, and on a YouTube
- * page attempt turn, why.
+ * or Facebook page attempt turn, why.
  * doubles: 1, fetchMs, runMs, r2Ms, uptimeS, and lagMs where there is one. `fetchMs - runMs` is boot, queueing
  * and transfer.
  */

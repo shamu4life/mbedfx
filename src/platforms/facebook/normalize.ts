@@ -242,7 +242,7 @@ const FB_OG = (html: string, prop: string): string => {
 
 /** Meta's image CDNs. The og:image url reaches the renderer and can be fetched, so it is range-checked. */
 const FB_IMG_HOSTS = ['fbcdn.net', 'cdninstagram.com']
-function fbImage(url: string): boolean {
+export function fbImage(url: string): boolean {
   try {
     const u = new URL(url)
     if (u.protocol !== 'https:') return false
@@ -405,6 +405,113 @@ export function facebookPostCard(html: unknown, ref: PostRef, captionOnly = fals
     counts: {},
     sensitive: false,
   }
+}
+
+/** facebook.com's own spellings of a video: /reel/{id}, /watch/?v={id} and /{page}/videos/{slug}/{id}. */
+const FB_VIDEO_PATH = /^\/(?:reel\/\d|watch\/|[^/]+\/videos\/)/
+
+/**
+ * IS THIS LINK A VIDEO? Yes for a reel or watch link, and for any other link whose page gives a video's address
+ * in og:url, which is how a share code says what it points to.
+ *
+ * NOT og:type, the tag that looks made for this. Measured 2026-12-31: Facebook says `video.other` on an
+ * ordinary words-only post (/NASA/posts/1304655294363177) as well as on reels, so reading it would put a
+ * player on posts that have no video.
+ */
+export function fbNamesVideo(ref: PostRef, ogUrl = ''): boolean {
+  if (ref.p !== 'fb') return false
+  if (ref.kind === 'reel' || ref.kind === 'watch') return true
+  return fbOwnsUrl(ogUrl) && FB_VIDEO_PATH.test(new URL(ogUrl).pathname)
+}
+
+/** container/server.py's MAX_SECONDS, which only its yt-dlp route enforces. See facebookVideoFile. */
+const FB_FILE_MAX_SECONDS = 1500
+
+/**
+ * THE FINISHED FILE, NAMED ON THE VIDEO'S OWN PAGE. yt-dlp needs a page of its own for the same address, and for some
+ * reels Facebook takes 7 to 9 s to give it one (3 of 5 stills, 2026-12-31, from the container and from a residential
+ * line alike) while this page answers in under a second. It is the file yt-dlp picks (the same byte count both ways),
+ * H.264 and AAC with the index at the front.
+ *
+ * MATCHED ON THE ID WRITTEN AFTER THE ADDRESS, never on position: a reel's page can list five other people's reels.
+ * No match is no file, and yt-dlp does the work as before. It stays behind this one as the second attempt too
+ * (ensureMuxed), so an address that has expired costs a moment and not the video.
+ *
+ * AND ONLY WITH A KNOWN LENGTH, because the copy goes nowhere near yt-dlp's `duration<?1500 & !is_live`. A broadcast
+ * that has not ended has no length. A /reel/ page writes it beside the id. A /watch/ page, which a share code can still
+ * lead to (fetchFacebookPage), puts other fields between them, so there it comes from the DASH manifest in the same
+ * object as the address, when that has one (2 of 3 pages).
+ */
+function facebookVideoFile(html: string, id: string): { file?: string; duration?: number } {
+  if (!/^\d+$/.test(id)) return {}
+  const value = String.raw`(null|"(?:[^"\\]|\\.){1,4000}")`
+  const found = html.match(new RegExp(`"browser_native_sd_url":${value},"browser_native_hd_url":${value},"id":"${id}"`))
+  const beside = Number(html.match(new RegExp(`"id":"${id}","playable_duration_in_ms":(\\d+)`))?.[1]) / 1000
+  const duration = beside > 0 ? beside : manifestSeconds(html, found?.index)
+  if (!(duration > 0)) return {}
+  if (!found || duration > FB_FILE_MAX_SECONDS) return { duration }
+  try {
+    const file = JSON.parse(found[2]) ?? JSON.parse(found[1])
+    return typeof file === 'string' && fbImage(file) ? { duration, file } : { duration }
+  } catch {
+    return { duration }
+  }
+}
+
+/** The length in the DASH manifest that shares an object with the address at `at`, or 0. Never one from another video. */
+function manifestSeconds(html: string, at = -1): number {
+  const start = at < 0 ? -1 : html.lastIndexOf('"videoDeliveryLegacyFields":{', at)
+  const own = start < 0 ? '' : html.slice(start, at)
+  if (own.includes('"browser_native_hd_url"')) return 0
+  const m = own.match(/mediaPresentationDuration=\\"PT(?:(\d+)H)?(?:(\d+)M)?(?:([\d.]+)S)?\\"/)
+  return m ? Number(m[1] ?? 0) * 3600 + Number(m[2] ?? 0) * 60 + Number(m[3] ?? 0) : 0
+}
+
+/**
+ * A VIDEO'S CARD FROM ITS PAGE, for when yt-dlp has not answered. facebookPostCard reads the same page as a
+ * photo post, and that is how a reel whose details took longer than META_TIMEOUT_MS was drawn as its own
+ * cover, cached as finished, and never had a video made at all (reported 2026-12-31, reproduced that day on one
+ * of four new reels). Here the picture is the poster and the entry is the one normalizeFacebook builds,
+ * so the mux key (`mux/{ref}/0`) and everything after it are the same whichever source answered first.
+ *
+ * It is also what vouches for a video before yt-dlp does (worker.ts, the fb arm). A made-up reel id answers
+ * with a 500 KB page that carries no og tags, so it gets null here and no download.
+ *
+ * `asked` is the ref whose page this is, when that is not the card's own: a share code's resolved permalink.
+ *
+ * THE BYLINE is the last segment of the packed title ("19K views · 92 reactions | caption | creator"), which
+ * fbAuthor deliberately does not read, because on a photo post the first segment is the name. It goes through
+ * usableUploader like yt-dlp's own, so an odd one leaves the platform byline.
+ */
+export function facebookVideoCard(html: unknown, ref: PostRef, asked: PostRef = ref): Post | null {
+  if (ref.p !== 'fb' || typeof html !== 'string' || !html) return null
+  const title = FB_OG(html, 'title')
+  const poster = FB_OG(html, 'image')
+  const ogUrl = FB_OG(html, 'url')
+  if (!title || !fbImage(poster) || !fbNamesVideo(asked, ogUrl)) return null
+  const parts = title.split(' | ')
+  const last = parts.length > 1 ? parts[parts.length - 1].trim().replace(/ on Reels$/, '') : ''
+  const uploader = last === 'Facebook' ? undefined : usableUploader(last)
+  const owner = fbOwnsUrl(ogUrl) ? new URL(ogUrl).pathname.match(/^\/([A-Za-z0-9.]+)\/videos\//)?.[1] : undefined
+  // "213K views | National Geographic on Reels" has no caption in it, and normalizeFacebook would print it as one.
+  const countsOnly = parts.length === 2 && !!uploader && /^[\d.,]+[KMB]? (?:views|reactions|comments|shares)\b/i.test(title)
+  // A share code is not a video id. Its page's own address has it.
+  const id = asked.p === 'fb' && (asked.kind === 'reel' || asked.kind === 'watch') ? asked.id
+    : ogUrl.match(/(?:\/reel\/|[?&]v=|\/videos\/(?:[^/?]+\/)?)(\d+)/)?.[1] ?? ''
+  const { file, duration } = facebookVideoFile(html, id)
+  const card = normalizeFacebook({
+    title: countsOnly ? '' : title, poster, uploader, description: FB_OG(html, 'description'), duration,
+    ...(owner ? { uploaderUrl: `https://www.facebook.com/${owner}` } : {}),
+  }, ref)
+  return card && file ? { ...card, media: card.media.map(m => ({ ...m, remux: { ...m.remux, file } })) } : card
+}
+
+/** The same correction for a card the embed plugin drew: its picture is the poster of a video being made. */
+export function asFacebookVideo(card: Post, ref: PostRef): Post | null {
+  const poster = card.media.find(m => m.kind === 'image')?.url
+  if (ref.p !== 'fb' || !poster) return null
+  const page = fbPageUrl(ref)
+  return { ...card, media: [{ kind: 'video', url: page, w: 0, h: 0, remux: { page }, poster }] }
 }
 
 /**

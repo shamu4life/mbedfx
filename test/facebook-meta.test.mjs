@@ -19,6 +19,11 @@ import { cacheUrl, postCacheKey, serializePost } from '../src/cache.ts'
  * is the orchestration half.
  */
 
+// A WATCH LINK ASKS FACEBOOK FOR ITS PAGE beside the container since 2026-12-31. Here that page is always empty,
+// so everything below is about the container, and nothing in this file reaches the network.
+// facebook-slow-video.test.mjs has the page.
+globalThis.fetch = async () => new Response('')
+
 const ctx = { waitUntil() {} }
 const fakeCache = () => {
   const m = new Map()
