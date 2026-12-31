@@ -437,8 +437,8 @@ const FB_FILE_MAX_SECONDS = 1500
  * No match is no file, and yt-dlp does the work as before. It stays behind this one as the second attempt too
  * (ensureMuxed), so an address that has expired costs a moment and not the video.
  *
- * AND ONLY WITH A KNOWN LENGTH, because the route this takes in the container checks none: an hour-long video would be
- * downloaded up to the size ceiling and thrown away. A broadcast that has not ended has no length.
+ * AND ONLY WITH A KNOWN LENGTH, because the copy goes nowhere near yt-dlp's `duration<?1500 & !is_live`. A broadcast
+ * that has not ended has no length.
  */
 function facebookVideoFile(html: string, id: string): { file?: string; duration?: number } {
   if (!/^\d+$/.test(id)) return {}
@@ -492,7 +492,7 @@ export function facebookVideoCard(html: unknown, ref: PostRef, asked: PostRef = 
     title: countsOnly ? '' : title, poster, uploader, description: FB_OG(html, 'description'), duration,
     ...(owner ? { uploaderUrl: `https://www.facebook.com/${owner}` } : {}),
   }, ref)
-  return card && file ? { ...card, media: card.media.map(m => ({ ...m, remux: { ...m.remux, video: file } })) } : card
+  return card && file ? { ...card, media: card.media.map(m => ({ ...m, remux: { ...m.remux, file } })) } : card
 }
 
 /** The same correction for a card the embed plugin drew: its picture is the poster of a video being made. */

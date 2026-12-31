@@ -389,7 +389,7 @@ function startMuxEarly(ref: PostRef, env: Env, ctx: ExecutionContext, file?: str
   // (A YouTube page mux runs in the alarm from the start and needs only the second line.)
   ctx.waitUntil(scheduleMux(env, key, refKey(ref), pre.source))
   // `file` is for this try only. The alarm may run twenty minutes from now, when the address can be stale (scheduleMux).
-  const source = file ? { ...pre.source, video: file } : pre.source
+  const source = file ? { ...pre.source, file } : pre.source
   ctx.waitUntil(muxOnce(env, key, source, refKey(ref), jarPlatform(ref)).catch(() => null))
 }
 
@@ -1599,7 +1599,7 @@ export async function liveFetchPost(
           if (report?.onNotGone) {
             const seen = asked.then(html => {
               const card = facebookVideoCard(html, ref)
-              if (card) report.onNotGone?.(card.media[0]?.remux?.video)
+              if (card) report.onNotGone?.(card.media[0]?.remux?.file)
             })
             ctx?.waitUntil(seen.catch(() => undefined))
           }
@@ -2958,6 +2958,36 @@ export function logDetail(body: string): string {
   }
 }
 
+/** container/server.py's MAX_BYTES, for the one kind of video that never goes there. */
+const FILE_MAX_BYTES = 393_216_000
+/** A copy that takes this long has lost the reader, and yt-dlp still has to have its turn inside the same waitUntil. */
+const FILE_COPY_MS = 15_000
+
+/**
+ * COPY A FINISHED MP4 INTO R2, with no container at all. True when it is stored.
+ *
+ * NOT THE CONTAINER'S `{video}` ROUTE, which looks made for it. That one hands ffmpeg `-http_persistent 0`, an option of
+ * its HLS reader, and a plain mp4 input fails on it at once ("Option not found"): 8 of 8 on a Preview,
+ * 2026-12-31. The file needs no remuxing anyway, and this way nothing has to wake up first.
+ *
+ * THE BYTES ARE CHECKED FOR WHAT THEY SAY THEY ARE, because Meta answers 200 with pages. A redirect is not followed:
+ * the address was checked against Meta's CDN and the next one was not.
+ */
+async function copyFinished(cache: R2Bucket, key: string, file: string, env: Env): Promise<boolean> {
+  try {
+    const res = await fetch(file, { redirect: 'manual', signal: AbortSignal.timeout(FILE_COPY_MS) })
+    const length = Number(res.headers.get('content-length'))
+    if (res.status === 200 && res.body && /^video\/mp4\b/i.test(res.headers.get('content-type') ?? '') && length > 0 && length <= FILE_MAX_BYTES) {
+      return await putMuxed(cache, key, res, env)
+    }
+    void res.body?.cancel()
+    console.error('finished file not copied', key, res.status, res.headers.get('content-type'), length)
+  } catch (e) {
+    console.error('finished file not copied', key, e instanceof Error ? e.name : 'error')
+  }
+  return false
+}
+
 async function ensureMuxed(
   env: Env, key: string, from: Media['remux'], slotKey: string, platform: CredentialPlatform | null,
   report: MuxReport = {},
@@ -2973,6 +3003,17 @@ async function ensureMuxed(
    */
   const startedAt = Date.now()
   const site = muxPlatformOf(slotKey)
+  if (from.file) {
+    const copied = await copyFinished(cache, key, from.file, env)
+    const stored = copied ? await cache.head(key) : null
+    countStage(env, site, {
+      route: 'file', result: stored ? 'ok' : 'fail', variant: 'default', fetchMs: Date.now() - startedAt, runMs: -1, r2Ms: 0, uptimeS: -1,
+    })
+    if (stored) {
+      countMux(env, site, 'mux_ok', Date.now() - startedAt)
+      return stored
+    }
+  }
   const headers: Record<string, string> = { 'content-type': 'application/json' }
   if (env.RESOLVER_SECRET) headers['x-resolver-secret'] = env.RESOLVER_SECRET
   /**

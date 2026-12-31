@@ -859,8 +859,11 @@ export function countMux(env: Env, platform: Platform | 'none', outcome: MuxOutc
 
 /** One container attempt's stages. Every field is a number or a fixed word: no url, no ref. */
 export interface MuxStage {
-  /** `tracks` (ffmpeg from urls) or `page` (yt-dlp), from the attempt the Worker sent. */
-  route: 'tracks' | 'page'
+  /**
+   * `tracks` (ffmpeg from urls) or `page` (yt-dlp), from the attempt the Worker sent, or `file`, which no container
+   * saw: the Worker's own copy of a finished mp4 (copyFinished, 2026-12-31).
+   */
+  route: 'tracks' | 'page' | 'file'
   /** `ok` (bytes stored), `fail` (the container said no), `refused` (bytes not stored), `error` (no answer). */
   result: 'ok' | 'fail' | 'refused' | 'error'
   /** The container's x-mux-variant: `reuse`, `fallback`, `default`, `page`; `unknown` from an older image. */

@@ -376,7 +376,11 @@ export type Media = {
    * when the MEDIA_RESOLVER binding is unset, so a deploy without the container renders the cover
    * rather than a dead player — the same behavior the DASH/HLS platforms had before playback existed.
    */
-  remux?: { video?: string; audio?: string; page?: string }
+  /**
+   * `file` IS A FINISHED MP4 that needs no container: the Worker copies it into R2 (copyFinished, worker.ts), and
+   * whatever stands beside it is the fallback. Only a Facebook page gives one (since 2026-12-31).
+   */
+  remux?: { video?: string; audio?: string; page?: string; file?: string }
   /**
    * "THERE IS NO FINISHED FILE BEHIND THIS `remux` — IT IS STILL BEING BROADCAST, OR HAS NOT STARTED."
    *
