@@ -247,6 +247,20 @@ Workers Builds does all of this on Cloudflare's side, with no Docker, registry l
 step on your machine. Run `wrangler deploy` on your own machine and the image builds there, which
 needs a running Docker-compatible CLI.
 
+Every other branch gets a Preview with a container application of its own, named
+`mbedfx_{branch}_MediaResolver`. Deleting the branch deletes the Preview, but
+[Cloudflare can keep the application](https://developers.cloudflare.com/workers/previews/resources/#container-application-cleanup).
+So mbedfx.app's deploy command in Workers Builds ends with a cleanup:
+
+```bash
+npx wrangler deploy -c wrangler.production.jsonc && (node scripts/clean-previews.mjs --worker mbedfx --repo https://github.com/shamu4life/mbedfx || true)
+```
+
+It deletes the applications whose branch is no longer on GitHub and skips any that aren't idle. The
+build log has a `clean-previews:` line for each one it looked at. If the cleanup fails, the deploy
+still counts, and the next one tries again. On your own machine the script only prints what it would
+delete. In a fork, put in your own Worker and repository, and keep the `-c` you already deploy with.
+
 If a change here didn't take effect, check the build log for `Building image` and
 `Modified application`. If neither line is there, the image never shipped.
 

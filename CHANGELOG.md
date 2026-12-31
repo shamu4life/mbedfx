@@ -161,6 +161,11 @@ the change YouTube videos stop playing. Nobody else has anything to do.
 
 ### Changed
 
+- **Deleted branches no longer leave container applications behind on mbedfx.app's account.** Cloudflare
+  gives every branch's Preview its own container application and keeps it after the branch is gone.
+  `scripts/clean-previews.mjs` now runs after each deploy and deletes the ones whose branch no longer
+  exists on GitHub, unless something is running in them. If you deploy a fork through Workers Builds
+  with Previews, `container/README.md` has the command to add.
 - **mbedfx.app's containers have a second CPU.** YouTube videos made at the same time in one container
   shared a single one. With two at once, the JavaScript puzzle YouTube sets for each video now takes about
   2 seconds where it took 5, and with three about 3 where it took 7. One video alone is no faster. It
