@@ -206,6 +206,17 @@ test('A WATCH PAGE KEEPS THE LENGTH IN THE MANIFEST BESIDE THE ADDRESS, and anot
   assert.equal(media(keyless, '222').duration, undefined, 'nor when the object goes by another name')
 })
 
+test('A WATCH LINK READS THE /reel/ PAGE, because a /watch/ page can take seven seconds, and yt-dlp still gets /watch/', async () => {
+  const id = '900000000000077'
+  PAGES.set(id, REEL)
+  const w = world({ meta: async () => { await wait(300); return Response.json(META) } })
+  const html = await (await handle(req(`/watch/?v=${id}`), w.env, w.ctx, w.d)).text()
+  await w.settled()
+  assert.deepEqual(asked.filter(u => u.includes(id)), [`https://www.facebook.com/reel/${id}`])
+  assert.equal(w.seen.bodies[0].page, `https://www.facebook.com/watch/?v=${id}`)
+  assert.match(html, new RegExp(`facebook\\.com/watch/\\?v=${id}`), 'and so does the reader')
+})
+
 test('A FILE WITH NO KNOWN LENGTH, OR TOO LONG A ONE, IS LEFT TO yt-dlp, whose route has the ceiling', () => {
   assert.equal(fileOf(page(listed('222', { ms: 0 })), reel('222')), undefined)
   assert.equal(fileOf(page(listed('222', { ms: 1501000 })), reel('222')), undefined)

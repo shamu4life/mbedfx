@@ -93,8 +93,14 @@ export async function fetchFacebookPageUrl(url: string): Promise<string | null> 
   }
 }
 
+/**
+ * A WATCH LINK'S PAGE IS ASKED FOR AT ITS /reel/ ADDRESS. One /watch/ page took 5.1, 5.6 and 7.0 s to answer, which
+ * put its card past Discord's 10 s, and its /reel/ page took 0.5 s. Measured 2026-12-31 from a residential line over
+ * fifteen ids, full-length page videos and made-up ids among them: /reel/ gave a card wherever /watch/ did, and once
+ * named the file when /watch/ had not. fbPageUrl keeps the /watch/ spelling, for yt-dlp and for the reader's link.
+ */
 export function fetchFacebookPage(ref: Extract<PostRef, { p: 'fb' }>): Promise<string | null> {
-  return fetchFacebookPageUrl(fbPageUrl(ref))
+  return fetchFacebookPageUrl(fbPageUrl(ref.kind === 'watch' ? { ...ref, kind: 'reel' } : ref))
 }
 
 /** container/server.py's MAX_BYTES, for the one kind of video that never goes there. */

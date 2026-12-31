@@ -438,8 +438,9 @@ const FB_FILE_MAX_SECONDS = 1500
  * (ensureMuxed), so an address that has expired costs a moment and not the video.
  *
  * AND ONLY WITH A KNOWN LENGTH, because the copy goes nowhere near yt-dlp's `duration<?1500 & !is_live`. A broadcast
- * that has not ended has no length. A /reel/ page writes it beside the id. A /watch/ page puts other fields between
- * them, so there it comes from the DASH manifest in the same object as the address, when that has one (2 of 3 pages).
+ * that has not ended has no length. A /reel/ page writes it beside the id. A /watch/ page, which a share code can still
+ * lead to (fetchFacebookPage), puts other fields between them, so there it comes from the DASH manifest in the same
+ * object as the address, when that has one (2 of 3 pages).
  */
 function facebookVideoFile(html: string, id: string): { file?: string; duration?: number } {
   if (!/^\d+$/.test(id)) return {}
