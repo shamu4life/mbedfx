@@ -21,9 +21,10 @@ import { askTwice } from '../../fetchretry.ts'
  * and the real page are distinguished only by what is in them, which is why the caller's assertion is
  * facebookPostCard returning non-null rather than any check on this response.
  *
- * FALLBACK-ONLY. worker.ts reaches this solely after the container's yt-dlp has already declined the
- * url — i.e. the post is not a video — so the video path never pays for it, and a post that is not
- * renderable either way costs exactly one extra request on an already-failing path.
+ * A FALLBACK FOR PHOTO, POST AND GROUP LINKS: worker.ts asks for their page only after the container's yt-dlp has
+ * declined the url, so a post that is not renderable either way costs one extra request on an already-failing
+ * path. A REEL, WATCH OR SHARE LINK ASKS AT ONCE, beside yt-dlp, since 2026-12-31 (the fb arm of
+ * liveFetchPost), and only when no stored record answers.
  *
  * REDIRECTS ARE FOLLOWED because the whole point is the share link: /share/{code}/ 302s to the real
  * /{page}/posts/{id}/, and the code is opaque until it does. `redirect: 'follow'` is the default and is

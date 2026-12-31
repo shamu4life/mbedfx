@@ -1584,13 +1584,14 @@ export async function liveFetchPost(
        * describes a video is the proof prewarmable() asks for before a download may start: the same bargain
        * YouTube makes with oEmbed. Not for a photo, post or group link, whose page seldom names a video.
        *
-       * AND A SLOW EXTRACT NO LONGER MAKES IT A PHOTO. `late` below is that half: see facebookVideoCard.
+       * AND A SLOW OR REFUSED EXTRACT NO LONGER MAKES IT A PHOTO. `fromPage` below is that half: see facebookVideoCard.
        *
        * ASKED ONLY WHEN THERE IS NO STORED RECORD, so a video somebody already pasted costs Facebook no request.
        */
       let asked: Promise<string | null> | undefined
+      const maybeVideo = ref.kind === 'reel' || ref.kind === 'watch' || ref.kind === 'share'
       const mreport: MetaReport = {
-        onMiss: ref.kind === 'reel' || ref.kind === 'watch' || ref.kind === 'share' ? () => {
+        onMiss: maybeVideo ? () => {
           asked = fetchFacebookPage(ref)
           if (report?.onNotGone) {
             const seen = asked.then(html => { if (facebookVideoCard(html, ref)) report.onNotGone?.() })
@@ -1598,19 +1599,29 @@ export async function liveFetchPost(
           }
         } : undefined,
       }
-      const meta = await cachedFacebookMeta(ref, env, ctx, undefined, mreport)
+      // `metaBudgetMs` counts here for these three only, and never above META_TIMEOUT_MS: they have the page to fall
+      // back on. For the other kinds the argument above still holds.
+      const meta = await cachedFacebookMeta(ref, env, ctx,
+        maybeVideo ? Math.min(META_TIMEOUT_MS, metaBudgetMs ?? FB_HEAD_META_MS) : undefined, mreport)
       if (!meta) {
         /**
-         * THE EXTRACT IS STILL RUNNING, and its answer reaches R2 a moment later. So a card that turns out to be a
-         * video's is `incomplete`: never cached, and whole on the next request, which on a paste is the activity
-         * document a second away. ONLY ON A TIMEOUT. An extract that said no is a real answer, and the picture
-         * is then all there is.
+         * NO DETAILS, BUT ITS PAGE SAYS IT IS A VIDEO, so it is drawn as one and the download decides the rest: a
+         * player if the bytes arrive, the still if they do not.
+         *
+         * A TIMEOUT: the extract is still running and its answer reaches R2 a moment later. The card is
+         * `incomplete`, never cached, and whole on the next request.
+         *
+         * A REFUSAL IS NOT PROOF OF A PHOTO EITHER. On 2026-12-31 production's container refused a public reel in 2.2 s
+         * that a Preview's extracted and played three minutes later. The Post is cached like any other, so a reel
+         * that is refused for good costs one extract per POST_TTL, and muxFailKey stops its downloads.
+         *
+         * NOT WITHOUT A CONTAINER: nothing could make the video, and the picture is then the whole card.
          */
-        const late = (video: () => Post | null): Post | null => {
-          const card = mreport.timedOut ? video() : null
+        const fromPage = (video: () => Post | null): Post | null => {
+          const card = env.MEDIA_RESOLVER && env.MEDIA_CACHE ? video() : null
           if (card) {
-            count(env, 'fb', 'page_video', client)
-            if (report) report.incomplete = true
+            count(env, 'fb', 'page_video', client, mreport.timedOut ? 0 : 1)
+            if (report && mreport.timedOut) report.incomplete = true
           }
           return card
         }
@@ -1634,7 +1645,7 @@ export async function liveFetchPost(
          * lands on exactly the generic failure card this arm already produced.
          */
         const page = await (asked ?? fetchFacebookPage(ref))
-        const video = late(() => facebookVideoCard(page, ref))
+        const video = fromPage(() => facebookVideoCard(page, ref))
         if (video) return video
         const card = facebookPostCard(page, ref)
         if (card) {
@@ -1659,7 +1670,7 @@ export async function liveFetchPost(
         if (ref.kind !== 'share') {
           const viaPlugin = facebookPluginCard(await fetchFacebookPageUrl(fbPluginUrl(fbPageUrl(ref))), ref)
           if (viaPlugin) {
-            const slow = late(() => fbNamesVideo(ref) ? asFacebookVideo(viaPlugin, ref) : null)
+            const slow = fromPage(() => fbNamesVideo(ref) ? asFacebookVideo(viaPlugin, ref) : null)
             if (slow) return slow
             count(env, 'fb', 'plugin_recovered', client)
             return viaPlugin
@@ -1729,7 +1740,7 @@ export async function liveFetchPost(
           const resolved = loc ? route(new URL(stripMetaTracking(loc), 'https://www.facebook.com')) : null
           if (resolved?.kind === 'post' && resolved.ref.p === 'fb') {
             const viaPermalink = await fetchFacebookPageUrl(fbPageUrl(resolved.ref))
-            const slow = late(() => facebookVideoCard(viaPermalink, ref, resolved.ref))
+            const slow = fromPage(() => facebookVideoCard(viaPermalink, ref, resolved.ref))
             if (slow) return slow
             const recovered = facebookPostCard(viaPermalink, ref)
             if (recovered) {
@@ -1741,7 +1752,7 @@ export async function liveFetchPost(
             const sharePlugin = facebookPluginCard(
               await fetchFacebookPageUrl(fbPluginUrl(fbPageUrl(resolved.ref))), ref)
             if (sharePlugin) {
-              const slowShare = late(() => fbNamesVideo(resolved.ref) ? asFacebookVideo(sharePlugin, ref) : null)
+              const slowShare = fromPage(() => fbNamesVideo(resolved.ref) ? asFacebookVideo(sharePlugin, ref) : null)
               if (slowShare) return slowShare
               count(env, 'fb', 'plugin_recovered', client)
               return sharePlugin
@@ -4033,6 +4044,20 @@ function prewarmable(ref: PostRef): { index: number; source: NonNullable<Media['
  * that has to move, and that is a separate measurement about Discord's tolerance that nobody has taken.
  */
 const META_TIMEOUT_MS = HTML_DEADLINE_MS - MUX_WAIT_FLOOR_MS
+
+/**
+ * HOW LONG A FACEBOOK VIDEO'S DETAILS ARE WAITED FOR, in the head and in the document Discord draws from. Both are
+ * shorter than META_TIMEOUT_MS because running out no longer costs the card: the video's page has everything
+ * but the date and the size (facebookVideoCard).
+ *
+ * THE TWO ARE ONE BUDGET. A head that timed out is not cached, so the document asks again, and Discord gives the
+ * whole card about 10 s from the head. With 4700 in both, the first paste in a new Preview (2026-12-31, a container
+ * that had never run) took 5.3 s for the head and 6.4 s for the document, and 11.7 s is a message with no card
+ * at all. Now the worst case is 4000 plus the mux floor, then 2500 plus MUX_WAIT_BOT_MS: about 8.5 s, and the document
+ * stays inside the 5.14 s one request gets (YT_MUX_BOT_MS).
+ */
+export const FB_HEAD_META_MS = 4000
+export const FB_DOC_META_MS = 2500
 
 /**
  * THE SAME CALL, ON A SURFACE THAT IS NOT A CRAWLER — and the bug is that there was only one number.
@@ -6973,7 +6998,9 @@ async function renderPostRoute(
     // fetch cannot land inside the head (0 of 139 inside 1500 ms), and Discord draws this card from the
     // activity document anyway. Measured on a stubbed harness: heads of 5.0 s fell to 3.0-4.6 s.
     settleMux(media, env, ctx,
-      link.linked || (media.ref.p === 'yt' && Array.isArray(media.media) && media.media.some(m => m?.remux?.page && promisable(m, env)))
+      // A FACEBOOK VIDEO STILL WAITING FOR ITS DETAILS TAKES IT AS WELL: this head is late already, and the document
+      // Discord draws from is asked for next (FB_HEAD_META_MS).
+      link.linked || (incomplete && ref.p === 'fb') || (media.ref.p === 'yt' && Array.isArray(media.media) && media.media.some(m => m?.remux?.page && promisable(m, env)))
         ? MUX_WAIT_FLOOR_MS
         : Math.max(MUX_WAIT_FLOOR_MS, Math.min(MUX_WAIT_BOT_MS, HTML_DEADLINE_MS - (Date.now() - started))),
       client, 'wait', link.linked ? post.ref.p : undefined),
@@ -7844,7 +7871,7 @@ async function serve(req: Request, env: Env, ctx: ExecutionContext, d: Deps): Pr
       // Taken before the post is loaded, so a composed Reddit card's budgets below are a deadline on the
       // whole document: a cold Reddit fetch here shrinks them instead of stacking on them.
       const armStarted = Date.now()
-      const { post, cached } = await getPost(r.ref, d, env, client, ctx, origin)
+      const { post, cached } = await getPost(r.ref, d, env, client, ctx, origin, r.ref.p === 'fb' ? FB_DOC_META_MS : undefined)
       // Counted before the null check, like media: this measures whether the request cost an
       // upstream fetch, not whether it succeeded. Keying it on success would hide the very
       // amplification the counter exists to expose.
