@@ -407,6 +407,65 @@ export function facebookPostCard(html: unknown, ref: PostRef, captionOnly = fals
   }
 }
 
+/** facebook.com's own spellings of a video: /reel/{id}, /watch/?v={id} and /{page}/videos/{slug}/{id}. */
+const FB_VIDEO_PATH = /^\/(?:reel\/\d|watch\/|[^/]+\/videos\/)/
+
+/**
+ * IS THIS LINK A VIDEO? Yes for a reel or watch link, and for any other link whose page gives a video's address
+ * in og:url, which is how a share code says what it points to.
+ *
+ * NOT og:type, the tag that looks made for this. Measured 2026-12-31: Facebook says `video.other` on an
+ * ordinary words-only post (/NASA/posts/1304655294363177) as well as on reels, so reading it would put a
+ * player on posts that have no video.
+ */
+export function fbNamesVideo(ref: PostRef, ogUrl = ''): boolean {
+  if (ref.p !== 'fb') return false
+  if (ref.kind === 'reel' || ref.kind === 'watch') return true
+  return fbOwnsUrl(ogUrl) && FB_VIDEO_PATH.test(new URL(ogUrl).pathname)
+}
+
+/**
+ * A VIDEO'S CARD FROM ITS PAGE, for when yt-dlp has not answered. facebookPostCard reads the same page as a
+ * photo post, and that is how a reel whose details took longer than META_TIMEOUT_MS was drawn as its own
+ * cover, cached as finished, and never had a video made at all (reported 2026-12-31, reproduced that day on one
+ * of four new reels). Here the picture is the poster and the entry is the one normalizeFacebook builds,
+ * so the mux key (`mux/{ref}/0`) and everything after it are the same whichever source answered first.
+ *
+ * It is also what vouches for a video before yt-dlp does (worker.ts, the fb arm). A made-up reel id answers
+ * with a 500 KB page that carries no og tags, so it gets null here and no download.
+ *
+ * `asked` is the ref whose page this is, when that is not the card's own: a share code's resolved permalink.
+ *
+ * THE BYLINE is the last segment of the packed title ("19K views · 92 reactions | caption | creator"), which
+ * fbAuthor deliberately does not read, because on a photo post the first segment is the name. It goes through
+ * usableUploader like yt-dlp's own, so an odd one leaves the platform byline.
+ */
+export function facebookVideoCard(html: unknown, ref: PostRef, asked: PostRef = ref): Post | null {
+  if (ref.p !== 'fb' || typeof html !== 'string' || !html) return null
+  const title = FB_OG(html, 'title')
+  const poster = FB_OG(html, 'image')
+  const ogUrl = FB_OG(html, 'url')
+  if (!title || !fbImage(poster) || !fbNamesVideo(asked, ogUrl)) return null
+  const parts = title.split(' | ')
+  const last = parts.length > 1 ? parts[parts.length - 1].trim().replace(/ on Reels$/, '') : ''
+  const uploader = last === 'Facebook' ? undefined : usableUploader(last)
+  const owner = fbOwnsUrl(ogUrl) ? new URL(ogUrl).pathname.match(/^\/([A-Za-z0-9.]+)\/videos\//)?.[1] : undefined
+  // "213K views | National Geographic on Reels" has no caption in it, and normalizeFacebook would print it as one.
+  const countsOnly = parts.length === 2 && !!uploader && /^[\d.,]+[KMB]? (?:views|reactions|comments|shares)\b/i.test(title)
+  return normalizeFacebook({
+    title: countsOnly ? '' : title, poster, uploader, description: FB_OG(html, 'description'),
+    ...(owner ? { uploaderUrl: `https://www.facebook.com/${owner}` } : {}),
+  }, ref)
+}
+
+/** The same correction for a card the embed plugin drew: its picture is the poster of a video being made. */
+export function asFacebookVideo(card: Post, ref: PostRef): Post | null {
+  const poster = card.media.find(m => m.kind === 'image')?.url
+  if (ref.p !== 'fb' || !poster) return null
+  const page = fbPageUrl(ref)
+  return { ...card, media: [{ kind: 'video', url: page, w: 0, h: 0, remux: { page }, poster }] }
+}
+
 /**
  * THE SAME PAGE, READ FOR ITS WORDS — a post that has a byline and a caption but no picture.
  *

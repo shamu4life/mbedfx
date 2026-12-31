@@ -1,0 +1,189 @@
+import { test } from 'node:test'
+import assert from 'node:assert/strict'
+import { readFileSync } from 'node:fs'
+import { handle, liveFetchPost } from '../src/worker.ts'
+import {
+  asFacebookVideo, facebookPluginCard, facebookPostCard, facebookVideoCard, fbNamesVideo,
+} from '../src/platforms/facebook/normalize.ts'
+
+/**
+ * A FACEBOOK VIDEO WHOSE DETAILS ARE SLOW.
+ *
+ * THE REPORT (2026-12-31): a reel pasted in Discord was drawn as a picture. Its yt-dlp extract had taken longer
+ * than META_TIMEOUT_MS, and the fall-through written for photo posts read the reel's page, found a cover picture
+ * and drew a photo post. That card carried no video entry, so none was ever made, and it was cached as finished.
+ * One of four new reels did it the same day.
+ *
+ * TWO RULES CAME OUT OF IT, and both are here. A timeout on a link that is a video is a video still being made,
+ * with the picture as its poster. And the page, which answers in under a second, starts the download without
+ * waiting for the extract, but only once it has said there is a video.
+ *
+ * Every route test uses its own id: the in-flight maps are module-level.
+ */
+const load = n => readFileSync(new URL(`./fixtures/${n}`, import.meta.url), 'utf8')
+const REEL = load('facebook-reel-page.html')
+const COUNTS_ONLY = load('facebook-reel-page-counts-only.html')
+const POST = load('facebook-post-page.html')
+/** What a made-up reel id answers: a big page with no og tags (503,234 bytes measured 2026-12-31). */
+const NO_SUCH_REEL = '<!DOCTYPE html><html><head><title>Facebook</title></head><body></body></html>'
+const reel = id => ({ p: 'fb', kind: 'reel', id })
+
+test('A REEL PAGE GIVES A VIDEO WITH THE PICTURE AS ITS POSTER, under the key yt-dlp\'s own card uses', () => {
+  const card = facebookVideoCard(REEL, reel('1259404112175928'))
+  assert.equal(card.media.length, 1, 'one entry, so the mux key is mux/{ref}/0 whoever answered first')
+  const [m] = card.media
+  assert.equal(m.kind, 'video')
+  assert.deepEqual(m.remux, { page: 'https://www.facebook.com/reel/1259404112175928' })
+  assert.match(m.poster, /^https:\/\/scontent\.xx\.fbcdn\.net\/v\/t15\.5256-10\//)
+  assert.equal(card.author.name, 'NTD Life', 'the creator is the LAST segment of the packed title, not the view count')
+  assert.equal(card.author.url, 'https://www.facebook.com/NTDLifeOfficial')
+  assert.match(card.text, /^NASA's SpaceX Crew-8 astronauts return to Earth/)
+})
+
+test('A TITLE THAT IS ONLY A VIEW COUNT AND A NAME IS NOT PRINTED AS A CAPTION', () => {
+  const card = facebookVideoCard(COUNTS_ONLY, { p: 'fb', kind: 'watch', id: '2057711248187094' })
+  assert.equal(card.author.name, 'National Geographic')
+  assert.equal(card.text, '')
+})
+
+test('og:type IS NOT EVIDENCE — Facebook says video.other on posts with no video', () => {
+  const page = POST.replace('</head>', '<meta property="og:type" content="video.other" /></head>')
+  const ref = { p: 'fb', kind: 'post', id: '1_2' }
+  assert.ok(facebookPostCard(page, ref), 'control: the page is a readable post')
+  assert.equal(facebookVideoCard(page, ref), null)
+  assert.equal(facebookVideoCard(page, { p: 'fb', kind: 'share', id: 'Fixture77X' }), null, 'nor behind a share code')
+})
+
+test('A SHARE CODE IS A VIDEO WHEN ITS PAGE GIVES A VIDEO ADDRESS, and only on facebook.com', () => {
+  const share = { p: 'fb', kind: 'share', id: 'Fixture78X' }
+  const card = facebookVideoCard(REEL, share)
+  assert.deepEqual(card.media[0].remux, { page: 'https://www.facebook.com/share/v/Fixture78X' }, 'the card keeps the ref it was asked for')
+  assert.equal(fbNamesVideo(share, 'https://www.facebook.com/reel/1/'), true)
+  assert.equal(fbNamesVideo(share, 'https://www.facebook.com/watch/?v=1'), true)
+  assert.equal(fbNamesVideo(share, 'https://www.facebook.com/NASA/posts/1/'), false)
+  assert.equal(fbNamesVideo(share, 'https://example.com/reel/1/'), false)
+  assert.equal(fbNamesVideo(share, 'not a url'), false)
+})
+
+test('A PAGE WITH NO POST ON IT VOUCHES FOR NOTHING, and a plugin card with no picture stays words', () => {
+  assert.equal(facebookVideoCard(NO_SUCH_REEL, reel('1')), null)
+  assert.equal(facebookVideoCard('', reel('1')), null)
+  assert.equal(facebookVideoCard(null, reel('1')), null)
+  const plugin = facebookPluginCard(load('facebook-plugin-post.html'), reel('1'))
+  assert.equal(asFacebookVideo({ ...plugin, media: [] }, reel('1')), null)
+  const video = asFacebookVideo({ ...plugin, media: [{ kind: 'image', url: 'https://scontent.xx.fbcdn.net/a.jpg', w: 1, h: 1 }] }, reel('1'))
+  assert.deepEqual(video.media.map(m => [m.kind, m.poster, m.remux.page]),
+    [['video', 'https://scontent.xx.fbcdn.net/a.jpg', 'https://www.facebook.com/reel/1']])
+})
+
+/* ---- the route, with the network and the container stubbed ---- */
+
+const DISCORD = 'Mozilla/5.0 (compatible; Discordbot/2.0; +https://discordapp.com)'
+const req = path => new Request(`https://mbedfx.app${path}`, { headers: { 'user-agent': DISCORD } })
+const wait = ms => new Promise(r => setTimeout(r, ms))
+const META = {
+  title: '19K views · 92 reactions | A caption | NTD Life', thumbnail: 'https://scontent.xx.fbcdn.net/t.jpg',
+  uploader: 'NTD Life', description: 'A caption', width: 576, height: 1024, duration: 20, timestamp: 1784218446,
+}
+
+/** One paste's world. `meta` and `mux` answer the container's two calls, and `pages` Facebook's, by url. */
+function world({ meta, mux = async () => new Response('MP4', { headers: { 'content-type': 'video/mp4', 'content-length': '3' } }) }) {
+  const store = new Map(), cached = new Map(), rows = [], t0 = Date.now(), seen = { meta: 0, mux: [] }
+  const env = {
+    AE: { writeDataPoint(d) { rows.push(d.blobs[1]) } },
+    ASSETS: { async fetch() { return new Response('a') } },
+    TRANSLATE_GOOGLE: 'off',
+    MEDIA_RESOLVER: { getByName: () => ({ async fetch(_u, init) {
+      if (JSON.parse(init.body).meta === true) { seen.meta++; return meta() }
+      seen.mux.push(Date.now() - t0)
+      return mux()
+    } }) },
+    MEDIA_CACHE: {
+      async head(k) { const v = store.get(k); return v ? { size: v.length } : null },
+      async get(k) {
+        const v = store.get(k)
+        return v ? { body: new Response(v).body, size: v.length, uploaded: new Date(), async json() { return JSON.parse(v) } } : null
+      },
+      async put(k, body) { store.set(k, typeof body === 'string' ? body : await new Response(body).text()) },
+    },
+  }
+  const d = {
+    cache: {
+      async match(k) { return cached.get(String(k?.url ?? k))?.clone() },
+      async put(k, v) { cached.set(String(k?.url ?? k), v.clone()) },
+    },
+    fetchPost: liveFetchPost,
+    resolveShortlink: async () => ({ kind: 'unresolved' }), resolveRedditShare: async () => null, resolveMetaShare: async () => null,
+  }
+  const kept = []
+  return { env, d, ctx: { waitUntil(p) { kept.push(p) } }, seen, rows, cached, store, settled: () => Promise.allSettled(kept) }
+}
+
+const PAGES = new Map()
+const asked = []
+globalThis.fetch = async input => {
+  const url = typeof input === 'string' ? input : input.url
+  asked.push(url)
+  for (const [id, body] of PAGES) if (url.includes(id) && !url.includes('/plugins/')) return new Response(body)
+  return new Response('')
+}
+const activityOf = html => new URL(html.match(/https:\/\/mbedfx\.app\/users\/[^"]+/)[0])
+const attachments = async (w, html) =>
+  (await (await handle(req(activityOf(html).pathname), w.env, w.ctx, w.d)).json()).media_attachments.map(a => a.type)
+
+test('A SLOW EXTRACT ON A REEL IS A VIDEO STILL BEING MADE — never a photo, never cached, whole a moment later', async () => {
+  const id = '900000000000001'
+  PAGES.set(id, REEL)
+  const w = world({ meta: async () => { await wait(5200); return Response.json(META) } })
+  const html = await (await handle(req(`/reel/${id}`), w.env, w.ctx, w.d)).text()
+
+  assert.ok(w.seen.mux.length === 1 && w.seen.mux[0] < 1000,
+    `the download starts from the page, not after the extract: ${w.seen.mux}`)
+  assert.ok(w.rows.includes('page_video') && !w.rows.includes('fullpage_recovered'), JSON.stringify(w.rows))
+  assert.equal(w.cached.size, 0, 'neither the Post nor the card may be kept: the extract is about to answer')
+  assert.match(html, /NTD Life/)
+  assert.deepEqual(await attachments(w, html), ['video'], 'the document Discord draws the card from has the player')
+
+  await wait(800)
+  const again = await (await handle(req(`/reel/${id}`), w.env, w.ctx, w.d)).text()
+  assert.match(again, /576/, 'and the next paste has the extract\'s own details')
+  assert.equal(w.seen.mux.length, 1, 'still one download')
+})
+
+test('A REFUSED EXTRACT IS STILL AN ANSWER — the reel is drawn as its picture and cached, as before', async () => {
+  const id = '900000000000002'
+  PAGES.set(id, REEL)
+  const w = world({ meta: async () => new Response('no', { status: 502 }), mux: async () => new Response('no', { status: 502 }) })
+  const html = await (await handle(req(`/reel/${id}`), w.env, w.ctx, w.d)).text()
+  assert.ok(w.rows.includes('fullpage_recovered') && !w.rows.includes('page_video'), JSON.stringify(w.rows))
+  assert.deepEqual(await attachments(w, html), ['image'])
+})
+
+test('NO DOWNLOAD FOR A REEL NOBODY VOUCHED FOR — a made-up id costs no more than it did', async () => {
+  const id = '900000000000003'
+  PAGES.set(id, NO_SUCH_REEL)
+  const w = world({ meta: async () => new Response('no', { status: 502 }) })
+  const html = await (await handle(req(`/reel/${id}`), w.env, w.ctx, w.d)).text()
+  await w.settled()
+  assert.deepEqual(w.seen.mux, [])
+  assert.match(html, /couldn't load/i)
+})
+
+test('A VIDEO WITH A STORED RECORD ASKS FACEBOOK FOR NOTHING, and neither does the page of an ordinary post early', async () => {
+  const id = '900000000000004'
+  PAGES.set(id, REEL)
+  const w = world({ meta: async () => Response.json(META) })
+  await handle(req(`/reel/${id}`), w.env, w.ctx, w.d)
+  await w.settled()
+  assert.equal(asked.filter(u => u.includes(id)).length, 1, 'control: a new one asks for its page once')
+  w.cached.clear()
+  await handle(req(`/reel/${id}`), w.env, w.ctx, w.d)
+  assert.equal(asked.filter(u => u.includes(id)).length, 1, 'the record in R2 answered')
+
+  const photo = '900000000000005'
+  let before = -1
+  const p = world({ meta: async () => { before = asked.filter(u => u.includes(photo)).length; await wait(50); return new Response('no', { status: 502 }) } })
+  await handle(req(`/photo/?fbid=${photo}`), p.env, p.ctx, p.d)
+  await wait(0)
+  assert.equal(before, 0, 'a photo link waits for the extract\'s answer first, as it always has')
+})

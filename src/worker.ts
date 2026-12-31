@@ -71,7 +71,8 @@ import {
   youtubeVouched,
 } from './platforms/youtube/normalize.ts'
 import {
-  facebookAgeGate, facebookCaptionCard, facebookPluginCard, facebookPostCard, fbPageUrl, fbPluginUrl,
+  asFacebookVideo, facebookAgeGate, facebookCaptionCard, facebookPluginCard, facebookPostCard, facebookVideoCard,
+  fbNamesVideo, fbPageUrl, fbPluginUrl,
   normalizeFacebook, type FacebookMeta,
 } from './platforms/facebook/normalize.ts'
 import { fetchFacebookPage, fetchFacebookPageUrl } from './platforms/facebook/fetch.ts'
@@ -154,12 +155,14 @@ export interface FetchReport {
    * one connection reset cached a crosspost with no media for POST_TTL after Reddit recovered (review,
    * 2026-10-11). Set by the Reddit arm (normalize.ts redditIncomplete), and since 2026-11-29 by the
    * YouTube arm for an age wall the account jar has not measured yet (see the end of that arm). Also for a
-   * YouTube title oEmbed was too slow to give (`late`, 2026-12-23).
+   * YouTube title oEmbed was too slow to give (`late`, 2026-12-23), and for a Facebook video drawn from its page
+   * because yt-dlp had not answered in time (2026-12-31).
    */
   incomplete?: true
   /**
    * THE ONE FIELD THE CALLER SETS: called by the YouTube arm as soon as oEmbed has answered without saying
-   * `gone`, or run out of time, so renderPostRoute can start a cold video's mux before the fetch returns.
+   * `gone`, or run out of time, so renderPostRoute can start a cold video's mux before the fetch returns. The
+   * Facebook arm calls it when the video's own page has loaded and says it is one (2026-12-31).
    */
   onNotGone?: () => void
 }
@@ -1573,8 +1576,44 @@ export async function liveFetchPost(
       // three paragraphs above takes this call EXPECTING yt-dlp to decline, so every Facebook photo
       // with a slow or cold container would sit up to 8700ms — with a human watching the converter
       // spinner — before reaching the plugin fragment that is what actually renders it.
-      const meta = await cachedFacebookMeta(ref, env, ctx)
+      /**
+       * A LINK THAT MAY BE A VIDEO ASKS FOR ITS PAGE BESIDE THE EXTRACT, NOT AFTER IT (2026-12-31), for two reasons.
+       *
+       * THE VIDEO STARTS SOONER. yt-dlp took 3-6 s to describe four new reels, and only then did the download
+       * start, 2-3 s more, so every first paste was a still. The page answers in under a second, and one that
+       * describes a video is the proof prewarmable() asks for before a download may start: the same bargain
+       * YouTube makes with oEmbed. Not for a photo, post or group link, whose page seldom names a video.
+       *
+       * AND A SLOW EXTRACT NO LONGER MAKES IT A PHOTO. `late` below is that half: see facebookVideoCard.
+       *
+       * ASKED ONLY WHEN THERE IS NO STORED RECORD, so a video somebody already pasted costs Facebook no request.
+       */
+      let asked: Promise<string | null> | undefined
+      const mreport: MetaReport = {
+        onMiss: ref.kind === 'reel' || ref.kind === 'watch' || ref.kind === 'share' ? () => {
+          asked = fetchFacebookPage(ref)
+          if (report?.onNotGone) {
+            const seen = asked.then(html => { if (facebookVideoCard(html, ref)) report.onNotGone?.() })
+            ctx?.waitUntil(seen.catch(() => undefined))
+          }
+        } : undefined,
+      }
+      const meta = await cachedFacebookMeta(ref, env, ctx, undefined, mreport)
       if (!meta) {
+        /**
+         * THE EXTRACT IS STILL RUNNING, and its answer reaches R2 a moment later. So a card that turns out to be a
+         * video's is `incomplete`: never cached, and whole on the next request, which on a paste is the activity
+         * document a second away. ONLY ON A TIMEOUT. An extract that said no is a real answer, and the picture
+         * is then all there is.
+         */
+        const late = (video: () => Post | null): Post | null => {
+          const card = mreport.timedOut ? video() : null
+          if (card) {
+            count(env, 'fb', 'page_video', client)
+            if (report) report.incomplete = true
+          }
+          return card
+        }
         /**
          * NOT A VIDEO — so try the POST surface before giving up. Facebook's share sheet hands out one
          * opaque code for videos AND for photo/text posts (/share/{code} 302s to either), so a
@@ -1594,7 +1633,9 @@ export async function liveFetchPost(
          * FAILS SAFE: a throw, an empty body or a decoy all return null from either half, and null
          * lands on exactly the generic failure card this arm already produced.
          */
-        const page = await fetchFacebookPage(ref)
+        const page = await (asked ?? fetchFacebookPage(ref))
+        const video = late(() => facebookVideoCard(page, ref))
+        if (video) return video
         const card = facebookPostCard(page, ref)
         if (card) {
           count(env, 'fb', 'fullpage_recovered', client)
@@ -1618,6 +1659,8 @@ export async function liveFetchPost(
         if (ref.kind !== 'share') {
           const viaPlugin = facebookPluginCard(await fetchFacebookPageUrl(fbPluginUrl(fbPageUrl(ref))), ref)
           if (viaPlugin) {
+            const slow = late(() => fbNamesVideo(ref) ? asFacebookVideo(viaPlugin, ref) : null)
+            if (slow) return slow
             count(env, 'fb', 'plugin_recovered', client)
             return viaPlugin
           }
@@ -1686,6 +1729,8 @@ export async function liveFetchPost(
           const resolved = loc ? route(new URL(stripMetaTracking(loc), 'https://www.facebook.com')) : null
           if (resolved?.kind === 'post' && resolved.ref.p === 'fb') {
             const viaPermalink = await fetchFacebookPageUrl(fbPageUrl(resolved.ref))
+            const slow = late(() => facebookVideoCard(viaPermalink, ref, resolved.ref))
+            if (slow) return slow
             const recovered = facebookPostCard(viaPermalink, ref)
             if (recovered) {
               count(env, 'fb', 'fullpage_recovered', client)
@@ -1696,6 +1741,8 @@ export async function liveFetchPost(
             const sharePlugin = facebookPluginCard(
               await fetchFacebookPageUrl(fbPluginUrl(fbPageUrl(resolved.ref))), ref)
             if (sharePlugin) {
+              const slowShare = late(() => fbNamesVideo(resolved.ref) ? asFacebookVideo(sharePlugin, ref) : null)
+              if (slowShare) return slowShare
               count(env, 'fb', 'plugin_recovered', client)
               return sharePlugin
             }
@@ -4417,13 +4464,15 @@ function metaAttempt<T>(
  * reason: the answer stays `T | null` (that null is what every caller branches on) while the one detail
  * it hides rides out beside it.
  *
- * ONE FIELD, because there is one distinction worth counting: `timedOut` means the container was still
+ * ONE FIELD COMES OUT, because there is one distinction worth counting: `timedOut` means the container was still
  * working when our budget ran out, which is a fact about US. Every other null — no binding, a refused
  * dispatch, or the extract's own "no title" — is left unflagged. Optional and last, so the callers that
  * do not count (the mux paths, the tests that call these directly) are untouched.
  */
 interface MetaReport {
   timedOut?: boolean
+  /** SET BY THE CALLER: called once there is no stored record, before the container is asked. */
+  onMiss?: () => void
 }
 
 /**
@@ -4460,6 +4509,7 @@ async function cachedMeta<T>(
 ): Promise<T | null> {
   const hit = await readCachedMeta<T>(ref, env, ttlMs, valid)
   if (hit) return hit
+  report?.onMiss?.()
   // Checked HERE rather than left to the resolver's own null: with no binding no container call
   // happened, so this is not evidence about the id and must not poison the negative cache with it.
   if (!env.MEDIA_RESOLVER) return null
@@ -4515,12 +4565,12 @@ const metaHasTitle = (j: unknown): boolean => {
  * shipped. Only the surfaces with a bigger ceiling of their own pass one — see META_TIMEOUT_API_MS.
  */
 function cachedFacebookMeta(
-  ref: Extract<PostRef, { p: 'fb' }>, env: Env, ctx?: ExecutionContext, budgetMs = META_TIMEOUT_MS,
+  ref: Extract<PostRef, { p: 'fb' }>, env: Env, ctx?: ExecutionContext, budgetMs = META_TIMEOUT_MS, report?: MetaReport,
 ): Promise<FacebookMeta | null> {
   return cachedMeta<FacebookMeta>(
     // FB_FAIL_TTL_MS is 0 — Facebook does NOT negative-cache, deliberately; see the constant.
     ref, env, ctx, FB_META_TTL_MS, budgetMs, FB_FAIL_TTL_MS, metaHasTitle,
-    () => resolveFacebookMeta(ref, env),
+    () => resolveFacebookMeta(ref, env), report,
   )
 }
 
@@ -6849,7 +6899,9 @@ async function renderPostRoute(
    * pastes from production and never more than OEMBED_RELEASE_MS (platforms/youtube/fetch.ts), after which
    * the mux starts anyway. Any answer but "no such video", a failure included, starts it.
    */
-  const early = pre && ref.p === 'yt' ? startNow : undefined
+  // FACEBOOK SINCE 2026-12-31, on the same terms: its arm calls this when the video's own page has loaded and
+  // describes a video, and never for a link whose page does not.
+  const early = pre && (ref.p === 'yt' || ref.p === 'fb') ? startNow : undefined
   const loading = getPost(ref, d, env, client, ctx, origin, undefined, early)
   // AND THE LOAD OUTLIVES THE READER. At T0 the mux and its alarm were in waitUntil before anything was
   // awaited, so a crawler that hung up at once still left both behind. Now they start inside this load, which

@@ -217,6 +217,11 @@ export type Outcome2 =
   // ever overtakes `plugin_recovered`, Meta has narrowed the plugin and most Facebook cards have
   // quietly become captions with no picture — which no card will announce, since they all render.
   | 'caption_recovered'
+  // `page_video` is a Facebook VIDEO drawn from its page because yt-dlp was still working when our budget ran
+  // out (since 2026-12-31, facebookVideoCard). Until then those were counted as `fullpage_recovered` or
+  // `plugin_recovered` and drawn as a photo with no video coming. It is `meta_timeout` for a platform that has a
+  // second source, so a rise means a slow container, and nothing about Facebook.
+  | 'page_video'
   /**
    * WHERE A REDDIT POST'S BODY CAME FROM when its embed page carried none (src/platforms/reddit/caption.ts),
    * one count per post-cache miss on `rd`. Added 2026-10-11 with the lookup itself, because every one of
