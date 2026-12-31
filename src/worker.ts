@@ -446,6 +446,23 @@ async function storedYouTube(ref: PostRef, env: Env): Promise<Post | null> {
 }
 
 /**
+ * THE SAME FOR A FACEBOOK VIDEO, because the file can be ready long before yt-dlp has described it. The head waits
+ * FB_HEAD_META_MS for that, the document FB_DOC_META_MS, and this route waited as long as the head, with the video in
+ * the bucket the whole time: on 2026-12-31 one stored 2 s into a paste was still unserved at 10 s, when Discord stops.
+ *
+ * FOR A DAY AND NOT FOR THE BUCKET'S 60, unlike YouTube's. FB_META_TTL_MS is how long a video deleted from Facebook has
+ * always gone on being served here, and keeping one longer is not this shortcut's to decide.
+ *
+ * INDEX 0 ONLY. The poster's address is on the page and nowhere in the ref.
+ */
+async function storedFacebook(ref: PostRef, index: unknown, env: Env): Promise<Post | null> {
+  if (ref.p !== 'fb' || index !== 0 || !env.MEDIA_RESOLVER || !env.MEDIA_CACHE) return null
+  const head = await env.MEDIA_CACHE.head(`mux/${refKey(ref)}/0`).catch(() => null)
+  if (!head?.uploaded || Date.now() - head.uploaded.getTime() > FB_META_TTL_MS) return null
+  return normalizeFacebook({ title: 'Facebook video' }, ref)
+}
+
+/**
  * INSTAGRAM'S LOGGED-IN READ: AN AGE-GATED POST, READ ONCE WITH A THROWAWAY ACCOUNT FROM IG_ACCOUNTS.
  * Returns an ordinary card, or null for today's 🔞 card. The owner chose this on 2026-11-29, knowing a
  * throwaway will eventually be flagged or locked and replaced.
@@ -7784,7 +7801,7 @@ async function serve(req: Request, env: Env, ctx: ExecutionContext, d: Deps): Pr
     case 'media': {
       // Deliberately does NOT branch on client class: every class gets the same 302.
       // That is what lets us skip detecting Discord's fake-Firefox media proxy.
-      const stored = await storedYouTube(r.ref, env)
+      const stored = await storedYouTube(r.ref, env) ?? await storedFacebook(r.ref, r.index, env)
       const { post, cached } = stored ? { post: stored, cached: true } : await getPost(r.ref, d, env, client, ctx, origin)
       // media_miss means "this cost an upstream fetch", not "404". The spec's alert
       // watches the miss/hit ratio to detect fetch amplification; keying it on 404s
@@ -7918,7 +7935,11 @@ async function serve(req: Request, env: Env, ctx: ExecutionContext, d: Deps): Pr
       // Taken before the post is loaded, so a composed Reddit card's budgets below are a deadline on the
       // whole document: a cold Reddit fetch here shrinks them instead of stacking on them.
       const armStarted = Date.now()
-      const { post, cached } = await getPost(r.ref, d, env, client, ctx, origin, r.ref.p === 'fb' ? FB_DOC_META_MS : undefined)
+      // On fb the video may be started from here too. The head does it when its copy of the page describes a video, but
+      // Facebook gave the head an unusable page once in 20 pastes (2026-12-31) and this request a good one.
+      const { post, cached } = await (r.ref.p === 'fb'
+        ? getPost(r.ref, d, env, client, ctx, origin, FB_DOC_META_MS, file => startMuxEarly(r.ref, env, ctx, file))
+        : getPost(r.ref, d, env, client, ctx, origin))
       // Counted before the null check, like media: this measures whether the request cost an
       // upstream fetch, not whether it succeeded. Keying it on success would hide the very
       // amplification the counter exists to expose.

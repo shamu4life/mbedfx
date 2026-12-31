@@ -1,6 +1,7 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
+import { encodeStatusId } from '../src/statusid.ts'
 import { FB_DOC_META_MS, FB_DOC_MS, FB_HEAD_META_MS, handle, liveFetchPost, MUX_WAIT_BOT_MS, MUX_WAIT_FLOOR_MS } from '../src/worker.ts'
 import {
   asFacebookVideo, facebookPluginCard, facebookPostCard, facebookVideoCard, fbNamesVideo,
@@ -88,7 +89,7 @@ const META = {
 
 /** One paste's world. `meta` and `mux` answer the container's two calls, and `pages` Facebook's, by url. */
 function world({ meta, mux = async () => new Response('MP4', { headers: { 'content-type': 'video/mp4', 'content-length': '3' } }) }) {
-  const store = new Map(), cached = new Map(), rows = [], t0 = Date.now(), seen = { meta: 0, mux: [], bodies: [] }
+  const store = new Map(), ages = new Map(), cached = new Map(), rows = [], t0 = Date.now(), seen = { meta: 0, mux: [], bodies: [] }
   const env = {
     AE: { writeDataPoint(d) { rows.push(d.blobs[1]) } },
     ASSETS: { async fetch() { return new Response('a') } },
@@ -100,7 +101,7 @@ function world({ meta, mux = async () => new Response('MP4', { headers: { 'conte
       return mux(name, JSON.parse(init.body))
     } }) },
     MEDIA_CACHE: {
-      async head(k) { const v = store.get(k); return v ? { size: v.length } : null },
+      async head(k) { const v = store.get(k); return v ? { size: v.length, uploaded: new Date(Date.now() - (ages.get(k) ?? 0)) } : null },
       async get(k) {
         const v = store.get(k)
         return v ? { body: new Response(v).body, size: v.length, uploaded: new Date(), async json() { return JSON.parse(v) } } : null
@@ -117,7 +118,7 @@ function world({ meta, mux = async () => new Response('MP4', { headers: { 'conte
     resolveShortlink: async () => ({ kind: 'unresolved' }), resolveRedditShare: async () => null, resolveMetaShare: async () => null,
   }
   const kept = []
-  return { env, d, ctx: { waitUntil(p) { kept.push(p) } }, seen, rows, cached, store, settled: () => Promise.allSettled(kept) }
+  return { env, d, ctx: { waitUntil(p) { kept.push(p) } }, seen, rows, cached, store, ages, settled: () => Promise.allSettled(kept) }
 }
 
 const PAGES = new Map()
@@ -256,6 +257,41 @@ test('A FILE THAT IS NOT THE VIDEO IS NOT STORED, and yt-dlp takes over', async 
     assert.deepEqual(await attachments(w, html), ['video'], what)
     assert.deepEqual(w.seen.bodies, [{ page: `https://www.facebook.com/reel/${id}` }], what)
   }))
+})
+
+test('A STORED VIDEO IS SERVED WITHOUT WAITING FOR ITS DETAILS, for a day', async () => {
+  const id = '900000000000078', key = `mux/fb:reel:${id}/0`
+  const w = world({ meta: async () => { await wait(3000); return Response.json(META) } })
+  w.store.set(key, 'MP4')
+  const t = Date.now()
+  const res = await handle(req(`/_media/fb:reel:${id}/0`), w.env, w.ctx, w.d)
+  assert.equal(res.headers.get('content-type'), 'video/mp4')
+  assert.equal(await res.text(), 'MP4')
+  assert.ok(Date.now() - t < 1000, 'Discord has spent most of its ten seconds by now')
+  assert.equal(w.seen.meta, 0)
+  assert.deepEqual(asked.filter(u => u.includes(id)), [], 'and Facebook is not asked')
+
+  // A video deleted from Facebook must not go on playing here for the bucket's 60 days.
+  w.ages.set(key, 25 * 3_600_000)
+  await handle(req(`/_media/fb:reel:${id}/0`), w.env, w.ctx, w.d)
+  assert.equal(w.seen.meta, 1, 'a day later the video has to exist again')
+  await w.settled()
+})
+
+test('ONE UNUSABLE PAGE DOES NOT COST THE FIRST PASTE — the document starts the video from its own copy', async () => {
+  const id = '900000000000079'
+  PAGES.set(id, NO_SUCH_REEL)
+  const w = world({ meta: async () => { await wait(8000); return Response.json(META) } })
+  await handle(req(`/reel/${id}`), w.env, w.ctx, w.d)
+  assert.equal(w.seen.mux.length, 0, 'control: nothing vouched for it yet')
+  PAGES.set(id, REEL)
+  const t = Date.now()
+  const doc = handle(req(`/users/x/statuses/${encodeStatusId(`fb:reel:${id}`)}`), w.env, w.ctx, w.d)
+  await wait(600)
+  assert.equal(w.seen.mux.length, 1, 'started from the page, not when the wait for the details ends')
+  assert.deepEqual((await (await doc).json()).media_attachments.map(a => a.type), ['video'])
+  assert.ok(Date.now() - t < FB_DOC_MS + 500)
+  await w.settled()
 })
 
 test('A REFUSED DOWNLOAD IS ASKED OF THE NEXT CONTAINER, once', async () => {
