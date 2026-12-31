@@ -161,6 +161,11 @@ the change YouTube videos stop playing. Nobody else has anything to do.
 
 ### Changed
 
+- **mbedfx.app's containers stay in the United States.** They were already limited to North America, and
+  one of the places Cloudflare picked was Toronto. From 2026-12-27 to 12-31 YouTube refused 17 of 20
+  tries from there with "Sign in to confirm you're not a bot", against 5 of 66 from Atlanta and Newark.
+  `wrangler.production.jsonc` now sets `"jurisdiction": "us"` as well. The generic `wrangler.jsonc`
+  sets no location, as before.
 - **Deleted branches no longer leave container applications behind on mbedfx.app's account.** Cloudflare
   gives every branch's Preview its own container application and keeps it after the branch is gone.
   `scripts/clean-previews.mjs` now runs after each deploy and deletes the ones whose branch no longer

@@ -224,6 +224,12 @@
     // 12-22, with all four here. On most days with one in Milan or Hong Kong a third to a half were. Under `previews`,
     // below, the same line stands again: a Preview reads that block and not this one.
     //
+    // AND THE UNITED STATES ONLY, since 2026-12-31 (`jurisdiction`), to leave Toronto. From 12-27 to 12-31 YouTube's bot
+    // check refused 17 of 20 tries from yyz04 and 5 of 66 from atl06 and ewr14 (`phase_times`, docs/METRICS.md). In a
+    // Preview the field replaced the one place in Canada, Montreal, with a second one in Boston and kept the other four.
+    // The new place is Cloudflare's pick and may be refused as well: iad14 and ord14 were. TO GO BACK: take the field out
+    // here and under `previews`. That lifts the limit and does not bring an old place back.
+    //
     // `name` IS PINNED TO THE OLD BRAND ON PURPOSE, and removing it breaks every deploy.
     //
     // Wrangler DERIVES a container application name from the Worker name when this is absent, so
@@ -235,7 +241,7 @@
     //
     // Renaming it for tidiness means deleting the application and letting the DO re-attach, which
     // re-provisions every container instance. Not worth it for a string only the dashboard shows.
-    { "name": "fxeverything-mediaresolver", "class_name": "MediaResolver", "image": "./container/Dockerfile", "max_instances": 10, "instance_type": { "vcpu": 2, "memory_mib": 6144, "disk_mb": 12000 }, "constraints": { "regions": ["ENAM", "WNAM"] } }
+    { "name": "fxeverything-mediaresolver", "class_name": "MediaResolver", "image": "./container/Dockerfile", "max_instances": 10, "instance_type": { "vcpu": 2, "memory_mib": 6144, "disk_mb": 12000 }, "constraints": { "regions": ["ENAM", "WNAM"], "jurisdiction": "us" } }
   ],
   // MUX_RUNNER is a PLAIN Durable Object, not a container — it holds no image and runs no process. Its
   // whole job is to own an ALARM, because an alarm handler gets 15 minutes of wall clock where
@@ -427,7 +433,7 @@
       ]
     },
     "containers": [
-      { "class_name": "MediaResolver", "image": "./container/Dockerfile", "max_instances": 10, "instance_type": { "vcpu": 2, "memory_mib": 6144, "disk_mb": 12000 }, "constraints": { "regions": ["ENAM", "WNAM"] } }
+      { "class_name": "MediaResolver", "image": "./container/Dockerfile", "max_instances": 10, "instance_type": { "vcpu": 2, "memory_mib": 6144, "disk_mb": 12000 }, "constraints": { "regions": ["ENAM", "WNAM"], "jurisdiction": "us" } }
     ]
   }
 }
