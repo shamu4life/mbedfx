@@ -165,11 +165,14 @@ test('wrangler.jsonc leaves the container application unnamed, so its name follo
   }
 })
 
-test('PRODUCTION\'S CONTAINERS STAY IN NORTH AMERICA, and a Preview\'s too, at the same size', () => {
-  // TikTok refuses a container in Europe (the comment on the line in wrangler.production.jsonc). A Preview reads only its
-  // own block, so a line missing there is a Preview that measures something production does not run. Nothing here reads
-  // wrangler.jsonc: docs/SELF-HOSTING.md tells a self-hoster to add the line there, and this suite gates their deploy.
-  for (const c of [...prod.containers, ...prod.previews.containers]) assert.deepEqual(c.constraints, { regions: ['ENAM', 'WNAM'] })
+test('PRODUCTION\'S CONTAINERS STAY IN THE UNITED STATES, and a Preview\'s too, at the same size', () => {
+  // TikTok refuses a container in Europe, and YouTube refused most tries from Toronto (the comments on the line in
+  // wrangler.production.jsonc). A Preview reads only its own block, so a line missing there is a Preview that measures
+  // something production does not run. Nothing here reads wrangler.jsonc: docs/SELF-HOSTING.md tells a self-hoster to add
+  // a line there, and this suite gates their deploy.
+  for (const c of [...prod.containers, ...prod.previews.containers]) {
+    assert.deepEqual(c.constraints, { regions: ['ENAM', 'WNAM'], jurisdiction: 'us' })
+  }
   assert.deepEqual(prod.previews.containers[0].instance_type, prod.containers[0].instance_type)
 })
 
