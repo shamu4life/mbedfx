@@ -88,7 +88,7 @@ const META = {
 
 /** One paste's world. `meta` and `mux` answer the container's two calls, and `pages` Facebook's, by url. */
 function world({ meta, mux = async () => new Response('MP4', { headers: { 'content-type': 'video/mp4', 'content-length': '3' } }) }) {
-  const store = new Map(), cached = new Map(), rows = [], t0 = Date.now(), seen = { meta: 0, mux: [] }
+  const store = new Map(), cached = new Map(), rows = [], t0 = Date.now(), seen = { meta: 0, mux: [], bodies: [] }
   const env = {
     AE: { writeDataPoint(d) { rows.push(d.blobs[1]) } },
     ASSETS: { async fetch() { return new Response('a') } },
@@ -96,7 +96,8 @@ function world({ meta, mux = async () => new Response('MP4', { headers: { 'conte
     MEDIA_RESOLVER: { getByName: name => ({ async fetch(_u, init) {
       if (JSON.parse(init.body).meta === true) { seen.meta++; return meta() }
       seen.mux.push(Date.now() - t0)
-      return mux(name)
+      seen.bodies.push(JSON.parse(init.body))
+      return mux(name, JSON.parse(init.body))
     } }) },
     MEDIA_CACHE: {
       async head(k) { const v = store.get(k); return v ? { size: v.length } : null },
@@ -166,6 +167,48 @@ test('A REFUSED EXTRACT DOES NOT MAKE A REEL A PHOTO — the download has the la
   const none = world({ meta: async () => new Response('no', { status: 502 }), mux: async () => new Response('no', { status: 502 }) })
   const still = await (await handle(req(`/reel/${gone}`), none.env, none.ctx, none.d)).text()
   assert.deepEqual(await attachments(none, still), ['image'], 'and with no download either, the picture and never a dead player')
+})
+
+/** The two places a reel's page names a video's file and its length, trimmed from a real one. */
+const listed = (id, { ms = 20000, hd = `"https:\\/\\/video.xx.fbcdn.net\\/${id}-hd.mp4?a=1\\u00252C2"`, sd = `"https:\\/\\/video.xx.fbcdn.net\\/${id}-sd.mp4"` } = {}) =>
+  `{"__typename":"Video","id":"${id}","playable_duration_in_ms":${ms}},"videoDeliveryLegacyFields":{"browser_native_sd_url":${sd},"browser_native_hd_url":${hd},"id":"${id}"}`
+const page = (...videos) => REEL.replace('</body>', `<script>${videos.join(',')}</script></body>`)
+const fileOf = (html, ref) => facebookVideoCard(html, ref).media[0].remux.video
+
+test('THE PAGE NAMES THE FINISHED FILE, and only the one with this video\'s own id is used', () => {
+  assert.equal(fileOf(page(listed('111'), listed('222'), listed('333')), reel('222')), 'https://video.xx.fbcdn.net/222-hd.mp4?a=1%2C2')
+  assert.equal(fileOf(page(listed('111'), listed('333')), reel('222')), undefined, 'somebody else\'s reel is never a guess at this one')
+  assert.equal(fileOf(page(listed('222', { hd: 'null' })), reel('222')), 'https://video.xx.fbcdn.net/222-sd.mp4')
+  assert.equal(fileOf(page(listed('222', { hd: 'null', sd: 'null' })), reel('222')), undefined)
+  assert.equal(fileOf(page(listed('222', { hd: '"https:\\/\\/example.com\\/x.mp4"' })), reel('222')), undefined, 'and only from Meta\'s CDN')
+  // The page's og:url is /reel/1259404112175928, which is what a share code stands for.
+  assert.match(fileOf(page(listed('1259404112175928')), { p: 'fb', kind: 'share', id: 'Fixture79X' }), /1259404112175928-hd/)
+  const card = facebookVideoCard(page(listed('222')), reel('222'))
+  assert.equal(card.media[0].remux.page, 'https://www.facebook.com/reel/222', 'yt-dlp stays behind it')
+  assert.equal(card.media[0].duration, 20)
+})
+
+test('A FILE WITH NO KNOWN LENGTH, OR TOO LONG A ONE, IS LEFT TO yt-dlp, whose route has the ceiling', () => {
+  assert.equal(fileOf(page(listed('222', { ms: 0 })), reel('222')), undefined)
+  assert.equal(fileOf(page(listed('222', { ms: 1501000 })), reel('222')), undefined)
+  assert.ok(fileOf(page(listed('222', { ms: 1500000 })), reel('222')))
+})
+
+test('THE EARLY DOWNLOAD TAKES THE FILE, and falls back to yt-dlp when the file is refused', async () => {
+  const id = '900000000000011'
+  PAGES.set(id, page(listed(id)))
+  const w = world({ meta: async () => { await wait(4900); return Response.json(META) } })
+  const html = await (await handle(req(`/reel/${id}`), w.env, w.ctx, w.d)).text()
+  assert.deepEqual(await attachments(w, html), ['video'])
+  assert.deepEqual(w.seen.bodies, [{ video: `https://video.xx.fbcdn.net/${id}-hd.mp4?a=1%2C2` }])
+
+  const stale = '900000000000012'
+  PAGES.set(stale, page(listed(stale)))
+  const f = world({ meta: async () => Response.json(META), mux: async (_n, body) => (body.video ? new Response('no', { status: 502 })
+    : new Response('MP4', { headers: { 'content-type': 'video/mp4', 'content-length': '3' } })) })
+  const again = await (await handle(req(`/reel/${stale}`), f.env, f.ctx, f.d)).text()
+  assert.deepEqual(await attachments(f, again), ['video'])
+  assert.deepEqual(f.seen.bodies.map(b => Object.keys(b)[0]), ['video', 'page'])
 })
 
 test('A REFUSED DOWNLOAD IS ASKED OF THE NEXT CONTAINER, once', async () => {

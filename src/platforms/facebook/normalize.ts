@@ -424,6 +424,38 @@ export function fbNamesVideo(ref: PostRef, ogUrl = ''): boolean {
   return fbOwnsUrl(ogUrl) && FB_VIDEO_PATH.test(new URL(ogUrl).pathname)
 }
 
+/** container/server.py's MAX_SECONDS, which only its yt-dlp route enforces. See facebookVideoFile. */
+const FB_FILE_MAX_SECONDS = 1500
+
+/**
+ * THE FINISHED FILE, NAMED ON THE VIDEO'S OWN PAGE. yt-dlp needs a page of its own for the same address, and for some
+ * reels Facebook takes 7 to 9 s to give it one (3 of 5 stills, 2026-12-31, from the container and from a residential
+ * line alike) while this page answers in under a second. It is the file yt-dlp picks (the same byte count both ways),
+ * H.264 and AAC with the index at the front.
+ *
+ * MATCHED ON THE ID WRITTEN AFTER THE ADDRESS, never on position: a reel's page can list five other people's reels.
+ * No match is no file, and yt-dlp does the work as before. It stays behind this one as the second attempt too
+ * (ensureMuxed), so an address that has expired costs a moment and not the video.
+ *
+ * AND ONLY WITH A KNOWN LENGTH, because the route this takes in the container checks none: an hour-long video would be
+ * downloaded up to the size ceiling and thrown away. A broadcast that has not ended has no length.
+ */
+function facebookVideoFile(html: string, id: string): { file?: string; duration?: number } {
+  if (!/^\d+$/.test(id)) return {}
+  const ms = Number(html.match(new RegExp(`"id":"${id}","playable_duration_in_ms":(\\d+)`))?.[1])
+  if (!(ms > 0)) return {}
+  const duration = ms / 1000
+  const value = String.raw`(null|"(?:[^"\\]|\\.){1,4000}")`
+  const found = html.match(new RegExp(`"browser_native_sd_url":${value},"browser_native_hd_url":${value},"id":"${id}"`))
+  if (!found || duration > FB_FILE_MAX_SECONDS) return { duration }
+  try {
+    const file = JSON.parse(found[2]) ?? JSON.parse(found[1])
+    return typeof file === 'string' && fbImage(file) ? { duration, file } : { duration }
+  } catch {
+    return { duration }
+  }
+}
+
 /**
  * A VIDEO'S CARD FROM ITS PAGE, for when yt-dlp has not answered. facebookPostCard reads the same page as a
  * photo post, and that is how a reel whose details took longer than META_TIMEOUT_MS was drawn as its own
@@ -452,10 +484,15 @@ export function facebookVideoCard(html: unknown, ref: PostRef, asked: PostRef = 
   const owner = fbOwnsUrl(ogUrl) ? new URL(ogUrl).pathname.match(/^\/([A-Za-z0-9.]+)\/videos\//)?.[1] : undefined
   // "213K views | National Geographic on Reels" has no caption in it, and normalizeFacebook would print it as one.
   const countsOnly = parts.length === 2 && !!uploader && /^[\d.,]+[KMB]? (?:views|reactions|comments|shares)\b/i.test(title)
-  return normalizeFacebook({
-    title: countsOnly ? '' : title, poster, uploader, description: FB_OG(html, 'description'),
+  // A share code is not a video id. Its page's own address has it.
+  const id = asked.p === 'fb' && (asked.kind === 'reel' || asked.kind === 'watch') ? asked.id
+    : ogUrl.match(/(?:\/reel\/|[?&]v=|\/videos\/(?:[^/?]+\/)?)(\d+)/)?.[1] ?? ''
+  const { file, duration } = facebookVideoFile(html, id)
+  const card = normalizeFacebook({
+    title: countsOnly ? '' : title, poster, uploader, description: FB_OG(html, 'description'), duration,
     ...(owner ? { uploaderUrl: `https://www.facebook.com/${owner}` } : {}),
   }, ref)
+  return card && file ? { ...card, media: card.media.map(m => ({ ...m, remux: { ...m.remux, video: file } })) } : card
 }
 
 /** The same correction for a card the embed plugin drew: its picture is the poster of a video being made. */

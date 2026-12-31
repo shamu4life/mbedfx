@@ -162,9 +162,10 @@ export interface FetchReport {
   /**
    * THE ONE FIELD THE CALLER SETS: called by the YouTube arm as soon as oEmbed has answered without saying
    * `gone`, or run out of time, so renderPostRoute can start a cold video's mux before the fetch returns. The
-   * Facebook arm calls it when the video's own page has loaded and says it is one (2026-12-31).
+   * Facebook arm calls it when the video's own page has loaded and says it is one (2026-12-31), with the
+   * finished file's address when the page gives one (facebookVideoFile).
    */
-  onNotGone?: () => void
+  onNotGone?: (file?: string) => void
 }
 
 export interface Deps {
@@ -379,7 +380,7 @@ function prewarmLinked(link: string, env: Env, ctx: ExecutionContext | undefined
  * decide that the ref is worth it; this holds the bounds they share. The cap is read here, at the moment of
  * dispatch, because two of the three callers get here after an await.
  */
-function startMuxEarly(ref: PostRef, env: Env, ctx: ExecutionContext): void {
+function startMuxEarly(ref: PostRef, env: Env, ctx: ExecutionContext, file?: string): void {
   const pre = env.MEDIA_RESOLVER && env.MEDIA_CACHE ? prewarmable(ref) : null
   if (!pre || muxesHeld() >= SPECULATIVE_MUX_CAP) return
   const key = `mux/${refKey(ref)}/${pre.index}`
@@ -387,7 +388,9 @@ function startMuxEarly(ref: PostRef, env: Env, ctx: ExecutionContext): void {
   // waitUntil ceiling means the videos most worth starting early are the ones an early start cannot finish.
   // (A YouTube page mux runs in the alarm from the start and needs only the second line.)
   ctx.waitUntil(scheduleMux(env, key, refKey(ref), pre.source))
-  ctx.waitUntil(muxOnce(env, key, pre.source, refKey(ref), jarPlatform(ref)).catch(() => null))
+  // `file` is for this try only. The alarm may run twenty minutes from now, when the address can be stale (scheduleMux).
+  const source = file ? { ...pre.source, video: file } : pre.source
+  ctx.waitUntil(muxOnce(env, key, source, refKey(ref), jarPlatform(ref)).catch(() => null))
 }
 
 /**
@@ -1594,7 +1597,10 @@ export async function liveFetchPost(
         onMiss: maybeVideo ? () => {
           asked = fetchFacebookPage(ref)
           if (report?.onNotGone) {
-            const seen = asked.then(html => { if (facebookVideoCard(html, ref)) report.onNotGone?.() })
+            const seen = asked.then(html => {
+              const card = facebookVideoCard(html, ref)
+              if (card) report.onNotGone?.(card.media[0]?.remux?.video)
+            })
             ctx?.waitUntil(seen.catch(() => undefined))
           }
         } : undefined,
@@ -2138,7 +2144,7 @@ function pinShortUnresolved(): Response {
  */
 function getPost(
   ref: PostRef, d: Deps, env: Env, client: ClientClass, ctx: ExecutionContext, origin: string,
-  metaBudgetMs?: number, onNotGone?: () => void,
+  metaBudgetMs?: number, onNotGone?: (file?: string) => void,
 ): Promise<{ post: Post | null; cached: boolean; failReason?: GateReason; incomplete: boolean }> {
   const report: FetchReport = { onNotGone }
   // `ctx` rides through to the fetchers whose upstream is the container (fb, dm/st/im), which need it
@@ -6910,7 +6916,7 @@ async function renderPostRoute(
    */
   const started = Date.now()
   const pre = env.MEDIA_RESOLVER && env.MEDIA_CACHE ? prewarmable(ref) : null
-  const startNow = () => startMuxEarly(ref, env, ctx)
+  const startNow = (file?: string) => startMuxEarly(ref, env, ctx, file)
   /**
    * ONLY FOR A REF THE POST CACHE ALREADY HOLDS — the bound on speculative container work, and the
    * reason is reachability rather than cost: see prewarmable(). A cache entry exists only because a
